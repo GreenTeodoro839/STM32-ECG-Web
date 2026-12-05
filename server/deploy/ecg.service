@@ -1,0 +1,34 @@
+[Unit]
+Description=ECG-IoT Backend (FastAPI + asyncio TCP gateway)
+Documentation=https://github.com/your-org/ecg-iot
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/srv/apps/ecg/backend
+EnvironmentFile=/srv/apps/ecg/backend/.env
+# HTTP/WebSocket on loopback; the device TCP gateway binds 0.0.0.0:9000
+# from inside the application (ECG_TCP_PORT).
+ExecStart=/srv/apps/ecg/backend/.venv/bin/uvicorn app.main:app \
+    --host 127.0.0.1 --port 8010 \
+    --proxy-headers --forwarded-allow-ips=127.0.0.1 \
+    --no-server-header
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGINT
+LimitNOFILE=65535
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/srv/apps/ecg/backend /srv/apps/ecg/backend/data
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

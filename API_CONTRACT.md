@@ -1,331 +1,268 @@
-# ECG-IoT 前后端接口与系统契约（API_CONTRACT）
+# ECG-IoT 前后端接口与系统契约（API_CONTRACT v2）
 
 > 本文档是 **后端（`Web/server`）** 与 **前端（`Web/dashboard`）** 的唯一对齐契约。  
-> 设备端二进制协议见同目录 [PROTOCOL.md](./PROTOCOL.md)。
+> 设备端二进制协议见同目录 [PROTOCOL.md](./PROTOCOL.md)（保持不变）。
 
 ---
 
-## 1. 服务拓扑与部署约定
+## 1. 服务拓扑、路由与部署约定
 
 - **仓库结构**：
   - `Web/server/`：Python 3.11+，FastAPI + uvicorn + asyncio TCP 网关 + SQLite（本地/单测）/ MariaDB（生产）
-  - `Web/dashboard/`：Vue 3 + Vite + Pinia（或轻量状态 store）+ Canvas 2D + ECharts
+  - `Web/dashboard/`：Vue 3 + Vite + Vue Router（Hash 模式）+ Canvas 2D + ECharts
 - **端口与反代**：
-  - 设备 TCP 网关：`0.0.0.0:9000`（环境变量 `ECG_TCP_PORT`）
-  - HTTP / WebSocket 服务：`127.0.0.1:8010`（环境变量 `ECG_HTTP_PORT`）
-  - 生产环境经 Nginx 将 `/` 指向 `/srv/apps/ecg/public`（前端 `dist`），将 `/api/` 和 `/ws/` 反代到 `127.0.0.1:8010`。
-  - **路由模式**：前端使用 **Hash 路由**（`createWebHashHistory`），确保 `/#/monitor/ecg-01`、`/ #/ward`、`/#/history/ecg-01`、`/#/m/ecg-01` 在任意 Nginx 静态配置下刷新与手机扫码均零 404。
-- **Vite 开发代理**：`dashboard/vite.config.js` 将 `/api` 代理到 `http://127.0.0.1:8010`，将 `/ws`（`ws: true`）代理到 `ws://127.0.0.1:8010`。
+  - 设备 TCP 网关：`0.0.0.0:9000`（`ECG_TCP_PORT`）
+  - HTTP / WebSocket 服务：`127.0.0.1:8010`（`ECG_HTTP_PORT`）
+  - 生产经 Nginx 将 `/` 指向 `/srv/apps/ecg/public`，将 `/api/` 和 `/ws/` 反代到 `127.0.0.1:8010`。
+- **前端 Hash 路由**：
+  - `/#/login`：账号登录 / 注册页（未登录默认落此页，提供一键进入演示模式 `?mode=demo`）
+  - `/#/monitor/:id`：单床实时监护大屏
+  - `/#/ward`：多床位中央监护站（仅显示当前账号有权限的设备）
+  - `/#/history/:id`：历史三轨曲线与临床打印报告
+  - `/#/devices`：设备添加/绑定、家人权限共享与临时分享链接管理
+  - `/#/alerts`：报警规则引擎（预设+自定义组合）与通用 HTTP 通知通道配置
+  - `/#/m/:id`：手机端值班视图（手机访问或扫码自动进入；**桌面端导航栏不放“手机端预览”入口**）
+  - `/#/share/:shareToken`：临时只读分享访问页（**免登**，PC/手机自适应，仅可只读查看对应单床实时与历史/事件）
 
 ### 环境变量（`server/.env.example`）
 ```ini
 ECG_TCP_HOST=0.0.0.0
 ECG_TCP_PORT=9000
 ECG_HTTP_PORT=8010
-ECG_DEVICES=ecg-01:ecg-dev-token-1,ecg-02:ecg-dev-token-2,ecg-03:ecg-dev-token-3,ecg-04:ecg-dev-token-4
 ECG_DB_URL=sqlite:///data/ecg.db
 # 生产示例：ECG_DB_URL=mysql://ecg:CHANGE_ME@127.0.0.1:3306/ecg
-ECG_ADMIN_PIN=123456
+
+# 鉴权与注册配置
 ECG_JWT_SECRET=CHANGE_ME_RANDOM_SECRET
+ECG_ALLOW_REGISTER=true
+# 可选：若同时配置了初始管理员用户名与密码，首次启动时若不存在则创建该管理员账号（不自动绑定任何设备）
+ECG_ADMIN_USER=admin
+ECG_ADMIN_PASS=admin123
+
+# 可选：允许未认领的静态设备白名单（留空即可；所有设备均统一通过 Web 添加或绑定）
+ECG_DEVICES=
+
+# 通知 Webhook 安全开关（开发/内网联调可设为 true）
+ECG_WEBHOOK_ALLOW_PRIVATE=true
+ECG_WEBHOOK_TIMEOUT=8.0
 ```
 
 ---
 
-## 2. 鉴权规则（公开看护 + 受控运维）
+## 2. 账号鉴权、设备归属与权限分级（RBAC）
 
-- **公开免登（只读）**：所有 `GET /api/...`（除 `/api/auth/me`）以及所有 `WS /ws/...` 均公开访问，方便监护大屏投影、多床位展示与手机端快速查看。
-- **受控写操作（Bearer Token）**：所有 `POST / PUT / PATCH` 控制与修改接口均要求请求头 `Authorization: Bearer <token>`；未授权返回 `401 Unauthorized`（`{"detail": "需要医护口令解锁"}`）。
-- Token 采用 HMAC-SHA256 签名（标准库实现，不强依赖外部 JWT 包），有效期 12 小时。
+### 2.1 认证规则
+- 除 `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/config` 以及临时分享接口 `/api/share/{share_token}...`、`/ws/share/{share_token}` 外，**其余所有业务 REST 与 WebSocket 端点均要求登录**。
+- HTTP 请求头：`Authorization: Bearer <token>`；WebSocket 查询参数：`?token=<token>`（未授权/过期：HTTP 返回 `401`，WS 以关闭码 `4401` 拒绝；无设备权限：HTTP 返回 `403`，WS 以关闭码 `4403` 拒绝）。
+- 密码存储：标准库 `hashlib.pbkdf2_hmac('sha256', ...)` 随机盐哈希存储。
+- Token：HMAC-SHA256 无状态签名，包含 `uid`, `username`, `is_admin`, `exp`，默认有效期 **7 天**。
 
-### 鉴权接口
-- **`POST /api/auth/login`**
-  - Request: `{"pin": "123456", "operator": "值班护士"}`
-  - Response `200`: `{"token": "...", "operator": "值班护士", "expires_at_ms": 1796415600000}`
-  - 失败 `401`: `{"detail": "口令错误"}`
-- **`GET /api/auth/me`**
-  - Header: `Authorization: Bearer <token>`（可选）
-  - Response `200`: `{"authenticated": true, "operator": "值班护士", "expires_at_ms": ...}` 或 `{"authenticated": false, "operator": null}`
-
----
-
-## 3. 核心数据结构（统一 JSON Schema）
-
-### 3.1 设备配置对象（`DeviceConfig`）
-```json
-{
-  "cfg_ver": 1,
-  "thr_low": 50,
-  "thr_high": 120,
-  "notch_50hz": true,
-  "fs": 250,
-  "fall_sens": "medium",
-  "temp_high": 32.0,
-  "temp_low": 14.0,
-  "humi_high": 80.0,
-  "net_policy": "auto"
-}
-```
-
-### 3.2 设备全量快照（`DeviceSnapshot`）
-```json
-{
-  "device_id": "ecg-01",
-  "bed_name": "01床 · 心内监护",
-  "patient_note": "术后观察 / 无药物过敏",
-  "online": true,
-  "boot_id": "boot-a3f19c02",
-  "fw": "2.0.0",
-  "fs": 250,
-  "n": 50,
-  "capabilities": ["ecg", "imu", "env", "sos", "sdram", "wifi", "4g", "cmd", "eeprom"],
-  "link": {
-    "net": "wifi",
-    "wifi_rssi": -56,
-    "csq": 24,
-    "delay_ms": 84,
-    "loss_pct": 0.0,
-    "gaps": 0,
-    "last_frame_ms": 1796372400123,
-    "switch_count": 1
-  },
-  "vitals": {
-    "hr": 74,
-    "rr_ms": 810,
-    "beat_count": 1218,
-    "sqi": 96,
-    "rhythm_code": 1,
-    "rhythm_label": "窦性心律正常",
-    "ecg_flags": 4
-  },
-  "imu": {
-    "posture": "sitting",
-    "posture_label": "静坐",
-    "tilt_deg": 12,
-    "motion_score": 8,
-    "steps": 1420,
-    "motion_artifact": false
-  },
-  "env": {
-    "temp_c": 24.6,
-    "humi_pct": 52.3,
-    "press_hpa": 1013.2,
-    "press_trend": "stable",
-    "lux": 320,
-    "light_state": "day",
-    "env_level": "comfort",
-    "heat_index_c": 24.8
-  },
-  "sdram": {
-    "used_kb": 128,
-    "total_kb": 32768,
-    "pending_blocks": 0,
-    "syncing": false,
-    "sync_pct": 100.0
-  },
-  "sos_active": false,
-  "active_alarm_count": 0,
-  "highest_severity": "none",
-  "config_shadow": {
-    "desired": { "...DeviceConfig..." },
-    "reported": { "...DeviceConfig..." },
-    "sync_state": "synced"
-  },
-  "uptime_s": 3600
-}
-```
-- `highest_severity`: `"none" | "info" | "warn" | "high" | "critical"`
-- `sync_state`: `"synced" | "pending" | "offline"`
-
-### 3.3 事件对象（`EventItem`）
-```json
-{
-  "id": 17,
-  "event_uid": "boot-a3f19c02-0017",
-  "device_id": "ecg-01",
-  "kind": "fall",
-  "severity": "critical",
-  "label": "跌倒告警",
-  "title": "端侧检测到跌倒冲击并静止",
-  "state": "on",
-  "source": "edge",
-  "t_start_ms": 1796372100000,
-  "t_end_ms": null,
-  "duration_s": 12.4,
-  "hr_trigger": 134,
-  "hr_min": 122,
-  "hr_max": 138,
-  "meta": {
-    "impact_g": 3.42,
-    "tilt_before_deg": 8,
-    "tilt_after_deg": 81,
-    "still_sec": 2.4,
-    "confidence": 0.94
-  },
-  "has_wave": true,
-  "has_acc": true,
-  "ack_by": null,
-  "ack_at_ms": null,
-  "ack_note": null,
-  "ack_latency_s": null
-}
-```
-- `source`: `"edge"`（设备端主动识别上报）、`"cloud"`（云端复核补充）、`"backfill"`（断网补传恢复）
-
----
-
-## 4. REST API 完整清单
-
-时间范围参数 `from` / `to` 均同时兼容 Unix 秒与 Unix 毫秒；省略时 `vitals` 默认查最近 1 小时，`events` 默认查最近 24 小时。
-
-| 方法 | 路径 | 鉴权 | 说明 |
+### 2.2 账号接口
+| 方法 | 路径 | 鉴权 | 请求 / 响应 |
 |---|---|---|---|
-| `GET` | `/api/health` | 公开 | 健康检查：`{"ok": true, "ts_ms": ..., "devices_online": n, "devices_total": m}` |
-| `GET` | `/api/status` | 公开 | 兼容健康检查与全床位概览：`{"devices": [DeviceSnapshot, ...]}`（传 `?device=ecg-01` 时返回单个 `DeviceSnapshot`） |
-| `POST` | `/api/auth/login` | 公开 | PIN 口令登录换取 Bearer Token |
-| `GET` | `/api/auth/me` | 可选 | 查询当前操作员登录状态 |
-| `GET` | `/api/devices` | 公开 | 获取所有已注册床位列表 `{"devices": [DeviceSnapshot, ...]}` |
-| `GET` | `/api/devices/{device_id}` | 公开 | 获取单床完整 `DeviceSnapshot`（含当前活跃事件列表 `active_events`） |
-| `PATCH` | `/api/devices/{device_id}` | **需鉴权** | 修改床位名称与备注：`{"bed_name": "...", "patient_note": "..."}` |
-| `GET` | `/api/devices/{device_id}/vitals` | 公开 | 查询 1 Hz 时序历史（`?from=&to=&limit=3600`），返回数组元素含 `t_ms, hr, rr_ms, sqi, rhythm_code, posture, motion_score, temp_c, humi_pct, press_hpa, lux, env_level, net, source`（`live` / `backfill`） |
-| `GET` | `/api/devices/{device_id}/events` | 公开 | 查询单床事件列表（支持 `?from=&to=&kind=&severity=&state=&limit=100`） |
-| `GET` | `/api/events` | 公开 | 跨床位事件列表（支持 `?device=&from=&to=&kind=&severity=&limit=100`） |
-| `GET` | `/api/events/{event_id}/replay` | 公开 | 获取事件双轨回放数据：`{"id", "device_id", "kind", "label", "t_start_ms", "fs", "samples": [...], "acc_fs": 25, "acc_mag_g": [...], "meta": {...}}` |
-| `POST` | `/api/events/{event_id}/ack` | **需鉴权** | 确认报警：`{"ack_by": "...", "note": "..."}`。**若事件为活跃 `sos`，后端自动向设备下发 `CMD(sos_ack)` 实现双向安抚闭环！** |
-| `GET` | `/api/devices/{device_id}/config` | 公开 | 获取设备配置影子：`{"desired": ..., "reported": ..., "sync_state": ...}` |
-| `PUT` | `/api/devices/{device_id}/config` | **需鉴权** | 更新期望配置（部分或全量字段），自增 `cfg_ver`，若设备在线立即下发 `CMD(set_cfg)`，返回 `{"config_shadow": ..., "cmd": CmdLog | null}` |
-| `POST` | `/api/devices/{device_id}/cmd` | **需鉴权** | 下发即时远程指令：`{"op": "beep"|"mute"|"sos_ack"|"set_dac"|"set_net", "params": {...}}`，返回 `CmdLog` |
-| `GET` | `/api/devices/{device_id}/cmds` | 公开 | 查询最近下行指令审计日志（`?limit=50`）：`[{"cmd_id", "device_id", "op", "params", "operator", "status", "rtt_ms", "sent_at_ms", "acked_at_ms", "message"}]` |
-| `GET` | `/api/devices/{device_id}/links` | 公开 | 查询 WiFi/4G 链路切换与 SDRAM 补传批次记录（`?limit=50`） |
-| `GET` | `/api/devices/{device_id}/export.csv` | 公开 | 导出带 UTF-8 BOM 的多模态监测 CSV（含 `timestamp_ms, iso_time, device, hr_bpm, rr_ms, sqi, posture, motion_score, temp_c, humi_pct, press_hpa, lux, env_level, net, source`） |
+| `GET` | `/api/auth/config` | 公开 | `{"allow_register": true}` |
+| `POST` | `/api/auth/register` | 公开 | Req: `{"username": "alice", "password": "...", "display_name": "张女士"}` → `200`: `{"token", "user": UserInfo, "expires_at_ms"}`（用户名 3~32 位字母数字下划线，密码 ≥ 6 位；重名返回 `409`） |
+| `POST` | `/api/auth/login` | 公开 | Req: `{"username": "alice", "password": "..."}` → `200`: `{"token", "user": UserInfo, "expires_at_ms"}`（错误返回 `401`） |
+| `GET` | `/api/auth/me` | 需登录 | `{"authenticated": true, "user": UserInfo}` |
+| `POST` | `/api/auth/change-password` | 需登录 | Req: `{"old_password": "...", "new_password": "..."}` → `{"ok": true}` |
+
+`UserInfo`:
+```json
+{
+  "id": 1,
+  "username": "alice",
+  "display_name": "张女士",
+  "is_admin": false,
+  "created_at_ms": 1796372400000
+}
+```
+
+### 2.3 三级设备权限（Per-Device RBAC）
+**系统不默认预置/自动绑定任何设备，所有设备统一走添加或绑定流程。**
+
+| 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 管理报警规则 & 绑定通知通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| `viewer`（只读查看） | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| `manager`（完全管理） | ✅ | ✅ | ✅ | ✅ | 仅查看成员 + 生成/吊销临时链接 | ❌ |
+| `owner`（设备拥有者） | ✅ | ✅ | ✅ | ✅ | ✅（增删改成员角色） | ✅ |
 
 ---
 
-## 5. WebSocket 实时推送协议
+## 3. 设备管理、家人共享与临时只读链接
 
-### 5.1 单床实时流：`WS /ws/devices/{device_id}`
-未知 `device_id` 时以关闭码 `4404` 拒绝连接。服务端单向下发 JSON 消息：
+### 3.1 动态设备创建与绑定（TCP 网关实时动态校验 DB）
+TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（或可选的 `.env` 白名单）中的 `device_id + device_token`，新增设备无需重启后端即可立即连入。
 
-1. **`snapshot`**（建连瞬间下发一次）：
-   ```json
-   {
-     "type": "snapshot",
-     "device": { "...DeviceSnapshot..." },
-     "active_events": [ "...EventItem..." ],
-     "backlog": [
-       {"t0": 100.0, "fs": 250, "samples": [1840, 1852, ...]}
-     ]
-   }
-   ```
-2. **`ecg`**（实时心电帧，每 200 ms 一条）：
-   ```json
-   {
-     "type": "ecg",
-     "device_id": "ecg-01",
-     "block_seq": 1024,
-     "t0": 204.8,
-     "fs": 250,
-     "hr": 74,
-     "rr_ms": 810,
-     "beat_count": 1218,
-     "sqi": 96,
-     "rhythm_code": 1,
-     "ecg_flags": 4,
-     "net": "wifi",
-     "samples": [1840, 1852, ...]
-   }
-   ```
-3. **`telemetry`**（每秒 1 条完整设备快照更新）：
-   ```json
-   {
-     "type": "telemetry",
-     "device": { "...DeviceSnapshot..." }
-   }
-   ```
-4. **`event`**（告警触发、解除、或被确认时推送）：
-   ```json
-   {
-     "type": "event",
-     "action": "on" | "off" | "acked",
-     "event": { "...EventItem..." }
-   }
-   ```
-5. **`backfill_progress`**（SDRAM 历史补传进度与已缝合区间，前端据此实时更新顶部进度条并刷新趋势图填平缺口）：
-   ```json
-   {
-     "type": "backfill_progress",
-     "device_id": "ecg-01",
-     "syncing": true,
-     "synced_blocks": 64,
-     "pending_blocks": 36,
-     "total_blocks": 100,
-     "sync_pct": 64.0,
-     "filled_from_ms": 1796372200000,
-     "filled_to_ms": 1796372264000,
-     "done": false
-   }
-   ```
-6. **`cmd_update`**（下行指令发出或收到设备 `CMD_ACK` 时推送）：
-   ```json
-   {
-     "type": "cmd_update",
-     "cmd": {
-       "cmd_id": 42,
-       "device_id": "ecg-01",
-       "op": "set_cfg",
-       "status": "acked",
-       "rtt_ms": 76,
-       "cfg_ver": 4,
-       "saved_eeprom": true,
-       "message": "applied",
-       "acked_at_ms": 1796372401200
-     }
-   }
-   ```
-7. **`config_shadow`**（配置影子状态变化时推送）：
-   ```json
-   {
-     "type": "config_shadow",
-     "device_id": "ecg-01",
-     "config_shadow": {
-       "desired": { "...DeviceConfig..." },
-       "reported": { "...DeviceConfig..." },
-       "sync_state": "synced"
-     }
-   }
-   ```
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/devices` | 登录 | 返回**当前用户有权限的**设备列表 `{"devices": [DeviceSnapshot, ...]}`（每个快照含 `my_role`: `"owner"|"manager"|"viewer"`、`owner_username`） |
+| `POST` | `/api/devices` | 登录 | **添加新设备**并自动绑定当前用户为 `owner`。Req: `{"device_id": "ecg-01"(可选，不传则自动生成), "bed_name": "客厅监护", "patient_note": "父亲"}` → `201`: `{"device": DeviceSnapshot, "device_token": "随机32位密钥"}` |
+| `POST` | `/api/devices/bind` | 登录 | **通过设备 ID + 设备密钥认领已有未绑定设备**（例如已预烧录在 STM32 里的设备）。Req: `{"device_id": "ecg-01", "device_token": "...", "bed_name": "..."}` → `200`: `{"device": DeviceSnapshot}`（已被他人认领返 `409`，密钥错误返 `403`） |
+| `GET` | `/api/devices/{device_id}` | `viewer+` | 单床完整 `DeviceSnapshot`（含 `active_events`、`my_role`） |
+| `PATCH` | `/api/devices/{device_id}` | `manager+` | 修改 `bed_name`、`patient_note` → 返回 `DeviceSnapshot` |
+| `DELETE` | `/api/devices/{device_id}` | `owner` | 删除/解绑设备（断开其 TCP 连接并清理成员与分享链接）→ `{"ok": true}` |
+| `GET` | `/api/devices/{device_id}/credentials` | `owner` | 查看设备 TCP 接入凭证 `{"device_id", "device_token", "tcp_port": 9000}` |
+| `POST` | `/api/devices/{device_id}/rotate-token` | `owner` | 重置设备 TCP 密钥 → `{"device_id", "device_token"}` |
 
-### 5.2 多床位中央站流：`WS /ws/ward`
-面向多床位总览页 `/#/ward`，避免浏览器开 4 条独立连接：
-1. **`ward_snapshot`**（建连瞬间）：`{"type": "ward_snapshot", "devices": [DeviceSnapshot, ...], "active_events": [EventItem, ...]}`
-2. **`ward_ecg`**（每床 200 ms 一次，可下采样为 125 Hz 降低多床带宽）：`{"type": "ward_ecg", "device_id": "ecg-01", "t0": 204.8, "fs": 125, "hr": 74, "ecg_flags": 4, "samples": [...]}`
-3. **`ward_telemetry`**（每 1 s 汇总推送）：`{"type": "ward_telemetry", "devices": [DeviceSnapshot, ...]}`
-4. **`ward_event`**（任意床位事件变化）：`{"type": "ward_event", "action": "on"|"off"|"acked", "event": EventItem}`
+### 3.2 家人权限共享（Members）
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/devices/{device_id}/members` | `manager+` | 返回成员列表 `{"members": [{"user_id", "username", "display_name", "role", "created_at_ms"}]}` |
+| `POST` | `/api/devices/{device_id}/members` | `owner` | 共享给另一个已注册账号。Req: `{"username": "bob", "role": "viewer"|"manager"}` → `201` 成员对象（账号不存在返 `404`，已是成员返 `409`） |
+| `PATCH` | `/api/devices/{device_id}/members/{user_id}` | `owner` | 修改成员角色：Req `{"role": "viewer"|"manager"}` → `200` 成员对象 |
+| `DELETE` | `/api/devices/{device_id}/members/{user_id}` | `owner` 或本人退出 | 移除共享成员（不可移除 `owner`）→ `{"ok": true}` |
+
+### 3.3 临时看数据链接（Share Links，单床严格只读）
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/devices/{device_id}/shares` | `manager+` | 列表 `{"shares": [ShareLinkItem, ...]}` |
+| `POST` | `/api/devices/{device_id}/shares` | `manager+` | 生成临时链接。Req: `{"label": "王医生复诊", "ttl_hours": 24}`（`ttl_hours`: `1`/`24`/`168`/`720` 或 `null` 表示永久）→ `201`: `ShareLinkItem` |
+| `DELETE` | `/api/devices/{device_id}/shares/{share_id}` | `manager+` | 立即吊销分享链接 → `{"ok": true}` |
+| `GET` | `/api/share/{share_token}` | **公开（凭 share_token）** | 校验链接有效/未过期/未吊销（否则 `404`/`410`），递增访问计数，返回 `{"share": {"label", "expires_at_ms", "device_id"}, "device": DeviceSnapshot, "active_events": [...]}`（脱敏：不含 `config_shadow`/`device_token`） |
+| `GET` | `/api/share/{share_token}/vitals` | 公开（凭 token） | 只读查询该单床历史 vitals（同 `/api/devices/{id}/vitals`） |
+| `GET` | `/api/share/{share_token}/events` | 公开（凭 token） | 只读查询该单床事件列表 |
+| `GET` | `/api/share/{share_token}/events/{event_id}/replay` | 公开（凭 token） | 只读查询该单床指定事件回放（越权访问其他设备事件返 `404`） |
+| `WS` | `/ws/share/{share_token}` | 公开（凭 token） | 单床只读实时流，消息格式与 `/ws/devices/{id}` 相同（仅推送 `snapshot`/`ecg`/`telemetry`/`event`/`backfill_progress`，不推送 `cmd_update`/`config_shadow`；无效或已吊销以 `4404`/`4410` 关闭） |
+
+`ShareLinkItem`:
+```json
+{
+  "id": 3,
+  "device_id": "ecg-01",
+  "token": "shr_9a8f7c6b5d4e3f2a1b0c",
+  "label": "王医生复诊",
+  "created_by": "alice",
+  "created_at_ms": 1796372400000,
+  "expires_at_ms": 1796458800000,
+  "revoked": false,
+  "view_count": 4,
+  "last_viewed_at_ms": 1796379000000
+}
+```
 
 ---
 
-## 6. 公共枚举文案约定（前后端保持一致）
+## 4. 自定义报警规则引擎（预设 + 组合条件 + 模板文案）
 
-- **心律码 `rhythm_code`**：
-  - `0`: `未知`
-  - `1`: `窦性心律正常`
-  - `2`: `心动过速`
-  - `3`: `心动过缓`
-  - `4`: `心律不齐 / 疑似早搏`
-  - `5`: `导联脱落 / 无信号`
-- **姿态 `posture`**：
-  - `unknown`: `未知` / `supine`: `平躺` / `sitting`: `静坐` / `standing`: `站立` / `walking`: `活动行走` / `fallen`: `疑似跌倒`
-- **环境等级 `env_level`**：
-  - `comfort`: `舒适` / `warn`: `预警` / `danger`: `异常`
-- **事件类型 `kind`**：
-  - `sos`: `SOS 紧急呼叫`
-  - `fall`: `跌倒告警`
-  - `tachy`: `心动过速`
-  - `brady`: `心动过缓`
-  - `arrhythmia`: `心律不齐`
-  - `lead_off`: `导联脱落`
-  - `symptom`: `患者症状打标`
-  - `env_temp`: `环境温度异常`
-  - `env_humi`: `环境湿度异常`
-  - `env_pressure`: `气压骤变预警`
-  - `net_switch`: `双网链路切换`
-  - `local_mute`: `本地静音操作`
+### 4.1 规则数据结构（`AlarmRule`）
+```json
+{
+  "id": 10,
+  "device_id": "ecg-01",
+  "name": "静息心动过速守护",
+  "preset_key": "resting_tachy",
+  "enabled": true,
+  "severity": "high",
+  "logic": "AND",
+  "conditions": [
+    {"metric": "hr", "op": ">", "value": 115},
+    {"metric": "motion_score", "op": "<", "value": 20}
+  ],
+  "duration_s": 10,
+  "cooldown_s": 60,
+  "ignore_motion_artifact": true,
+  "notify_on_recover": true,
+  "title_template": "【#BED_NAME#】#RULE_NAME#告警",
+  "message_template": "#TIME# 检测到静息心率 #HR# bpm（体动 #MOTION#），当前姿态 #POSTURE#，室温 #TEMP#°C",
+  "channel_ids": [1, 2],
+  "created_at_ms": 1796372400000,
+  "updated_at_ms": 1796372400000
+}
+```
+
+- `logic`: `"AND"`（全部满足） | `"OR"`（任一满足）
+- 支持的 `metric`：
+  - 数值型：`hr`, `rr_ms`, `sqi`, `motion_score`, `tilt_deg`, `temp_c`, `humi_pct`, `press_hpa`, `lux`, `offline_s`（运算符 `>`, `>=`, `<`, `<=`, `==`, `!=`）
+  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `net`（`wifi`/`4g`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`/`net_switch`；运算符 `==`, `!=`, `in`）
+- **评估机制**：
+  - 实时流与 1 Hz tick 持续评估所有已启用规则；
+  - `conditions` 持续满足 `duration_s` 秒（事件型 `event_kind` 当次即匹配）且距上次触发超过 `cooldown_s` 秒时，触发规则：
+    1. 若非已有对应端侧事件，自动写入 `events` 表（`kind` 优先取规则匹配事件或 `"rule"`，`source: "rule"`，附带 10 s 波形）；
+    2. 渲染 `title_template` 与 `message_template`，异步推送至 `channel_ids` 绑定的所有已启用通知通道；
+  - 当条件不再满足且 `notify_on_recover = true` 时，推一条 `#STATE# = 恢复` 的通知。
+
+### 4.2 规则预设与 CRUD 接口
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/alarm-presets` | 登录 | 返回内置 6 套常用报警规则预设模板（经典心率上下限、SOS/跌倒急救、静息心动过速、高温热应激、夜间异常守护、链路/离线守卫），前端可一键导入 |
+| `GET` | `/api/devices/{device_id}/rules` | `viewer+` | 获取该设备的全部报警规则 `{"rules": [AlarmRule, ...]}` |
+| `POST` | `/api/devices/{device_id}/rules` | `manager+` | 新建报警规则（可直接传入预设修改后的完整对象）→ `201`: `AlarmRule` |
+| `PUT` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 更新报警规则（含启停开关、条件、文案、绑定通道）→ `200`: `AlarmRule` |
+| `DELETE` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 删除规则 → `{"ok": true}` |
+
+---
+
+## 5. 通用 HTTP 通知通道（参考哪吒探针推送模式）
+
+通知通道归属于**当前账号**（用户配置一次自己的 Bark / 飞书 / 钉钉 / 企业微信 / Telegram / Webhook，即可被自己有 `manager+` 权限的多台设备规则复用）。
+
+### 5.1 通道数据结构（`NotifyChannel`）
+```json
+{
+  "id": 1,
+  "owner_user_id": 1,
+  "name": "家人 Bark 紧急推送",
+  "preset_key": "bark",
+  "enabled": true,
+  "url": "https://api.day.app/YOUR_KEY/#TITLE#/#MESSAGE#?group=ECG监护",
+  "request_method": "GET",
+  "request_type": "json",
+  "request_headers": {},
+  "request_body": "",
+  "verify_tls": true,
+  "created_at_ms": 1796372400000,
+  "updated_at_ms": 1796372400000
+}
+```
+- `request_method`: `"GET" | "POST" | "PUT"`
+- `request_type`: `"json" | "form" | "text"`（`POST`/`PUT` 时决定 `Content-Type`）
+
+### 5.2 保留字占位符规范（`#TAG#`）
+后端渲染时自动按位置做安全转义：**URL 中自动 `urllib.parse.quote`；JSON Body 中自动 JSON 字符串转义（不含外层引号）；Form/Text 直接替换**。
+
+| 保留字 | 说明 | 保留字 | 说明 |
+|---|---|---|---|
+| `#TITLE#` | 规则渲染后的标题 | `#HR#` | 当前心率 bpm |
+| `#MESSAGE#` | 规则渲染后的正文 | `#RR#` | R-R 间期 ms |
+| `#BED_NAME#` | 床位名称 | `#SQI#` | 信号质量 0~100 |
+| `#DEVICE_ID#` | 设备 ID | `#POSTURE#` | 当前体位中文标签 |
+| `#PATIENT_NOTE#` | 患者备注 | `#MOTION#` | 体动强度 0~100 |
+| `#RULE_NAME#` | 规则名称 | `#TEMP#` | 环境温度 °C |
+| `#SEVERITY#` | 严重级别 | `#HUMI#` | 环境湿度 % |
+| `#KIND#` | 事件类型 | `#PRESSURE#` | 气压 hPa |
+| `#STATE#` | `触发` 或 `恢复` | `#NET#` | 当前链路 `WiFi` / `4G` |
+| `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` | `#TIMESTAMP#` | Unix 毫秒时间戳 |
+
+### 5.3 通知通道接口
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| `GET` | `/api/notify-presets` | 登录 | 返回常用渠道快捷模板（`bark`, `wecom`, `feishu`, `dingtalk`, `telegram`, `pushplus`, `webhook`）以及完整保留字说明列表 |
+| `GET` | `/api/notify-channels` | 登录 | 获取当前用户自己的通知通道列表 `{"channels": [NotifyChannel, ...]}` |
+| `POST` | `/api/notify-channels` | 登录 | 创建通道 → `201`: `NotifyChannel` |
+| `PUT` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 更新通道 → `200`: `NotifyChannel` |
+| `DELETE` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 删除通道（同步从规则 `channel_ids` 中移除）→ `{"ok": true}` |
+| `POST` | `/api/notify-channels/{channel_id}/test` | 通道拥有者 | 使用模拟测试数据（可传可选 `{"device_id": "..."}` 取真实设备名）立即发送一条测试 HTTP 请求，返回并记入日志：`{"ok": true, "status_code": 200, "latency_ms": 142, "response_preview": "...", "error": null}` |
+| `GET` | `/api/notify-logs` | 登录 | 查询当前用户通道的最近推送记录（`?channel_id=&device_id=&limit=50`）：`{"logs": [{"id", "channel_id", "channel_name", "device_id", "rule_name", "title", "ok", "status_code", "latency_ms", "response_preview", "error", "created_at_ms"}]}` |
+
+---
+
+## 6. 原有监护核心接口（延续 v1 结构，仅补充权限要求）
+
+- `GET /api/health`（公开）：`{"ok": true, "ts_ms": ..., "devices_online": n, "devices_total": m}`
+- `GET /api/devices/{id}/vitals`（`viewer+`）
+- `GET /api/devices/{id}/events`（`viewer+`）
+- `GET /api/events`（登录，自动限定为当前用户有权限的设备集合）
+- `GET /api/events/{event_id}/replay`（对应设备 `viewer+`）
+- `POST /api/events/{event_id}/ack`（对应设备 `manager+`；活跃 `sos` 自动下行 `CMD(sos_ack)`）
+- `GET /api/devices/{id}/config`（`viewer+`）
+- `PUT /api/devices/{id}/config`（`manager+`）
+- `POST /api/devices/{id}/cmd`（`manager+`）
+- `GET /api/devices/{id}/cmds`（`viewer+`）
+- `GET /api/devices/{id}/links`（`viewer+`）
+- `GET /api/devices/{id}/export.csv`（`viewer+`）
+- `WS /ws/devices/{id}?token=<jwt>`（`viewer+`；消息体延续 `snapshot/ecg/telemetry/event/backfill_progress/cmd_update/config_shadow`）
+- `WS /ws/ward?token=<jwt>`（登录，仅推送当前用户有权限的床位；消息体延续 `ward_snapshot/ward_ecg/ward_telemetry/ward_event`）
+
+> `DeviceSnapshot` 在原有字段基础上新增两个字段：
+> - `"my_role": "owner" | "manager" | "viewer" | "share"`
+> - `"owner_username": "alice"`

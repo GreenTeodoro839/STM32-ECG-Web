@@ -1,0 +1,75 @@
+/* ==========================================================================
+   ECG-IoT 监护平台 · 设计令牌
+   深炭黑基底 + 细微冷灰边框；语义色严格保留：
+   监护绿=心电迹线/正常 · 医疗蓝=心率趋势 · 琥珀=预警 · 鲜红=高危报警 · 青=SDRAM 补传
+   系列色已在 #11161d 表面上通过色觉障碍(CVD)逐分面校验：
+     心率 #338ced / 温度 #a285f7 / 湿度 #00a888（ΔE 25.5 · CVD 16.1）
+     补传青 #27d3f2 与心率蓝 ΔE 19.5（并叠加色带做二次编码）
+   ========================================================================== */
+:root {
+  color-scheme: dark;
+
+  /* 表面层次 */
+  --bg-0: #090c10;
+  --bg-1: #11161d;
+  --bg-2: #161d26;
+  --bg-3: #1d2632;
+  --bg-4: #253040;
+  --plot: #0a0f15;
+
+  /* 冷灰边框 */
+  --line-1: rgba(154, 184, 220, 0.1);
+  --line-2: rgba(154, 184, 220, 0.17);
+  --line-3: rgba(154, 184, 220, 0.28);
+
+  /* 文字墨色 */
+  --ink-1: #e9eff7;
+  --ink-2: #a6b4c6;
+  --ink-3: #7f8fa4;
+  --ink-4: #5a6a7f;
+
+  /* 语义色 */
+  --ecg: #2ee66b;
+  --blue: #338ced;
+  --violet: #a285f7;
+  --teal: #00a888;
+  --cyan: #27d3f2;
+  --amber: #f5b545;
+  --red: #ff4d5e;
+  --info: #8fb8e6;
+
+  /* 半透明色版（填充/底色） */
+  --ecg-a08: rgba(46, 230, 107, 0.08);
+  --ecg-a14: rgba(46, 230, 107, 0.14);
+  --ecg-a28: rgba(46, 230, 107, 0.28);
+  --blue-a10: rgba(51, 140, 237, 0.1);
+  --blue-a18: rgba(51, 140, 237, 0.18);
+  --cyan-a10: rgba(39, 211, 242, 0.1);
+  --cyan-a18: rgba(39, 211, 242, 0.18);
+  --cyan-a32: rgba(39, 211, 242, 0.32);
+  --amber-a08: rgba(245, 181, 69, 0.08);
+  --amber-a16: rgba(245, 181, 69, 0.16);
+  --amber-a30: rgba(245, 181, 69, 0.3);
+  --red-a08: rgba(255, 77, 94, 0.08);
+  --red-a16: rgba(255, 77, 94, 0.16);
+  --red-a32: rgba(255, 77, 94, 0.32);
+
+  /* 字体 */
+  --font:
+    'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei UI',
+    'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --font-mono: 'Cascadia Mono', 'SF Mono', ui-monospace, Consolas, 'JetBrains Mono', monospace;
+
+  /* 尺寸 */
+  --topbar-h: 52px;
+  --sidenav-w: 68px;
+  --banner-h: 60px;
+  --r-sm: 6px;
+  --r-md: 10px;
+  --r-lg: 14px;
+  --shadow-1: 0 10px 34px rgba(0, 0, 0, 0.5);
+  --shadow-2: 0 22px 60px rgba(0, 0, 0, 0.62);
+
+  /* 动效 */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+}

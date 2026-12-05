@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import struct
+
+from tests.support import wait_until
+
+
+async def test_health_and_status(client, auth_headers):
+    health = await client.get("/api/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert body["ok"] is True
+    assert body["devices_total"] == 2
+    assert body["devices_online"] == 0
+    assert body["ts_ms"] > 1_700_000_000_000
+
+    status = await client.get("/api/status", headers=auth_headers)
+    devices = status.json()["devices"]
+    assert [item["device_id"] for item in devices] == ["ecg-01", "ecg-02"]
+    assert devices[0]["online"] is False
+    assert devices[0]["config_shadow"]["sync_state"] == "offline"
+
+    single = await client.get(
+        "/api/status", params={"device": "ecg-01"}, headers=auth_headers
+    )
+    assert single.status_code == 200
+    assert single.json()["device_id"] == "ecg-01"
+
+    missing = await client.get(
+        "/api/status", params={"device": "missing"}, headers=auth_headers
+    )
+    assert missing.status_code == 404
+    assert missing.json()["detail"] == "设备不存在"
+
+
+async def test_device_detail_and_patch(client, auth_headers):
+    detail = await client.get("/api/devices/ecg-01", headers=auth_headers)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["device_id"] == "ecg-01"
+    assert body["active_events"] == []
+    assert body["vitals"]["rhythm_label"] == "未知"
+    assert body["imu"]["posture_label"] == "未知"
+    for key in (
+        "bed_name",
+        "patient_note",
+        "boot_id",
+        "fw",
+        "fs",
+        "n",
+        "capabilities",
+        "link",
+        "env",
+        "sdram",
+        "sos_active",
+        "active_alarm_count",
+        "highest_severity",
+        "config_shadow",
+        "uptime_s",
+    ):
+        assert key in body
+
+    patched = await client.patch(
+        "/api/devices/ecg-01",
+        json={"bed_name": "01床 · 心内监护", "patient_note": "术后观察"},
+        headers=auth_headers,
+    )
+    assert patched.status_code == 200
+    assert patched.json()["bed_name"] == "01床 · 心内监护"
+    assert patched.json()["patient_note"] == "术后观察"
+
+    fetched = await client.get("/api/devices/ecg-01", headers=auth_headers)
+    assert fetched.json()["bed_name"] == "01床 · 心内监护"
+
+    empty = await client.patch("/api/devices/ecg-01", json={}, headers=auth_headers)
+    assert empty.status_code == 422
+
+
+async def test_config_shadow_put_and_validation(client, auth_headers):
+    config = await client.get("/api/devices/ecg-01/config", headers=auth_headers)
+    assert config.status_code == 200
+    shadow = config.json()
+    assert shadow["desired"]["cfg_ver"] == 1
+    assert shadow["desired"]["thr_high"] == 120
+    assert shadow["reported"] is None
+    assert shadow["sync_state"] == "offline"
+
+    updated = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"thr_high": 135, "notch_50hz": False},
+        headers=auth_headers,
+    )
+    assert updated.status_code == 200
+    body = updated.json()
+    assert body["cmd"] is None  # device is offline
+    assert body["config_shadow"]["desired"]["cfg_ver"] == 2
+    assert body["config_shadow"]["desired"]["thr_high"] == 135
+    assert body["config_shadow"]["desired"]["thr_low"] == 50
+    assert body["config_shadow"]["desired"]["notch_50hz"] is False
+    assert body["config_shadow"]["sync_state"] == "offline"
+
+    invalid = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"thr_low": 150, "thr_high": 130},
+        headers=auth_headers,
+    )
+    assert invalid.status_code == 422
+    assert "thr_low" in invalid.json()["detail"]
+
+    bad_enum = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"fall_sens": "extreme"},
+        headers=auth_headers,
+    )
+    assert bad_enum.status_code == 422
+
+    # cfg_ver is server-authoritative and keeps increasing.
+    again = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"net_policy": "wifi_only"},
+        headers=auth_headers,
+    )
+    assert again.json()["config_shadow"]["desired"]["cfg_ver"] == 3
+    assert again.json()["config_shadow"]["desired"]["thr_high"] == 135
+
+
+async def test_command_offline_and_audit(client, auth_headers):
+    response = await client.post(
+        "/api/devices/ecg-01/cmd",
+        json={"op": "beep", "params": {"pattern": "alert", "duration_ms": 500}},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    cmd = response.json()
+    assert cmd["device_id"] == "ecg-01"
+    assert cmd["op"] == "beep"
+    assert cmd["params"]["pattern"] == "alert"
+    assert cmd["status"] == "offline"
+    assert cmd["operator"] == "爱丽丝"
+    assert cmd["cmd_id"] > 0
+
+    invalid = await client.post(
+        "/api/devices/ecg-01/cmd",
+        json={"op": "set_cfg", "params": {}},
+        headers=auth_headers,
+    )
+    assert invalid.status_code == 422
+
+    audit = await client.get("/api/devices/ecg-01/cmds", headers=auth_headers)
+    assert audit.status_code == 200
+    items = audit.json()
+    assert items[0]["cmd_id"] == cmd["cmd_id"]
+    for key in (
+        "cmd_id",
+        "device_id",
+        "op",
+        "params",
+        "operator",
+        "status",
+        "rtt_ms",
+        "sent_at_ms",
+        "acked_at_ms",
+        "message",
+    ):
+        assert key in items[0]
+
+
+async def test_vitals_events_replay_and_ack(client, auth_headers, store):
+    base = 1_700_000_000_000
+    rows = [
+        {
+            "device_id": "ecg-01",
+            "t_ms": base + index * 1000,
+            "hr": 70 + index,
+            "rr_ms": 850,
+            "sqi": 95,
+            "rhythm_code": 1,
+            "posture": "sitting",
+            "motion_score": 5,
+            "temp_c": 24.5,
+            "humi_pct": 51.2,
+            "press_hpa": 1013.0,
+            "lux": 300,
+            "env_level": "comfort",
+            "net": "wifi",
+            "source": "live" if index < 2 else "backfill",
+        }
+        for index in range(3)
+    ]
+    store.insert_vitals(rows)
+
+    vitals = await client.get(
+        "/api/devices/ecg-01/vitals",
+        params={"from": (base // 1000) - 1, "to": (base + 10_000) // 1000},
+        headers=auth_headers,
+    )
+    assert vitals.status_code == 200
+    items = vitals.json()
+    assert [item["t_ms"] for item in items] == [row["t_ms"] for row in rows]
+    assert items[2]["source"] == "backfill"
+    for key in (
+        "t_ms",
+        "hr",
+        "rr_ms",
+        "sqi",
+        "rhythm_code",
+        "posture",
+        "motion_score",
+        "temp_c",
+        "humi_pct",
+        "press_hpa",
+        "lux",
+        "env_level",
+        "net",
+        "source",
+    ):
+        assert key in items[0]
+
+    wave = struct.pack("<4H", 2048, 2100, 1900, 2048)
+    event = store.insert_event(
+        {
+            "event_uid": "boot-api-0001",
+            "device_id": "ecg-01",
+            "kind": "fall",
+            "severity": "critical",
+            "title": "跌倒",
+            "state": "on",
+            "source": "edge",
+            "t_start_ms": base,
+            "meta": {"impact_g": 3.42},
+            "fs": 250,
+            "acc_fs": 25,
+            "acc_mag_g": [1.0, 3.42, 1.0],
+        }
+    )
+    store.update_event_wave(event["id"], 250, wave)
+
+    device_events = await client.get(
+        "/api/devices/ecg-01/events", params={"kind": "fall"}, headers=auth_headers
+    )
+    assert device_events.status_code == 200
+    assert device_events.json()[0]["id"] == event["id"]
+    assert device_events.json()[0]["has_wave"] is True
+    assert device_events.json()[0]["has_acc"] is True
+    assert device_events.json()[0]["label"] == "跌倒告警"
+
+    global_events = await client.get(
+        "/api/events", params={"device": "ecg-01"}, headers=auth_headers
+    )
+    assert global_events.status_code == 200
+    assert len(global_events.json()) == 1
+
+    replay = await client.get(
+        f"/api/events/{event['id']}/replay", headers=auth_headers
+    )
+    assert replay.status_code == 200
+    body = replay.json()
+    assert body["samples"] == [2048, 2100, 1900, 2048]
+    assert body["acc_fs"] == 25
+    assert body["acc_mag_g"] == [1.0, 3.42, 1.0]
+    assert body["label"] == "跌倒告警"
+    assert body["meta"]["impact_g"] == 3.42
+
+    ack = await client.post(
+        f"/api/events/{event['id']}/ack",
+        json={"ack_by": "王医生", "note": "已到床旁"},
+        headers=auth_headers,
+    )
+    assert ack.status_code == 200
+    ack_body = ack.json()
+    assert ack_body["event"]["ack_by"] == "王医生"
+    assert ack_body["event"]["ack_note"] == "已到床旁"
+    assert ack_body["event"]["ack_latency_s"] is not None
+    assert ack_body["cmd"] is None  # not an SOS
+
+
+async def test_events_time_filters_and_state(client, store, auth_headers):
+    base = 1_700_000_000_000
+    store.insert_event(
+        {
+            "event_uid": "filter-1",
+            "device_id": "ecg-01",
+            "kind": "tachy",
+            "severity": "high",
+            "state": "off",
+            "source": "cloud",
+            "t_start_ms": base,
+            "t_end_ms": base + 5_000,
+        }
+    )
+    store.insert_event(
+        {
+            "event_uid": "filter-2",
+            "device_id": "ecg-02",
+            "kind": "sos",
+            "severity": "critical",
+            "state": "on",
+            "source": "edge",
+            "t_start_ms": base + 60_000,
+        }
+    )
+    overlap = await client.get(
+        "/api/devices/ecg-01/events",
+        params={"from": (base + 4_000) // 1000, "to": (base + 6_000) // 1000},
+        headers=auth_headers,
+    )
+    assert [item["event_uid"] for item in overlap.json()] == ["filter-1"]
+
+    outside = await client.get(
+        "/api/devices/ecg-01/events",
+        params={"from": (base + 10_000) // 1000, "to": (base + 20_000) // 1000},
+        headers=auth_headers,
+    )
+    assert outside.json() == []
+
+    state = await client.get(
+        "/api/events",
+        params={"state": "on", "from": base // 1000 - 10, "to": base // 1000 + 120},
+        headers=auth_headers,
+    )
+    assert [item["event_uid"] for item in state.json()] == ["filter-2"]
+
+    severity = await client.get(
+        "/api/events",
+        params={"severity": "high", "from": base // 1000 - 10, "to": base // 1000 + 120},
+        headers=auth_headers,
+    )
+    assert [item["event_uid"] for item in severity.json()] == ["filter-1"]
+
+
+async def test_csv_export_bom_and_fields(client, store, auth_headers):
+    base = 1_700_000_000_000
+    store.insert_vitals(
+        [
+            {
+                "device_id": "ecg-01",
+                "t_ms": base,
+                "hr": 74,
+                "rr_ms": 810,
+                "sqi": 96,
+                "rhythm_code": 1,
+                "posture": "sitting",
+                "motion_score": 8,
+                "temp_c": 24.6,
+                "humi_pct": 52.3,
+                "press_hpa": 1013.2,
+                "lux": 320,
+                "env_level": "comfort",
+                "net": "wifi",
+                "source": "live",
+            }
+        ]
+    )
+    response = await client.get(
+        "/api/devices/ecg-01/export.csv",
+        params={"from": (base // 1000) - 1, "to": (base // 1000) + 1},
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    assert response.content.startswith(b"\xef\xbb\xbf")
+    text = response.content.decode("utf-8-sig")
+    lines = text.strip().splitlines()
+    assert lines[0] == (
+        "timestamp_ms,iso_time,device,hr_bpm,rr_ms,sqi,posture,motion_score,"
+        "temp_c,humi_pct,press_hpa,lux,env_level,net,source"
+    )
+    assert str(base) in lines[1]
+    assert "ecg-01" in lines[1]
+    assert "live" in lines[1]
+    assert "attachment" in response.headers["content-disposition"]
+
+
+async def test_links_endpoint_returns_switch_and_backfill_records(
+    client, store, auth_headers
+):
+    store.insert_link_log(
+        "ecg-01",
+        ts_ms=1000,
+        event="switch",
+        net="4g",
+        from_net="wifi",
+        to_net="4g",
+        reason="pong_timeout",
+        detail={"switch_ms": 840},
+    )
+    store.insert_link_log(
+        "ecg-01",
+        ts_ms=2000,
+        event="backfill_complete",
+        batch_id=7,
+        blocks=50,
+        pending_blocks=0,
+        detail={"sync_pct": 100.0},
+    )
+    response = await client.get(
+        "/api/devices/ecg-01/links", headers=auth_headers
+    )
+    assert response.status_code == 200
+    rows = response.json()
+    assert [row["event"] for row in rows] == ["backfill_complete", "switch"]
+    assert rows[0]["blocks"] == 50
+    assert rows[0]["detail"]["sync_pct"] == 100.0
+    assert rows[1]["from_net"] == "wifi"
+    assert rows[1]["to_net"] == "4g"
+    assert rows[1]["reason"] == "pong_timeout"
+    for key in (
+        "id",
+        "device_id",
+        "ts_ms",
+        "event",
+        "net",
+        "from_net",
+        "to_net",
+        "reason",
+        "batch_id",
+        "blocks",
+        "pending_blocks",
+        "detail",
+    ):
+        assert key in rows[0]
+
+
+async def test_unknown_devices_and_events_404(client, auth_headers):
+    for path in (
+        "/api/devices/nope",
+        "/api/devices/nope/vitals",
+        "/api/devices/nope/events",
+        "/api/devices/nope/config",
+        "/api/devices/nope/cmds",
+        "/api/devices/nope/links",
+        "/api/devices/nope/export.csv",
+    ):
+        response = await client.get(path, headers=auth_headers)
+        assert response.status_code == 404, path
+
+    missing_replay = await client.get(
+        "/api/events/999999/replay", headers=auth_headers
+    )
+    assert missing_replay.status_code == 404
+
+
+async def test_active_events_in_snapshot(client, manager, store, auth_headers):
+    base = 1_700_000_000_000
+    event = store.insert_event(
+        {
+            "event_uid": "active-1",
+            "device_id": "ecg-01",
+            "kind": "brady",
+            "severity": "high",
+            "state": "on",
+            "source": "edge",
+            "t_start_ms": base,
+        }
+    )
+    session = manager.get("ecg-01")
+    session.active_events[event["id"]] = event
+    session.recompute_alarms()
+
+    detail = await client.get("/api/devices/ecg-01", headers=auth_headers)
+    assert detail.json()["active_alarm_count"] == 1
+    assert detail.json()["highest_severity"] == "high"
+    assert detail.json()["active_events"][0]["event_uid"] == "active-1"
+
+    status = await client.get(
+        "/api/status", params={"device": "ecg-01"}, headers=auth_headers
+    )
+    assert status.json()["active_alarm_count"] == 1
