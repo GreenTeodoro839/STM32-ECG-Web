@@ -101,21 +101,19 @@ watch(() => props.deviceId, render)
 </script>
 
 <template>
-  <ChartCard title="实时频谱" sub="FFT · 0–100 Hz">
+  <ChartCard title="频谱">
+    <template v-if="$slots.head" #head><slot name="head" /></template>
     <template #tools>
-      <span class="legend"><i class="k" :style="{ background: C.ecg }" />幅度谱</span>
-      <span class="legend"><i class="k thr" :style="notch ? { background: C.amber } : {}" />50 Hz 频点</span>
+      <span class="tag" :class="notch ? 'tag--good' : 'tag--muted'">50 Hz 陷波 {{ notch ? '开' : '关' }}</span>
     </template>
     <div ref="el" class="chart" />
-    <!-- 50 Hz 频点标注：x 轴固定 0–100 Hz，网格 left 40 / right 12，50 Hz 恰在绘图区中点 -->
-    <span v-if="info.ok" class="hz50 tnum" :class="{ notch }">{{ notch ? '50 Hz · 已陷波' : '50 Hz 工频' }}</span>
+    <span v-if="info.ok" class="hz50 tnum" :class="{ notch }">50 Hz</span>
     <div v-if="!info.ok" class="chart-empty">信号积累中…</div>
     <template #foot>
       <template v-if="info.ok">
-        <span>窗长<b>{{ (info.n / info.fs).toFixed(1) }}</b><i>s</i></span>
-        <span>分辨率<b>{{ (info.fs / info.n).toFixed(2) }}</b><i>Hz</i></span>
         <span>主峰<b>{{ info.mainF }}</b><i>Hz</i></span>
-        <span class="p50" :class="{ notch }">50 Hz 频点<b>{{ info.peak50.toFixed(1) }}</b><i>dB</i></span>
+        <span class="p50" :class="{ notch }">50 Hz<b>{{ info.peak50.toFixed(1) }}</b><i>dB</i></span>
+        <span>采样率<b>{{ info.fs }}</b><i>Hz</i></span>
       </template>
     </template>
   </ChartCard>

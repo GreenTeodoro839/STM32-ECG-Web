@@ -1,5 +1,5 @@
 <script setup>
-/* 图表卡片外壳：标题 + 图例/工具插槽 + 自适应绘图区 + 统计页脚 */
+/* 图表卡片外壳：标题（或自定义标签页插槽）+ 工具插槽 + 自适应绘图区 + 简洁页脚 */
 defineProps({
   title: { type: String, default: '' },
   sub: { type: String, default: '' },
@@ -9,8 +9,10 @@ defineProps({
 <template>
   <section class="card chart-card">
     <header class="card-hd">
-      <span class="card-title">{{ title }}</span>
-      <span v-if="sub" class="card-sub">{{ sub }}</span>
+      <slot name="head">
+        <span class="card-title">{{ title }}</span>
+        <span v-if="sub" class="card-sub">{{ sub }}</span>
+      </slot>
       <span class="grow" />
       <slot name="tools" />
     </header>
@@ -25,7 +27,7 @@ defineProps({
 
 <style scoped>
 .plot {
-  padding: 6px 6px 4px;
+  padding: 4px 8px 4px;
   display: flex;
   flex-direction: column;
 }
@@ -39,24 +41,24 @@ defineProps({
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 12px;
-  padding: 5px 12px 7px;
+  gap: 14px;
+  padding: 6px 14px 8px;
   border-top: 1px solid var(--line-1);
   font-size: 12px;
   color: var(--ink-3);
   font-variant-numeric: tabular-nums;
-  min-height: 28px;
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .card-ft :deep(b) {
   font-weight: 600;
   color: var(--ink-1);
-  margin-left: 3px;
+  margin-left: 4px;
 }
 
 .card-ft :deep(i) {
   font-style: normal;
-  margin-left: 1px;
+  margin-left: 2px;
 }
 </style>

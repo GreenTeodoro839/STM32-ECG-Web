@@ -1,11 +1,10 @@
 <script setup>
-/* 实时事件流：按 全部/危急/心律/安全/环境/系统 筛选；点击任意事件打开双轨回放；支持一键确认 */
+/* 事件记录：按分类筛选；点击带波形/加速度的事件打开回放；活跃告警支持一键确认 */
 import { computed, ref } from 'vue'
 import Icon from '../ui/Icon.vue'
 import SeverityTag from '../ui/SeverityTag.vue'
-import SourceTag from '../ui/SourceTag.vue'
 import { state, isOn } from '../../stores/registry'
-import { EVENT_FILTERS, fmtDateTime, fmtElapsed, inGroup, kindLabel } from '../../core/format'
+import { EVENT_FILTERS, fmtClock, fmtDateTime, fmtElapsed, inGroup, kindLabel } from '../../core/format'
 import { openReplay } from '../../stores/ui'
 import { ackEvent } from '../../composables/useAck'
 import { canManage } from '../../core/rbac'
@@ -22,14 +21,11 @@ const canAck = computed(() => !props.readonly && canManage(props.deviceId))
 const filter = ref('all')
 const ackingId = ref(null)
 
-const counts = computed(() => {
-  const c = {}
-  for (const f of EVENT_FILTERS) c[f.key] = 0
-  for (const e of state.events[props.deviceId] ?? []) {
-    for (const f of EVENT_FILTERS) if (inGroup(e, f.key)) c[f.key]++
-  }
-  return c
-})
+/** 精简筛选栏：去掉冗余的「系统」子类，保留全部与临床分类 */
+const filters = EVENT_FILTERS.filter((f) => f.key !== 'system')
+
+const activeCount = computed(() => state.active[props.deviceId]?.length ?? 0)
+const critCount = computed(() => (state.events[props.deviceId] ?? []).filter((e) => inGroup(e, 'critical')).length)
 
 const list = computed(() => {
   const out = []
@@ -41,7 +37,6 @@ const list = computed(() => {
 })
 
 const replayable = (e) => !!(e.has_wave || e.has_acc)
-/** 提示级事件（症状打标 / 链路切换等）不需要确认 */
 const sevCanAck = (e) => e.severity !== 'info'
 
 function open(e) {
@@ -62,28 +57,26 @@ async function ack(e) {
 <template>
   <section class="card stream" :class="{ compact }">
     <header class="card-hd">
-      <span class="card-title">实时事件流</span>
-      <span class="card-sub">Events</span>
+      <span class="card-title">事件记录</span>
       <span class="grow" />
-      <span class="tag tag--muted tnum">{{ state.active[deviceId]?.length ?? 0 }} 活跃</span>
+      <span v-if="activeCount > 0" class="tag tag--high tnum">{{ activeCount }} 活跃</span>
+      <div class="filters" role="tablist" aria-label="事件筛选">
+        <button
+          v-for="f in filters"
+          :key="f.key"
+          type="button"
+          class="fbtn"
+          :class="{ 'is-on': filter === f.key, crit: f.key === 'critical' && critCount > 0 }"
+          @click="filter = f.key"
+        >
+          {{ f.label }}
+        </button>
+      </div>
     </header>
-
-    <div class="filters">
-      <button
-        v-for="f in EVENT_FILTERS"
-        :key="f.key"
-        type="button"
-        class="fbtn tnum"
-        :class="{ 'is-on': filter === f.key, crit: f.key === 'critical' && counts[f.key] > 0 }"
-        @click="filter = f.key"
-      >
-        {{ f.label }}<em v-if="counts[f.key]">{{ counts[f.key] > 99 ? '99+' : counts[f.key] }}</em>
-      </button>
-    </div>
 
     <div class="list">
       <div v-if="!list.length" class="empty">
-        <Icon :name="filter === 'all' ? 'list' : 'filter'" :size="22" />
+        <Icon :name="filter === 'all' ? 'list' : 'filter'" :size="20" />
         {{ filter === 'all' ? '暂无事件记录' : '该分类下暂无事件' }}
       </div>
       <div
@@ -93,24 +86,20 @@ async function ack(e) {
         :class="[e.severity, { on: isOn(e), go: replayable(e) }]"
         :role="replayable(e) ? 'button' : undefined"
         :tabindex="replayable(e) ? 0 : undefined"
+        :title="fmtDateTime(e.t_start_ms, true)"
         @click="open(e)"
         @keydown.enter="open(e)"
       >
         <i class="bar" />
         <div class="main">
           <div class="l1">
-            <span class="time tnum">{{ fmtDateTime(e.t_start_ms) }}</span>
-            <SeverityTag :severity="e.severity" :pulse="isOn(e) && e.severity === 'critical'" />
+            <SeverityTag v-if="e.severity !== 'info'" :severity="e.severity" :icon="false" :pulse="isOn(e) && e.severity === 'critical'" />
             <span class="kind">{{ kindLabel(e.kind) }}</span>
-            <SourceTag v-if="e.source === 'backfill' || e.source === 'cloud' || e.source === 'rule'" :source="e.source" />
+            <span class="time tnum">{{ fmtClock(e.t_start_ms) }}</span>
           </div>
-          <div class="l2 ellipsis">{{ e.title }}</div>
+          <div v-if="!compact && e.title && e.title !== kindLabel(e.kind)" class="l2 ellipsis">{{ e.title }}</div>
         </div>
         <div class="side">
-          <span v-if="isOn(e)" class="st live tnum">活跃 {{ fmtElapsed((state.now - e.t_start_ms) / 1000) }}</span>
-          <span v-else-if="e.duration_s != null" class="st tnum">{{ e.duration_s < 1.5 ? '瞬时' : `持续 ${fmtElapsed(e.duration_s)}` }}</span>
-          <span v-else class="st">已完结</span>
-          <span v-if="e.ack_by" class="st ok" :title="`响应耗时 ${e.ack_latency_s ?? '--'} s`">{{ e.ack_by }} 已确认</span>
           <button
             v-if="isOn(e) && !e.ack_by && sevCanAck(e) && canAck"
             type="button"
@@ -121,7 +110,9 @@ async function ack(e) {
           >
             确认
           </button>
-          <Icon v-if="replayable(e)" name="chevron-right" :size="16" class="chev" />
+          <span v-else-if="isOn(e)" class="st live tnum">{{ fmtElapsed((state.now - e.t_start_ms) / 1000) }}</span>
+          <span v-else-if="e.ack_by" class="st ok">已确认</span>
+          <Icon v-if="replayable(e)" name="chevron-right" :size="15" class="chev" />
         </div>
       </div>
     </div>
@@ -134,28 +125,20 @@ async function ack(e) {
 }
 
 .filters {
-  display: flex;
-  gap: 4px;
-  padding: 8px 10px 6px;
-  flex: 0 0 auto;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.filters::-webkit-scrollbar {
-  display: none;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-sm);
+  background: var(--bg-2);
 }
 
 .fbtn {
   height: 24px;
-  padding: 0 9px;
-  border-radius: 12px;
+  padding: 0 8px;
+  border-radius: 4px;
   font-size: 12px;
   color: var(--ink-3);
   white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
   transition:
     background-color 0.15s var(--ease),
     color 0.15s var(--ease);
@@ -170,33 +153,22 @@ async function ack(e) {
   color: var(--ink-1);
 }
 
-.fbtn em {
-  font-style: normal;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 0 4px;
-  border-radius: 7px;
-  background: var(--bg-3);
-  color: var(--ink-2);
-}
-
-.fbtn.crit em {
-  background: var(--red);
-  color: #fff;
+.fbtn.crit:not(.is-on) {
+  color: var(--red);
 }
 
 .list {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 6px 8px;
+  padding: 2px 8px 8px;
 }
 
 .ev {
   display: flex;
-  gap: 8px;
+  gap: 10px;
   align-items: center;
-  padding: 7px 8px 7px 0;
+  padding: 8px 8px 8px 12px;
   border-radius: var(--r-sm);
   position: relative;
   transition: background-color 0.12s var(--ease);
@@ -217,11 +189,11 @@ async function ack(e) {
 
 .bar {
   position: absolute;
-  left: 0;
-  top: 8px;
-  bottom: 8px;
+  left: 2px;
+  top: 9px;
+  bottom: 9px;
   width: 3px;
-  border-radius: 0 2px 2px 0;
+  border-radius: 2px;
   background: var(--bg-4);
 }
 
@@ -238,15 +210,6 @@ async function ack(e) {
   background: var(--amber);
 }
 
-.ev.info .bar {
-  background: var(--info);
-  opacity: 0.6;
-}
-
-.ev {
-  padding-left: 12px;
-}
-
 .main {
   flex: 1 1 auto;
   min-width: 0;
@@ -259,24 +222,25 @@ async function ack(e) {
   min-width: 0;
 }
 
-.time {
-  font-size: 11.5px;
-  color: var(--ink-3);
-  white-space: nowrap;
-}
-
 .kind {
-  font-size: 12.5px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   color: var(--ink-1);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.time {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  margin-left: auto;
+}
+
 .l2 {
   font-size: 12px;
-  color: var(--ink-2);
+  color: var(--ink-3);
   margin-top: 2px;
 }
 
@@ -285,38 +249,30 @@ async function ack(e) {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  max-width: 46%;
 }
 
 .st {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--ink-3);
   white-space: nowrap;
-  padding: 1px 6px;
-  border-radius: 8px;
-  background: var(--bg-2);
 }
 
 .st.live {
   color: var(--red);
-  background: var(--red-a08);
+  font-weight: 600;
 }
 
 .ev.warn.on .st.live {
   color: var(--amber);
-  background: var(--amber-a08);
 }
 
 .st.ok {
   color: var(--ecg);
-  background: var(--ecg-a08);
 }
 
 .ack {
   --btn-h: 24px;
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: 12px;
 }
 
@@ -326,9 +282,5 @@ async function ack(e) {
 
 .ev.go:hover .chev {
   color: var(--ink-1);
-}
-
-.compact .l2 {
-  display: none;
 }
 </style>

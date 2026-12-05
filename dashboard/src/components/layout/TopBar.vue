@@ -1,220 +1,169 @@
 <script setup>
-/* 顶部状态条：床位切换 / 在线状态 / 双网链路 / SDRAM 补传 / 演示模式 / 报警声 /
-   手机扫码 / 控制台 / 账号菜单（角色徽章、修改密码、退出登录）/ 实时时钟 */
+/* 顶栏（v2 精简版）
+   左：当前上下文 —— 单床页面显示床位切换 + 「设备控制」入口；其它页面显示页面标题
+   右：链路状态（一行，详情放悬停提示）· 报警声音 · 账号菜单 · 时钟
+   其余低频功能（扫码、演示开关、演练控制台、修改密码…）全部收进账号菜单 */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import Icon from '../ui/Icon.vue'
-import LinkCapsule from './LinkCapsule.vue'
-import SdramCapsule from './SdramCapsule.vue'
+import SignalBars from '../ui/SignalBars.vue'
 import { useCurrentDevice } from '../../composables/useCurrentDevice'
 import { state } from '../../stores/registry'
 import { streamState } from '../../stores/streams'
 import { auth, displayName } from '../../api/auth'
 import { roleInfo, roleOf } from '../../core/rbac'
-import { setSoundEnabled, snoozeAudio, snoozeLeft, sound } from '../../stores/alarm'
+import { setSoundEnabled, snoozeLeft, sound } from '../../stores/alarm'
 import { openAddDevice, openChangePassword, openDrawer, ui } from '../../stores/ui'
 import { logoutSession, switchMode } from '../../stores/boot'
-import { fmtClock } from '../../core/format'
+import { csqBars, fmtClock, fmtNum, rssiBars } from '../../core/format'
 
-const router = useRouter()
+const route = useRoute()
 const { id, snap, goto } = useCurrentDevice()
 
 const hasDevices = computed(() => state.order.length > 0)
+/** 单床上下文页面：顶栏显示床位切换与链路状态 */
+const deviceScoped = computed(() => route.name === 'monitor' || route.name === 'history')
 const online = computed(() => !!snap.value && snap.value.online !== false)
 const ws = computed(() => (id.value ? streamState[id.value] ?? 'idle' : 'idle'))
-const wsHint = computed(
-  () =>
-    ({
-      connecting: '实时流连接中',
-      open: '实时流已连接',
-      closed: '实时流已断开，自动重连中',
-      unknown: '未知设备（4404）',
-      forbidden: '无设备访问权限（4403）',
-      idle: '未连接',
-    })[ws.value] ?? '',
-)
-const progress = computed(() => (id.value ? state.backfill[id.value] ?? null : null))
+const wsBad = computed(() => ['connecting', 'closed', 'unknown', 'forbidden'].includes(ws.value))
+const wsText = computed(() => ({ unknown: '未知设备', forbidden: '无权限' })[ws.value] ?? '重连中')
 const demo = computed(() => state.mode === 'demo')
 const snoozed = computed(() => sound.enabled && snoozeLeft() > 0)
 
+/* 链路：一行摘要，完整指标放进 title */
+const link = computed(() => snap.value?.link ?? null)
+const net = computed(() => link.value?.net ?? 'wifi')
+const bars = computed(() => (net.value === 'wifi' ? rssiBars(link.value?.wifi_rssi) : csqBars(link.value?.csq)))
+const linkTip = computed(() => {
+  const l = link.value
+  if (!l) return ''
+  const sig = net.value === 'wifi' ? `${l.wifi_rssi ?? '--'} dBm` : `CSQ ${l.csq ?? '--'}`
+  return `${net.value === 'wifi' ? 'WiFi' : '4G'} ${sig} · 延迟 ${l.delay_ms ?? '--'} ms · 丢帧 ${fmtNum(l.loss_pct, 1)}% · 累计切换 ${l.switch_count ?? 0} 次`
+})
+/* SDRAM 补传：只在补传进行中出现 */
+const sync = computed(() => {
+  const p = id.value ? state.backfill[id.value] : null
+  if (p?.syncing) return Math.round(p.sync_pct ?? 0)
+  const pend = snap.value?.sdram?.pending_blocks ?? 0
+  return pend > 0 ? Math.round(snap.value?.sdram?.sync_pct ?? 0) : null
+})
+
 const userName = computed(() => displayName())
+const initial = computed(() => (userName.value || '?').trim().slice(0, 1).toUpperCase())
 const devRole = computed(() => (id.value && snap.value ? roleInfo(roleOf(id.value)) : null))
-const userMenuOpen = ref(false)
+const menuOpen = ref(false)
 const menuRef = ref(null)
 
-function toggleSound() {
-  setSoundEnabled(!sound.enabled)
-}
-
 function onDocClick(e) {
-  if (userMenuOpen.value && menuRef.value && !menuRef.value.contains(e.target)) {
-    userMenuOpen.value = false
-  }
+  if (menuOpen.value && menuRef.value && !menuRef.value.contains(e.target)) menuOpen.value = false
 }
 onMounted(() => document.addEventListener('pointerdown', onDocClick))
 onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocClick))
 
-function doAddDevice() {
-  userMenuOpen.value = false
-  openAddDevice()
+function pick(fn) {
+  menuOpen.value = false
+  fn()
 }
-
-function doManageDevices() {
-  userMenuOpen.value = false
-  router.push('/devices')
-}
-
-function doChangePw() {
-  userMenuOpen.value = false
-  openChangePassword()
-}
-
-function doLogout() {
-  userMenuOpen.value = false
-  logoutSession({ reason: demo.value ? '' : '已退出账号登录', redirect: true })
-}
+const doLogout = () => logoutSession({ reason: demo.value ? '' : '已退出账号登录', redirect: true })
 </script>
 
 <template>
   <header class="topbar">
-    <div class="grp">
-      <template v-if="hasDevices">
-        <label class="bed">
-          <Icon name="ward" :size="15" class="bed-ico" />
-          <select class="select bed-select" :value="id" aria-label="当前床位" @change="goto($event.target.value)">
-            <option v-for="d in state.order" :key="d" :value="d">{{ state.devices[d]?.bed_name || d }}</option>
-            <option v-if="id && !state.order.includes(id)" :value="id">{{ id }}（未知床位）</option>
-          </select>
-        </label>
-        <span class="online tnum" :class="online ? 'on' : 'off'" :title="online ? '设备在线' : '设备离线'">
-          <i class="dot" :class="online ? 'dot--good' : ''" />
-          {{ online ? '在线' : '离线' }}
+    <!-- 左：上下文 -->
+    <template v-if="deviceScoped && hasDevices">
+      <label class="bed" :title="online ? '设备在线' : '设备离线'">
+        <i class="dot" :class="online ? 'dot--good' : ''" />
+        <select class="bed-select" :value="id" aria-label="切换床位" @change="goto($event.target.value)">
+          <option v-for="d in state.order" :key="d" :value="d">{{ state.devices[d]?.bed_name || d }}</option>
+          <option v-if="id && !state.order.includes(id)" :value="id">{{ id }}（未知床位）</option>
+        </select>
+        <Icon name="chevron-down" :size="14" class="bed-caret" />
+      </label>
+      <span v-if="!online" class="state off">离线</span>
+      <button v-if="route.name === 'monitor'" type="button" class="btn btn--sm btn--ghost ctl-btn" @click="openDrawer('quick')">
+        <Icon name="sliders" :size="14" />
+        设备控制
+      </button>
+    </template>
+    <h1 v-else class="page-title">{{ route.meta?.title }}</h1>
+
+    <span class="grow" />
+
+    <!-- 右：状态 -->
+    <div class="status">
+      <span v-if="state.backend === 'down'" class="state warn" title="监护后端 /api 不可达，正在重试">
+        <Icon name="cloud-off" :size="14" />后端离线
+      </span>
+      <template v-else-if="deviceScoped && hasDevices && snap">
+        <span v-if="wsBad" class="state warn"><i class="dot dot--warn blink" />{{ wsText }}</span>
+        <span v-if="sync != null" class="state cyan tnum" title="断网期间缓存在设备 SDRAM 的数据正在补传">
+          <Icon name="chip" :size="14" />补传 {{ sync }}%
+        </span>
+        <span v-if="online" class="link tnum" :title="linkTip">
+          <Icon :name="net === 'wifi' ? 'wifi' : 'signal'" :size="15" />
+          {{ net === 'wifi' ? 'WiFi' : '4G' }}
+          <SignalBars :bars="bars" :height="11" />
+          <span class="muted">{{ link?.delay_ms ?? '--' }} ms</span>
         </span>
       </template>
-      <button v-else type="button" class="btn btn--sm btn--ecg" @click="openAddDevice">
-        <Icon name="plus" :size="14" />
-        添加 / 绑定设备
+      <button v-if="demo" type="button" class="demo-pill" title="当前为演示数据 · 点击打开演练控制台" @click="ui.demo = true">
+        演示
       </button>
-
-      <span v-if="ws === 'connecting' || ws === 'closed' || ws === 'unknown' || ws === 'forbidden'" class="ws tnum" :title="wsHint">
-        <i class="dot dot--warn blink" />
-        {{ ws === 'unknown' ? '未知设备' : ws === 'forbidden' ? '无权限' : '重连中' }}
-      </span>
-      <span v-if="state.backend === 'down'" class="ws tnum" title="监护后端 /api 不可达，正在重试">
-        <Icon name="cloud-off" :size="13" />
-        后端离线
-      </span>
-      <span v-if="demo" class="tag tag--cyan demo-tag" title="当前为内置演示引擎驱动的仿真数据">
-        <Icon name="flask" :size="12" />
-        演示数据
-      </span>
     </div>
 
-    <div v-if="hasDevices" class="grp grow center-grp">
-      <LinkCapsule :link="snap?.link" :offline="!online" />
-      <SdramCapsule :snap="snap" :progress="progress" />
-    </div>
-    <div v-else class="grow" />
+    <button
+      type="button"
+      class="icon-btn"
+      :class="{ muted: !sound.enabled }"
+      :title="sound.enabled ? (snoozed ? `报警声音暂停中（${snoozeLeft()} s）` : '报警声音：开 · 点击关闭') : '报警声音：关 · 点击开启'"
+      :aria-pressed="sound.enabled"
+      aria-label="报警声音开关"
+      @click="setSoundEnabled(!sound.enabled)"
+    >
+      <Icon :name="sound.enabled && !snoozed ? 'volume' : 'volume-off'" :size="18" />
+    </button>
 
-    <div class="grp right">
-      <label class="demo-switch" :class="{ on: demo }" title="演示模式：本地运行 4 床位多模态仿真引擎，不连接后端">
-        <span class="demo-switch-txt">{{ demo ? '演示模式' : '真实后端' }}</span>
-        <button
-          type="button"
-          class="switch"
-          :class="{ 'is-on': demo }"
-          role="switch"
-          :aria-checked="demo"
-          aria-label="演示模式开关"
-          @click="switchMode(demo ? 'live' : 'demo')"
-        />
-      </label>
-      <button v-if="demo" type="button" class="btn btn--sm console-btn" @click="ui.demo = true">
-        <Icon name="sliders" :size="14" />
-        演练控制台
+    <div ref="menuRef" class="acct">
+      <button type="button" class="acct-btn" :aria-expanded="menuOpen" aria-haspopup="menu" @click="menuOpen = !menuOpen">
+        <span class="avatar">{{ initial }}</span>
+        <span class="acct-name">{{ userName }}</span>
+        <Icon name="chevron-down" :size="13" class="muted" />
       </button>
 
-      <span class="vsep" />
-
-      <button
-        type="button"
-        class="icon-btn"
-        :class="{ 'is-on': sound.enabled }"
-        :title="sound.enabled ? (snoozed ? `报警声音已开启（静音暂停 ${snoozeLeft()} s）` : '报警声音已开启 · 点击关闭') : '报警声音已关闭 · 点击开启'"
-        :aria-pressed="sound.enabled"
-        aria-label="报警声音开关"
-        @click="toggleSound()"
-      >
-        <Icon :name="sound.enabled ? 'volume' : 'volume-off'" :size="18" />
-      </button>
-      <button
-        v-if="sound.enabled"
-        type="button"
-        class="snooze tnum"
-        :title="snoozed ? '点击取消静音暂停' : '报警声音暂停 2 分钟（出现新的危急报警时自动恢复）'"
-        @click="snoozed ? snoozeAudio(0) : snoozeAudio(120)"
-      >
-        {{ snoozed ? `静音 ${snoozeLeft()}s` : '静音 2 分' }}
-      </button>
-
-      <button
-        v-if="hasDevices"
-        type="button"
-        class="icon-btn"
-        title="手机扫码：打开当前床位的手机端值班视图"
-        aria-label="手机扫码"
-        @click="ui.qr = true"
-      >
-        <Icon name="qr" :size="18" />
-      </button>
-
-      <button
-        v-if="hasDevices"
-        type="button"
-        class="icon-btn"
-        title="设备配置与远程控制抽屉"
-        aria-label="设备控制台"
-        @click="openDrawer('config')"
-      >
-        <Icon name="sliders" :size="18" />
-      </button>
-
-      <!-- 账号菜单 -->
-      <div ref="menuRef" class="acct-wrap">
-        <button type="button" class="acct-btn" :aria-expanded="userMenuOpen" @click="userMenuOpen = !userMenuOpen">
-          <span class="avatar"><Icon name="user" :size="14" /></span>
-          <span class="acct-name ellipsis">{{ userName }}</span>
-          <span v-if="devRole" class="tag role-pill" :class="`tag--${devRole.tone}`">{{ devRole.label }}</span>
-          <span v-else-if="auth.user?.is_admin" class="tag role-pill tag--good">管理员</span>
-          <Icon name="chevron-down" :size="13" class="caret" />
-        </button>
-
-        <div v-if="userMenuOpen" class="acct-menu rise-in" role="menu">
-          <div class="acct-hd">
-            <b>{{ userName }}</b>
-            <span class="mono">@{{ auth.user?.username ?? 'guest' }}</span>
-            <div v-if="devRole" class="acct-role">
-              当前设备权限：<span class="tag" :class="`tag--${devRole.tone}`">{{ devRole.label }}</span>
-            </div>
-          </div>
-          <button type="button" class="m-item" role="menuitem" @click="doAddDevice">
-            <Icon name="plus" :size="15" />添加 / 绑定设备
-          </button>
-          <button type="button" class="m-item" role="menuitem" @click="doManageDevices">
-            <Icon name="users" :size="15" />设备与共享管理
-          </button>
-          <button type="button" class="m-item" role="menuitem" @click="doChangePw">
-            <Icon name="key" :size="15" />修改密码
-          </button>
-          <div class="m-sep" />
-          <button type="button" class="m-item danger" role="menuitem" @click="doLogout">
-            <Icon name="logout" :size="15" />{{ demo ? '退出演示并登录' : '退出登录' }}
-          </button>
+      <div v-if="menuOpen" class="menu" role="menu">
+        <div class="acct-hd">
+          <b>{{ userName }}</b>
+          <span>@{{ auth.user?.username ?? 'guest' }}<template v-if="devRole"> · {{ devRole.label }}</template></span>
         </div>
+        <button type="button" class="menu-item" role="menuitem" @click="pick(openAddDevice)">
+          <Icon name="plus" :size="15" />添加 / 绑定设备
+        </button>
+        <button v-if="hasDevices" type="button" class="menu-item" role="menuitem" @click="pick(() => (ui.qr = true))">
+          <Icon name="qr" :size="15" />在手机上查看
+        </button>
+        <button type="button" class="menu-item" role="menuitem" @click="pick(openChangePassword)">
+          <Icon name="key" :size="15" />修改密码
+        </button>
+        <div class="menu-sep" />
+        <template v-if="demo">
+          <button type="button" class="menu-item" role="menuitem" @click="pick(() => (ui.demo = true))">
+            <Icon name="flask" :size="15" />演练控制台
+          </button>
+          <button type="button" class="menu-item" role="menuitem" @click="pick(() => switchMode('live'))">
+            <Icon name="swap" :size="15" />切换到真实后端
+          </button>
+        </template>
+        <button v-else type="button" class="menu-item" role="menuitem" @click="pick(() => switchMode('demo'))">
+          <Icon name="flask" :size="15" />进入演示模式
+        </button>
+        <div class="menu-sep" />
+        <button type="button" class="menu-item danger" role="menuitem" @click="pick(doLogout)">
+          <Icon name="logout" :size="15" />{{ demo ? '退出演示' : '退出登录' }}
+        </button>
       </div>
-
-      <span class="clock tnum" aria-label="实时时钟">{{ fmtClock(state.now) }}</span>
     </div>
+
+    <span class="clock tnum" aria-label="当前时间">{{ fmtClock(state.now) }}</span>
   </header>
 </template>
 
@@ -224,299 +173,216 @@ function doLogout() {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 14px 0 12px;
-  background: var(--bg-1);
+  gap: 10px;
+  padding: 0 16px 0 18px;
   border-bottom: 1px solid var(--line-1);
   min-width: 0;
   position: relative;
   z-index: 20;
 }
 
-.grp {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 0 0 auto;
-}
-
-.center-grp {
-  flex: 0 1 auto;
-  justify-content: center;
-}
-
-.right {
-  margin-left: auto;
-}
-
-.bed {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--ink-3);
-}
-
-.bed-select {
-  height: 30px;
+.page-title {
+  font-size: 15px;
   font-weight: 600;
-  max-width: 210px;
-  min-width: 146px;
-  background-color: var(--bg-2);
-}
-
-.online,
-.ws {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  font-weight: 600;
-  padding: 0 8px;
-  height: 24px;
-  border-radius: 12px;
+  color: var(--ink-1);
   white-space: nowrap;
 }
 
-.online.on {
-  color: var(--ecg);
-  background: var(--ecg-a08);
+/* 床位切换：看起来像标题，点开是原生下拉 */
+.bed {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px 0 10px;
+  margin-left: -10px;
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  min-width: 0;
+  transition: background-color 0.15s var(--ease);
 }
 
-.online.off {
+.bed:hover {
+  background: var(--bg-2);
+}
+
+.bed-select {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  outline: none;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-1);
+  padding-right: 18px;
+  margin-right: -18px;
+  cursor: pointer;
+  max-width: 260px;
+  text-overflow: ellipsis;
+}
+
+.bed-select option {
+  background: var(--bg-2);
+  color: var(--ink-1);
+  font-size: 13px;
+}
+
+.bed-caret {
+  color: var(--ink-3);
+  pointer-events: none;
+}
+
+.ctl-btn {
   color: var(--ink-2);
-  background: var(--bg-3);
 }
 
-.ws {
+.status {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  margin-right: 4px;
+}
+
+.state,
+.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+.state.warn {
   color: var(--amber);
-  background: var(--amber-a08);
+}
+
+.state.cyan {
+  color: var(--cyan);
+}
+
+.state.off {
+  color: var(--ink-3);
+  font-size: 12.5px;
+}
+
+.link {
+  cursor: default;
+}
+
+.muted {
+  color: var(--ink-3);
 }
 
 .blink {
   animation: blink 1s steps(1) infinite;
 }
 
-.demo-tag {
-  letter-spacing: 0.04em;
-}
-
-.demo-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  cursor: pointer;
-  color: var(--ink-3);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.demo-switch.on {
-  color: var(--cyan);
-}
-
-.demo-switch-txt {
-  font-weight: 600;
-}
-
-.demo-switch .switch {
-  pointer-events: none;
-}
-
-.console-btn {
-  color: var(--cyan);
-  border-color: var(--cyan-a32);
-  background: var(--cyan-a10);
-}
-
-.vsep {
-  width: 1px;
+.demo-pill {
   height: 22px;
-  background: var(--line-2);
-}
-
-.snooze {
-  height: 26px;
   padding: 0 9px;
-  border-radius: 13px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-2);
-  color: var(--ink-2);
+  border-radius: 11px;
   font-size: 12px;
+  font-weight: 600;
+  color: var(--cyan);
+  background: var(--cyan-a10);
   white-space: nowrap;
+  transition: background-color 0.15s var(--ease);
 }
 
-.snooze:hover {
-  color: var(--ink-1);
-  border-color: var(--line-3);
+.demo-pill:hover {
+  background: var(--cyan-a18);
 }
 
-/* 账号菜单 */
-.acct-wrap {
+.icon-btn.muted {
+  color: var(--ink-4);
+}
+
+/* 账号 */
+.acct {
   position: relative;
 }
 
 .acct-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  max-width: 210px;
-  padding: 0 9px 0 6px;
-  border-radius: var(--r-sm);
-  border: 1px solid var(--line-2);
-  background: var(--bg-2);
+  gap: 8px;
+  height: 34px;
+  padding: 0 8px 0 4px;
+  border-radius: 17px;
   color: var(--ink-1);
-  font-size: 12.5px;
-  font-weight: 600;
-  transition:
-    border-color 0.15s var(--ease),
-    background-color 0.15s var(--ease);
+  font-size: 13px;
+  transition: background-color 0.15s var(--ease);
 }
 
 .acct-btn:hover {
-  border-color: var(--line-3);
-  background: var(--bg-3);
+  background: var(--bg-2);
 }
 
 .avatar {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border-radius: 50%;
   display: grid;
   place-items: center;
-  background: var(--blue-a18);
-  color: #9cc7ff;
+  background: var(--bg-4);
+  color: var(--ink-1);
+  font-size: 12px;
+  font-weight: 700;
   flex: 0 0 auto;
 }
 
 .acct-name {
-  max-width: 84px;
-}
-
-.role-pill {
-  height: 18px;
-  padding: 0 6px;
-  font-size: 10.5px;
-}
-
-.caret {
-  color: var(--ink-3);
-}
-
-.acct-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  width: 228px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  border-radius: var(--r-md);
-  box-shadow: var(--shadow-1);
-  padding: 6px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  z-index: 50;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .acct-hd {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   padding: 8px 10px 10px;
-  border-bottom: 1px solid var(--line-1);
-  margin-bottom: 4px;
 }
 
 .acct-hd b {
-  display: block;
   font-size: 13.5px;
   color: var(--ink-1);
 }
 
-.acct-hd > span {
-  font-size: 11.5px;
+.acct-hd span {
+  font-size: 12px;
   color: var(--ink-3);
-}
-
-.acct-role {
-  margin-top: 6px;
-  font-size: 11.5px;
-  color: var(--ink-3);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.m-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--r-sm);
-  color: var(--ink-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  text-align: left;
-  transition: background-color 0.12s var(--ease), color 0.12s var(--ease);
-}
-
-.m-item:hover {
-  background: var(--bg-3);
-  color: var(--ink-1);
-}
-
-.m-item.danger {
-  color: var(--red);
-}
-
-.m-item.danger:hover {
-  background: var(--red-a08);
-}
-
-.m-sep {
-  height: 1px;
-  background: var(--line-1);
-  margin: 4px 0;
 }
 
 .clock {
-  font-size: 20px;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: 0.02em;
   color: var(--ink-1);
-  min-width: 92px;
+  min-width: 70px;
   text-align: right;
+}
+
+@media (max-width: 1280px) {
+  .acct-name,
+  .link .muted {
+    display: none;
+  }
 }
 
 @media (max-width: 767px) {
   .topbar {
-    overflow-x: auto;
-    scrollbar-width: none;
+    padding: 0 10px;
+    gap: 6px;
   }
 
-  .topbar::-webkit-scrollbar {
+  .ctl-btn,
+  .clock,
+  .link {
     display: none;
-  }
-
-  .topbar .grp {
-    flex: 0 0 auto;
-  }
-
-  .topbar .right {
-    margin-left: 0;
-  }
-}
-
-@media (max-width: 1360px) {
-  .demo-switch-txt,
-  .snooze,
-  .role-pill {
-    display: none;
-  }
-
-  .clock {
-    font-size: 17px;
-    min-width: 78px;
   }
 }
 </style>

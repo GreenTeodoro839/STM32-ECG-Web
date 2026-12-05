@@ -63,7 +63,7 @@ export function valAxis(over = {}) {
 
 export const TOOLTIP = {
   trigger: 'axis',
-  backgroundColor: 'rgba(17,22,29,0.96)',
+  backgroundColor: 'rgba(27,29,33,0.97)',
   borderColor: C.line2,
   borderWidth: 1,
   padding: [8, 10],

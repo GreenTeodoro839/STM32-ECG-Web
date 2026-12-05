@@ -86,7 +86,7 @@ function grid(ctx, W, H, mid) {
   const mm = PX_PER_MM
   const bold = []
   ctx.lineWidth = 1 / geom.dpr
-  ctx.strokeStyle = 'rgba(140,180,215,0.085)'
+  ctx.strokeStyle = 'rgba(255,255,255,0.045)'
   ctx.beginPath()
   for (let k = Math.ceil(start.value / 0.04); k * 0.04 <= start.value + span(); k++) {
     if (k % 5 === 0) {
@@ -103,7 +103,7 @@ function grid(ctx, W, H, mid) {
     ctx.lineTo(W, y)
   }
   ctx.stroke()
-  ctx.strokeStyle = 'rgba(140,180,215,0.2)'
+  ctx.strokeStyle = 'rgba(255,255,255,0.11)'
   ctx.beginPath()
   for (const k of bold) {
     const x = xOf(k * 0.04)
@@ -593,7 +593,7 @@ defineExpose({ reset, beatCount: () => beats.length, accMarks: () => accMarks })
   gap: 2px;
   padding: 2px;
   border-radius: var(--r-sm);
-  background: rgba(17, 22, 29, 0.86);
+  background: rgba(21, 22, 26, 0.88);
   border: 1px solid var(--line-1);
 }
 

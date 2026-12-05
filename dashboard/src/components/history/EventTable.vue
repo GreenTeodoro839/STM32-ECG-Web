@@ -68,35 +68,20 @@ async function doAck(e) {
   <section class="card">
     <header class="card-hd wrap-hd">
       <span class="card-title">事件记录</span>
-      <span class="card-sub">Events</span>
+      <span class="tag tag--muted tnum">{{ rows.length }}</span>
       <span class="grow" />
-      <input v-model="q" class="input q" type="search" placeholder="搜索标题 / 类型" aria-label="搜索事件" />
-      <select v-model="kind" class="input sel" aria-label="事件类型">
+      <input v-model="q" class="input q" type="search" placeholder="搜索事件…" aria-label="搜索事件" />
+      <select v-model="kind" class="select sel" aria-label="事件类型">
         <option value="">全部类型</option>
         <option v-for="k in kinds" :key="k" :value="k">{{ KIND_LABEL[k] ?? k }}</option>
       </select>
-      <select v-model="ack" class="input sel" aria-label="确认状态">
+      <select v-model="ack" class="select sel" aria-label="确认状态">
         <option value="all">全部状态</option>
         <option value="active">仅活跃</option>
         <option value="unacked">未确认</option>
         <option value="acked">已确认</option>
       </select>
-      <div class="chips" role="group" aria-label="级别">
-        <button
-          v-for="s in SEV_ORDER"
-          :key="s"
-          type="button"
-          class="chip"
-          :class="{ 'is-on': sevs.includes(s) }"
-          :aria-pressed="sevs.includes(s)"
-          @click="sevs = toggled(s)"
-        >
-          <i class="dot" :class="`dot--${SEVERITY[s].tone === 'critical' ? 'high' : SEVERITY[s].tone}`" />
-          {{ SEVERITY[s].label }}
-        </button>
-      </div>
-      <button v-if="dirty" type="button" class="btn btn--sm btn--ghost" @click="reset">清除过滤</button>
-      <span class="tag tag--muted tnum">{{ rows.length }} / {{ total }}</span>
+      <button v-if="dirty" type="button" class="btn btn--sm btn--ghost" @click="reset">清除</button>
     </header>
 
     <div class="tbl-scroll">

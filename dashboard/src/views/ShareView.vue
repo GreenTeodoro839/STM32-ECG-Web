@@ -34,7 +34,7 @@ const deviceId = ref('')
 const strip = ref(null)
 const frozen = ref(false)
 const speed = ref(25)
-const sweep = ref(true)
+const sweep = ref(false)
 
 let release = null
 

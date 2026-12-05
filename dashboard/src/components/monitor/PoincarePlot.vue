@@ -125,18 +125,18 @@ watch(() => props.deviceId, render)
 </script>
 
 <template>
-  <ChartCard title="R-R 散点（Poincaré）" sub="HRV · 5 min">
+  <ChartCard title="R-R 散点">
+    <template v-if="$slots.head" #head><slot name="head" /></template>
     <template #tools>
       <span class="legend"><i class="k dot" :style="{ background: SERIES.hr }" />近 1 分钟</span>
       <span class="legend"><i class="k dot dim" :style="{ background: SERIES.hr }" />1–5 分钟</span>
     </template>
     <div ref="el" class="chart" />
-    <div v-if="stats.n < 8" class="chart-empty">R-R 间期积累中（{{ stats.n }}/8 搏）…</div>
+    <div v-if="stats.n < 8" class="chart-empty">R-R 间期积累中（{{ stats.n }}/8 搏）</div>
     <template #foot>
-      <span>散点<b>{{ stats.n }}</b></span>
-      <span>SD1<b>{{ fmtNum(stats.sd1, 0) }}</b><i>ms</i></span>
-      <span>SD2<b>{{ fmtNum(stats.sd2, 0) }}</b><i>ms</i></span>
-      <span class="dim-txt">短轴 SD1 反映逐搏快变异，长轴 SD2 反映慢变异</span>
+      <span>样本<b>{{ stats.n }}</b></span>
+      <span title="短轴 SD1 反映逐搏快变异">SD1<b>{{ fmtNum(stats.sd1, 0) }}</b><i>ms</i></span>
+      <span title="长轴 SD2 反映慢变异">SD2<b>{{ fmtNum(stats.sd2, 0) }}</b><i>ms</i></span>
     </template>
   </ChartCard>
 </template>

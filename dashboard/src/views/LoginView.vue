@@ -119,7 +119,7 @@ function enterDemo() {
             <path
               d="M3 21h8l3.5-10 5.5 18 4-12 2.2 4H37"
               fill="none"
-              stroke="#2ee66b"
+              stroke="var(--ecg)"
               stroke-width="2.6"
               stroke-linecap="round"
               stroke-linejoin="round"
@@ -127,14 +127,14 @@ function enterDemo() {
           </svg>
         </div>
         <div>
-          <h1>ECG-IoT 远程监护平台</h1>
-          <p class="sub">STM32F429 多模态心电监护 · 实时波形 · 报警规则与家人共享</p>
+          <h1>ECG 远程监护</h1>
+          <p class="sub">实时心电监护 · 家人共享 · 异常提醒</p>
         </div>
       </header>
 
       <div v-if="backendDown" class="warn-bar">
         <Icon name="cloud-off" :size="15" />
-        <span>未检测到后端服务（/api），您可先点击下方进入「内置演示模式」完整体验。</span>
+        <span>当前未连接监护服务，可直接进入演示模式体验。</span>
       </div>
 
       <div class="tabs" role="tablist">
@@ -210,13 +210,9 @@ function enterDemo() {
       <div class="divider"><span>或免登录直接体验</span></div>
 
       <button type="button" class="btn btn--lg demo-btn" @click="enterDemo">
-        <Icon name="flask" :size="17" />
-        一键进入演示模式（免登录体验）
+        <Icon name="flask" :size="16" />
+        进入演示模式
       </button>
-
-      <footer class="foot">
-        <span>内置 4 床位多模态仿真 · 支持体验设备共享、临时只读链接、规则引擎与 Webhook 推送</span>
-      </footer>
     </main>
   </div>
 </template>
@@ -230,20 +226,11 @@ function enterDemo() {
   place-items: center;
   padding: 24px 16px;
   position: relative;
-  background:
-    radial-gradient(920px 520px at 50% -10%, rgba(46, 230, 107, 0.12), transparent 65%),
-    radial-gradient(700px 440px at 85% 110%, rgba(51, 140, 237, 0.1), transparent 65%),
-    var(--bg-0);
+  background: var(--bg-0);
 }
 
 .grid-bg {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  background-image:
-    linear-gradient(rgba(154, 184, 220, 0.04) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(154, 184, 220, 0.04) 1px, transparent 1px);
-  background-size: 32px 32px;
+  display: none;
 }
 
 .login-card {

@@ -358,20 +358,14 @@ async function runConfirm() {
 
 <template>
   <div class="dev-page">
-    <header class="bar card">
-      <div class="title">
-        <span class="t-ico"><Icon name="users" :size="18" /></span>
-        <div>
-          <b>设备管理、家人共享与临时只读链接</b>
-          <span class="sub">我拥有 {{ ownedIds.length }} 台 · 共享给我 {{ sharedIds.length }} 台 · 按设备精细 RBAC 鉴权</span>
-        </div>
-      </div>
+    <header class="bar">
+      <span class="sub">我拥有 {{ ownedIds.length }} 台 · 共享给我 {{ sharedIds.length }} 台</span>
       <span class="grow" />
-      <button type="button" class="btn" :disabled="loadingList" @click="reloadList">
-        <Icon name="refresh" :size="15" :class="{ spin: loadingList }" />刷新
+      <button type="button" class="btn btn--sm" :disabled="loadingList" @click="reloadList">
+        <Icon name="refresh" :size="14" :class="{ spin: loadingList }" />刷新
       </button>
-      <button type="button" class="btn btn--primary" @click="openAddDevice">
-        <Icon name="plus" :size="15" />添加 / 绑定设备
+      <button type="button" class="btn btn--sm btn--primary" @click="openAddDevice">
+        <Icon name="plus" :size="14" />添加设备
       </button>
     </header>
 
@@ -442,8 +436,8 @@ async function runConfirm() {
             <button type="button" class="btn btn--sm btn--ecg" @click="router.push(`/monitor/${selectedId}`)">
               <Icon name="activity" :size="14" />实时监护
             </button>
-            <button type="button" class="btn btn--sm" @click="openDrawer(canManage ? 'config' : 'ops', selectedId)">
-              <Icon name="sliders" :size="14" />控制台
+            <button type="button" class="btn btn--sm" @click="openDrawer(canManage ? 'quick' : 'config', selectedId)">
+              <Icon name="sliders" :size="14" />设备控制
             </button>
             <button type="button" class="btn btn--sm" @click="router.push({ name: 'alerts', query: { device: selectedId } })">
               <Icon name="bell" :size="14" />报警规则
@@ -473,8 +467,8 @@ async function runConfirm() {
         <article v-if="isOwner" class="card panel">
           <header class="card-hd">
             <Icon name="key" :size="16" class="sec-ico" />
-            <span class="card-title">TCP 接入凭证与密钥</span>
-            <span class="card-sub">Owner Only · TCP :{{ creds?.tcp_port ?? 9000 }}</span>
+            <span class="card-title">设备接入密钥</span>
+            <span class="card-sub">TCP 端口 {{ creds?.tcp_port ?? 9000 }}</span>
             <span class="grow" />
             <button type="button" class="btn btn--sm" @click="askRotate"><Icon name="refresh" :size="13" />重置密钥</button>
             <button type="button" class="btn btn--sm btn--ghost danger-txt" @click="askDelete"><Icon name="trash" :size="13" />删除 / 解绑设备</button>
@@ -510,8 +504,8 @@ async function runConfirm() {
             <form v-if="isOwner" class="add-row" @submit.prevent="addMember">
               <input v-model="memberForm.username" class="input grow" type="text" placeholder="输入家人账号用户名（如 bob）" />
               <select v-model="memberForm.role" class="select role-sel" aria-label="成员权限">
-                <option value="viewer">只读查看（viewer）</option>
-                <option value="manager">完全管理（manager）</option>
+                <option value="viewer">只读查看</option>
+                <option value="manager">可管理控制</option>
               </select>
               <button type="submit" class="btn btn--primary" :disabled="memberForm.busy">
                 <Icon name="plus" :size="14" />添加共享
@@ -542,8 +536,8 @@ async function runConfirm() {
                         {{ roleInfo(m.role).label }}
                       </span>
                       <select v-else class="select sm-sel" :value="m.role" aria-label="切换角色" @change="changeMemberRole(m, $event.target.value)">
-                        <option value="viewer">只读查看 (viewer)</option>
-                        <option value="manager">完全管理 (manager)</option>
+                        <option value="viewer">只读查看</option>
+                        <option value="manager">可管理控制</option>
                       </select>
                     </td>
                     <td class="tnum">{{ fmtDateTime(m.created_at_ms) }}</td>
@@ -666,38 +660,15 @@ async function runConfirm() {
 }
 
 .bar {
-  flex-direction: row;
+  display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
+  gap: 10px;
   flex: 0 0 auto;
   flex-wrap: wrap;
 }
 
-.title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.t-ico {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
-  color: var(--ecg);
-  background: var(--ecg-a08);
-  border: 1px solid var(--ecg-a28);
-}
-
-.title b {
-  display: block;
-  font-size: 14.5px;
-}
-
 .sub {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--ink-3);
 }
 

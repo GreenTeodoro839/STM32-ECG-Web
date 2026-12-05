@@ -12,9 +12,9 @@ import { setScope } from '../stores/alarm'
 import { sevRank } from '../core/format'
 
 const LAYOUTS = [
-  { k: '2x2', icon: 'layout-2x2', label: '2×2 四宫格' },
-  { k: '2x1', icon: 'layout-2x1', label: '1×2 横排' },
-  { k: 'list', icon: 'layout-list', label: '单列' },
+  { k: '2x2', icon: 'layout-2x2', label: '宫格' },
+  { k: '2x1', icon: 'layout-2x1', label: '大图' },
+  { k: 'list', icon: 'layout-list', label: '列表' },
 ]
 const KEY = 'ecg.ward_layout'
 const layout = ref((() => {
@@ -82,33 +82,25 @@ onBeforeUnmount(() => {
 <template>
   <div class="ward">
     <header class="bar">
-      <div class="title">
-        <span class="t-ico"><Icon name="ward" :size="18" /></span>
-        <div>
-          <b>多床位中央监护站</b>
-          <span class="sub">Central Station · WS /ws/ward</span>
-        </div>
-      </div>
-
       <div class="sum tnum">
-        <span class="s"><i class="dot" :class="state.wardStatus === 'open' ? 'dot--good' : 'dot--warn'" />{{ wsText }}</span>
-        <span class="s">在线 <b>{{ summary.online }}</b>/{{ summary.total }}</span>
-        <span class="s" :class="{ alarm: summary.alarm > 0, pulse: summary.critical > 0 }">
-          <Icon name="bell" :size="14" />报警 <b>{{ summary.alarm }}</b>
+        <span class="meta">在线 <b>{{ summary.online }}</b> / {{ summary.total }}</span>
+        <span v-if="state.wardStatus !== 'open'" class="tag tag--warn">{{ wsText }}</span>
+        <span v-if="summary.alarm > 0" class="tag tag--high" :class="{ pulse: summary.critical > 0 }">
+          <Icon name="bell" :size="12" />{{ summary.alarm }} 床告警
         </span>
-        <span class="s" :class="{ sync: summary.sync > 0 }"><Icon name="chip" :size="14" />SDRAM 补传 <b>{{ summary.sync }}</b></span>
+        <span v-if="summary.sync > 0" class="tag tag--cyan"><Icon name="chip" :size="12" />{{ summary.sync }} 床补传中</span>
       </div>
 
       <span class="grow" />
 
-      <button type="button" class="btn btn--sm btn--ecg" @click="openAddDevice">
+      <button type="button" class="btn btn--sm" @click="openAddDevice">
         <Icon name="plus" :size="14" />添加设备
       </button>
 
       <div class="seg" role="group" aria-label="布局">
         <button v-for="l in LAYOUTS" :key="l.k" type="button" :class="{ 'is-on': layout === l.k }" :title="l.label" @click="setLayout(l.k)">
-          <Icon :name="l.icon" :size="15" />
-          <span class="lay-txt">{{ l.label }}</span>
+          <Icon :name="l.icon" :size="14" />
+          <span>{{ l.label }}</span>
         </button>
       </div>
     </header>
@@ -138,102 +130,37 @@ onBeforeUnmount(() => {
 
 .bar {
   flex: 0 0 auto;
-  height: 46px;
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 0 8px 0 12px;
-  border-radius: var(--r-md);
-  background: var(--bg-1);
-  border: 1px solid var(--line-1);
+  gap: 10px;
   min-width: 0;
-}
-
-.title {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-
-.t-ico {
-  width: 30px;
-  height: 30px;
-  border-radius: 7px;
-  display: grid;
-  place-items: center;
-  color: var(--ecg);
-  background: var(--ecg-a08);
-  border: 1px solid var(--ecg-a28);
-}
-
-.title b {
-  display: block;
-  font-size: 14px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.sub {
-  display: block;
-  font-size: 10.5px;
-  color: var(--ink-3);
-  letter-spacing: 0.06em;
-  white-space: nowrap;
 }
 
 .sum {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 10px;
   min-width: 0;
 }
 
-.s {
+.meta {
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.meta b {
+  color: var(--ink-1);
+  font-weight: 600;
+}
+
+.seg > button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 13px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-1);
-  color: var(--ink-2);
-  font-size: 12px;
-  white-space: nowrap;
 }
 
-.s b {
-  font-weight: 700;
-  color: var(--ink-1);
-}
-
-.s.alarm {
-  color: var(--red);
-  background: var(--red-a08);
-  border-color: var(--red-a32);
-}
-
-.s.alarm b {
-  color: var(--red);
-}
-
-.s.alarm.pulse {
+.pulse {
   animation: pulse-red 1.2s ease-out infinite;
-}
-
-.s.sync {
-  color: var(--cyan);
-  background: var(--cyan-a10);
-  border-color: var(--cyan-a32);
-}
-
-.s.sync b {
-  color: var(--cyan);
-}
-
-.lay-txt {
-  margin-left: 2px;
 }
 
 .tiles {

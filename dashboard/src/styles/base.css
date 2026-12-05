@@ -186,30 +186,30 @@ a:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--line-1);
-  min-height: 38px;
+  padding: 10px 14px 6px;
+  min-height: 40px;
   flex: 0 0 auto;
+  min-width: 0;
 }
 
 .card-title {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--ink-1);
-  letter-spacing: 0.02em;
   white-space: nowrap;
 }
 
 .card-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-3);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .card-bd {
-  padding: 12px;
+  padding: 8px 14px 14px;
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
@@ -326,8 +326,8 @@ a:hover {
 
 .btn.is-on {
   background: var(--blue-a18);
-  border-color: var(--blue);
-  color: #cfe4ff;
+  border-color: transparent;
+  color: #d4e6ff;
 }
 
 .icon-btn {
@@ -351,8 +351,6 @@ a:hover {
 
 .icon-btn.is-on {
   color: var(--ecg);
-  background: var(--ecg-a08);
-  border-color: var(--ecg-a28);
 }
 
 /* ---------------- 表单 ---------------- */
@@ -488,7 +486,6 @@ a:hover {
   gap: 2px;
   border-radius: var(--r-sm);
   background: var(--bg-2);
-  border: 1px solid var(--line-1);
   min-width: 0;
 }
 
@@ -511,7 +508,6 @@ a:hover {
 .seg > button.is-on {
   background: var(--bg-4);
   color: var(--ink-1);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset;
 }
 
 /* 单选胶囊 */
@@ -546,7 +542,7 @@ a:hover {
 
 .chip.is-on {
   background: var(--blue-a18);
-  border-color: var(--blue);
+  border-color: transparent;
   color: #d6e9ff;
 }
 
@@ -563,61 +559,51 @@ a:hover {
   white-space: nowrap;
   line-height: 1;
   border: 1px solid transparent;
-  letter-spacing: 0.01em;
 }
 
 .tag--muted {
   color: var(--ink-2);
   background: var(--bg-3);
-  border-color: var(--line-2);
 }
 
 .tag--info {
   color: var(--info);
-  background: rgba(143, 184, 230, 0.12);
-  border-color: rgba(143, 184, 230, 0.3);
+  background: rgba(147, 180, 216, 0.1);
 }
 
 .tag--good {
   color: var(--ecg);
   background: var(--ecg-a08);
-  border-color: var(--ecg-a28);
 }
 
 .tag--warn {
   color: var(--amber);
   background: var(--amber-a08);
-  border-color: var(--amber-a30);
 }
 
 .tag--high {
   color: var(--red);
   background: var(--red-a08);
-  border-color: var(--red-a32);
 }
 
 .tag--critical {
   color: #fff;
   background: var(--red);
-  border-color: var(--red);
 }
 
 .tag--cyan {
   color: var(--cyan);
   background: var(--cyan-a10);
-  border-color: var(--cyan-a32);
 }
 
 .tag--blue {
-  color: #9cc7ff;
+  color: #a9cbf7;
   background: var(--blue-a10);
-  border-color: var(--blue-a18);
 }
 
 .tag--violet {
   color: var(--violet);
-  background: rgba(162, 133, 247, 0.12);
-  border-color: rgba(162, 133, 247, 0.32);
+  background: rgba(164, 139, 245, 0.1);
 }
 
 .dot {
@@ -628,10 +614,10 @@ a:hover {
   flex: 0 0 auto;
 }
 
-.dot--good { background: var(--ecg); box-shadow: 0 0 8px var(--ecg-a28); }
-.dot--warn { background: var(--amber); box-shadow: 0 0 8px var(--amber-a30); }
-.dot--high { background: var(--red); box-shadow: 0 0 8px var(--red-a32); }
-.dot--cyan { background: var(--cyan); box-shadow: 0 0 8px var(--cyan-a32); }
+.dot--good { background: var(--ecg); }
+.dot--warn { background: var(--amber); }
+.dot--high { background: var(--red); }
+.dot--cyan { background: var(--cyan); }
 .dot--info { background: var(--info); }
 
 /* ---------------- 动效 ---------------- */
@@ -877,6 +863,71 @@ a:hover {
   text-align: center;
   padding: 24px;
   min-height: 80px;
+}
+
+/* ---------------- 下拉菜单 / 弹出层 ---------------- */
+.menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 220px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-1);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 50;
+  animation: rise-in 0.16s var(--ease) both;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+  font-size: 13px;
+  text-align: left;
+  white-space: nowrap;
+  transition:
+    background-color 0.12s var(--ease),
+    color 0.12s var(--ease);
+}
+
+.menu-item:hover {
+  background: var(--bg-3);
+  color: var(--ink-1);
+}
+
+.menu-item.danger {
+  color: var(--red);
+}
+
+.menu-item.danger:hover {
+  background: var(--red-a08);
+}
+
+.menu-item .menu-end {
+  margin-left: auto;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.menu-sep {
+  height: 1px;
+  background: var(--line-1);
+  margin: 4px 2px;
+}
+
+.menu-label {
+  padding: 6px 10px 4px;
+  font-size: 11.5px;
+  color: var(--ink-3);
 }
 
 /* ---------------- 触屏：可点元素不小于 44px ---------------- */

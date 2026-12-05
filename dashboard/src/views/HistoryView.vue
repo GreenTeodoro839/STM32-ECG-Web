@@ -338,62 +338,15 @@ const kpis = computed(() => {
   }
   const alarms = sev.critical + sev.high + sev.warn
   const span = (a, b, d = 1) => (isNum(a) && isNum(b) ? `${a.toFixed(d)}–${b.toFixed(d)}` : '--')
+  const compVal = isNum(s.complete) ? (s.complete >= 0.9995 ? '100%' : `${(s.complete * 100).toFixed(1)}%`) : '--'
   return [
     {
       key: 'hr',
       label: '平均心率',
       v: fmtNum(s.hrMean, 1),
       u: 'bpm',
-      foot: `区间 ${span(s.hrMin, s.hrMax, 0)} bpm`,
+      foot: `区间 ${span(s.hrMin, s.hrMax, 0)} bpm · 阈值 ${t.lo}–${t.hi}`,
       tone: isNum(outPct) && outPct >= 1 ? 'warn' : '',
-    },
-    {
-      key: 'out',
-      label: '心率越限占比',
-      v: isNum(outPct) ? `${outPct.toFixed(1)}%` : '--',
-      u: '',
-      foot: `累计约 ${fmtDur(s.outN)} · 阈值 ${t.lo}–${t.hi} bpm`,
-      tone: isNum(outPct) && outPct >= 10 ? 'high' : isNum(outPct) && outPct >= 1 ? 'warn' : '',
-    },
-    {
-      key: 'rr',
-      label: '平均 R-R 间期',
-      v: fmtNum(s.rrMean, 0),
-      u: 'ms',
-      foot: `${s.hrN} 个心搏样本`,
-      tone: '',
-    },
-    {
-      key: 'temp',
-      label: '环境温度',
-      v: fmtNum(s.tempMean, 1),
-      u: '°C',
-      foot: `区间 ${span(s.tempMin, s.tempMax)} °C`,
-      tone: (isNum(t.tempHigh) && s.tempMax > t.tempHigh) || s.tempMax >= 37.5 ? 'warn' : '',
-    },
-    {
-      key: 'humi',
-      label: '相对湿度',
-      v: fmtNum(s.humiMean, 0),
-      u: '%RH',
-      foot: `区间 ${span(s.humiMin, s.humiMax, 0)} %RH`,
-      tone: isNum(t.humiHigh) && s.humiMax > t.humiHigh ? 'warn' : '',
-    },
-    {
-      key: 'motion',
-      label: '体动强度峰值',
-      v: fmtInt(s.motionMax),
-      u: '/100',
-      foot: `均值 ${fmtNum(s.motionMean, 1)} · 姿态 ${postureMode(s.rows)}`,
-      tone: '',
-    },
-    {
-      key: 'bf',
-      label: 'SDRAM 补传',
-      v: fmtInt(s.backfill),
-      u: '点',
-      foot: s.backfill ? `${s.segs} 段 · 约 ${s.segSec < 60 ? `${s.segSec} s` : fmtDur(s.segSec)} 数据已缝合` : '时间范围内无断网缺口',
-      tone: s.backfill ? 'cyan' : '',
     },
     {
       key: 'ev',
@@ -402,7 +355,23 @@ const kpis = computed(() => {
       u: '起',
       foot: `危急 ${sev.critical} · 高危 ${sev.high} · 预警 ${sev.warn}`,
       tone: sev.critical + sev.high ? 'high' : sev.warn ? 'warn' : '',
-      more: !alarms ? '' : unacked ? `${unacked} 起未确认` : '全部已确认',
+      more: !alarms ? '' : unacked ? `${unacked} 未确认` : '已全部确认',
+    },
+    {
+      key: 'env',
+      label: '平均温湿度',
+      v: `${fmtNum(s.tempMean, 1)}°C`,
+      u: `· ${fmtNum(s.humiMean, 0)}%`,
+      foot: `室温区间 ${span(s.tempMin, s.tempMax)} °C`,
+      tone: (isNum(t.tempHigh) && s.tempMax > t.tempHigh) || s.tempMax >= 37.5 ? 'warn' : '',
+    },
+    {
+      key: 'comp',
+      label: '数据完整度',
+      v: compVal,
+      u: '',
+      foot: s.backfill ? `共 ${fmtInt(s.n)} 点 · 含断网补传 ${fmtInt(s.backfill)} 点` : `共 ${fmtInt(s.n)} 个采样点`,
+      tone: '',
     },
   ]
 })
@@ -557,50 +526,31 @@ onBeforeUnmount(() => {
     <EmptyDeviceState title="暂无可查询的历史监护设备" subtitle="添加或绑定设备后，可在此回溯 15 分钟至 24 小时的心率、微环境与体动三轨趋势，并导出 CSV 或打印 A4 临床报告。" />
   </div>
   <div v-else class="hist">
-    <!-- 工具条 -->
-    <div class="bar card">
-      <div class="beds" role="group" aria-label="选择床位">
-        <button
-          v-for="b in beds"
-          :key="b.id"
-          type="button"
-          class="chip bed"
-          :class="{ 'is-on': b.id === id, off: b.off }"
-          :aria-pressed="b.id === id"
-          @click="goto(b.id)"
-        >
-          <i class="dot" :class="b.dot" :style="b.pulse ? { animation: 'pulse-red 1.2s var(--ease) infinite' } : null" />
-          {{ b.name }}
-        </button>
-      </div>
-
+    <!-- 工具条（床位切换已统一在顶栏） -->
+    <div class="bar">
       <div class="seg" role="group" aria-label="时间跨度">
         <button v-for="r in RANGES" :key="r.min" type="button" :class="{ 'is-on': range === r.min }" @click="setRange(r.min)">{{ r.label }}</button>
       </div>
 
       <div class="asof">
-        <span>数据截至</span>
-        <b class="tnum asof-full">{{ fmtDateTime(asOf) }}</b>
-        <b class="tnum asof-time">{{ fmtClock(asOf) }}</b>
-        <i class="sep" />
-        <span class="tnum">{{ fmtInt(stats?.n) }} 点</span>
-        <span v-if="truncated" class="tag tag--warn" title="服务端单次返回条数已达上限，统计与曲线仅覆盖返回的数据段">返回已达上限</span>
+        <span>更新于</span>
+        <b class="tnum">{{ fmtClock(asOf) }}</b>
+        <span v-if="truncated" class="tag tag--warn" title="服务端单次返回条数已达上限">返回已达上限</span>
       </div>
 
       <span class="grow" />
 
-      <button type="button" class="btn" :disabled="loading" @click="load()">
-        <Icon name="refresh" :size="15" :class="{ spin: loading || reloading }" />
+      <button type="button" class="btn btn--sm" :disabled="loading" @click="load()">
+        <Icon name="refresh" :size="14" :class="{ spin: loading || reloading }" />
         刷新
       </button>
-      <button type="button" class="btn" :disabled="exporting" @click="exportCsv">
-        <Icon name="download" :size="15" :class="{ spin: exporting }" />
+      <button type="button" class="btn btn--sm" :disabled="exporting" @click="exportCsv">
+        <Icon name="download" :size="14" :class="{ spin: exporting }" />
         导出 CSV
       </button>
-      <button type="button" class="btn btn--primary" title="打印临床报告（A4）" @click="printReport">
-        <Icon name="printer" :size="15" />
-        <span class="lg-lbl">打印临床报告</span>
-        <span class="sm-lbl">打印报告</span>
+      <button type="button" class="btn btn--sm btn--primary" title="打印临床报告（A4）" @click="printReport">
+        <Icon name="printer" :size="14" />
+        打印报告
       </button>
     </div>
 
@@ -619,7 +569,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 三轨联动趋势 -->
-    <ChartCard class="trend" title="多模态趋势" sub="Multimodal trend" :class="{ 'is-loading': loading }">
+    <ChartCard class="trend" title="多模态趋势" :class="{ 'is-loading': loading }">
       <template #tools>
         <span v-if="zoomed && !showTable" class="tag tag--blue tnum">已缩放 · 窗口 {{ zoomSpan }}</span>
         <button v-if="zoomed && !showTable" type="button" class="btn btn--sm btn--ghost" @click="resetZoom">
@@ -753,11 +703,10 @@ onBeforeUnmount(() => {
 
 /* ---- 工具条 ---- */
 .bar {
-  flex-direction: row;
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 14px;
-  padding: 8px 12px;
+  gap: 10px;
   flex: 0 0 auto;
 }
 
@@ -808,8 +757,8 @@ onBeforeUnmount(() => {
 /* ---- 统计摘要 ---- */
 .kpis {
   display: grid;
-  grid-template-columns: repeat(8, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
   flex: 0 0 auto;
 }
 

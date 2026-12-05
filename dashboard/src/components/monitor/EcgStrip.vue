@@ -8,8 +8,8 @@ import Icon from '../ui/Icon.vue'
 
 const props = defineProps({
   deviceId: { type: String, required: true },
-  /** true：监护仪扫描（游标书写 + 擦除间隙）；false：走纸滚动 */
-  sweep: { type: Boolean, default: true },
+  /** true：监护仪扫描（游标书写 + 擦除间隙）；false：走纸滚动（默认） */
+  sweep: { type: Boolean, default: false },
   mmPerSec: { type: Number, default: 25 },
   /** 滚动模式下固定时间窗（秒），为空则按走纸速度 */
   windowSec: { type: Number, default: null },

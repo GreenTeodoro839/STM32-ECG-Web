@@ -168,12 +168,10 @@ watch([range, () => props.deviceId], () => {
 </script>
 
 <template>
-  <ChartCard title="心率趋势" sub="HR Trend">
+  <ChartCard title="心率趋势">
+    <template v-if="$slots.head" #head><slot name="head" /></template>
     <template #tools>
-      <span class="legend"><i class="k" :style="{ background: SERIES.hr }" />实时心率</span>
-      <span v-if="hasBackfill" class="legend"><i class="k back" :style="{ background: SERIES.backfill }" />SDRAM 补传</span>
-      <span class="legend"><i class="k thr" />阈值 {{ thr.lo }}–{{ thr.hi }}</span>
-      <span class="legend"><i class="k tri" />报警事件</span>
+      <span v-if="hasBackfill" class="legend"><i class="k back" :style="{ background: SERIES.backfill }" />补传</span>
       <div class="seg">
         <button v-for="r in [300, 3600]" :key="r" type="button" :class="{ 'is-on': range === r }" @click="range = r">
           {{ r === 300 ? '5 分钟' : '1 小时' }}
@@ -185,9 +183,9 @@ watch([range, () => props.deviceId], () => {
     <template #foot>
       <span>当前<b>{{ stat.cur }}</b><i>bpm</i></span>
       <span>区间<b>{{ stat.lo }}–{{ stat.hi }}</b><i>bpm</i></span>
-      <span v-if="stat.back" class="backfill-txt">补传点<b>{{ stat.back }}</b></span>
-      <span v-else-if="stat.stale" class="dim-txt">实时数据已中断 · 图中为最后收到的趋势</span>
-      <span v-else class="dim-txt">{{ range === 300 ? '每秒 1 点 · 断网期间数据重连后由 SDRAM 补传填平' : '近 1 小时，每秒 1 点' }}</span>
+      <span>阈值<b>{{ thr.lo }}–{{ thr.hi }}</b><i>bpm</i></span>
+      <span v-if="stat.back" class="backfill-txt">补传<b>{{ stat.back }}</b><i>点</i></span>
+      <span v-else-if="stat.stale" class="dim-txt">实时流已中断</span>
     </template>
   </ChartCard>
 </template>

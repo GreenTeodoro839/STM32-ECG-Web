@@ -18,10 +18,10 @@ const AMBER_BAND = 'rgba(245,181,69,0.14)'
 const RED_BAND = 'rgba(255,77,94,0.16)'
 const AMBER_EDGE = 'rgba(245,181,69,0.55)'
 const RED_EDGE = 'rgba(255,77,94,0.6)'
-const GRID_FINE = 'rgba(140,180,215,0.085)'
-const GRID_BOLD = 'rgba(140,180,215,0.2)'
-const GRID_FINE_MINI = 'rgba(140,180,215,0.05)'
-const GRID_BOLD_MINI = 'rgba(140,180,215,0.11)'
+const GRID_FINE = 'rgba(255,255,255,0.045)'
+const GRID_BOLD = 'rgba(255,255,255,0.11)'
+const GRID_FINE_MINI = 'rgba(255,255,255,0.03)'
+const GRID_BOLD_MINI = 'rgba(255,255,255,0.065)'
 
 let hatchCache = null
 function hatchPattern(ctx, color) {
@@ -121,7 +121,7 @@ export class EcgRenderer {
     this.canvas = canvas
     this.ctx = canvas.getContext('2d', { alpha: false })
     this.o = {
-      sweep: true,
+      sweep: false,
       grid: 'full', // full | mini | none
       glow: true,
       markers: true,
@@ -234,10 +234,15 @@ export class EcgRenderer {
     this._firstMeasure = false
   }
 
-  /** 时间区间 [t0,t1] 的屏幕横向跨度；sweep 模式跨回绕点时拆为两段 */
-  _spans(t0, t1, xOf, pps, left, right, W) {
+  /** 时间区间 [t0,t1] 的屏幕横向跨度；sweep 模式跨回绕点时拆为两段，scroll 模式裁剪到 [left,right] */
+  _spans(t0, t1, xOf, pps, left, right, W, sweep) {
     const x0 = xOf(t0)
     const x1 = x0 + (t1 - t0) * pps
+    if (!sweep) {
+      const a = Math.max(left, x0)
+      const b = Math.min(right, x1)
+      return b > a ? [[a, b]] : []
+    }
     if (x1 <= right + 0.5) return [[x0, Math.min(x1, right)]]
     return [
       [x0, right],
@@ -303,7 +308,7 @@ export class EcgRenderer {
     if (sweep) cursorX = left + ((((playT % Wsec) + Wsec) % Wsec) / Wsec) * W
     const xOf = (ts) => {
       let x = sweep ? cursorX - (playT - ts) * pps : right - (playT - ts) * pps
-      if (x < left) x += W
+      if (sweep && x < left) x += W
       return x
     }
     const gain = this.gain
@@ -317,6 +322,7 @@ export class EcgRenderer {
     const fs = view.fs || 250
     const gapTol = 1.6 / fs
     const iStart = this._lowerBound(view, tStart)
+    const iTraceStart = !sweep && iStart > head ? iStart - 1 : iStart
 
     // ---- 自适应增益 ----
     if (!this.frozenView && nowMs - this._lastMeasure > 160) {
@@ -328,7 +334,8 @@ export class EcgRenderer {
     for (const b of view.bands) {
       if (b.t1 < tStart || b.t0 > playT) continue
       const art = b.bit === FLAG.ARTIFACT
-      const spans = this._spans(Math.max(b.t0, tStart), Math.min(b.t1, playT), xOf, pps, left, right, W)
+      const spans = this._spans(Math.max(b.t0, tStart), Math.min(b.t1, playT), xOf, pps, left, right, W, sweep)
+      if (!spans.length) continue
       for (const [x0, x1] of spans) {
         if (x1 - x0 < 1) continue
         ctx.fillStyle = art ? AMBER_BAND : RED_BAND
@@ -344,7 +351,7 @@ export class EcgRenderer {
     // ---- 断笔缺口（丢帧 / 断网 / 断流）：斜纹带，绝不插值 ----
     const drawGap = (g0, g1, text, color) => {
       if (g1 < tStart || g0 > playT) return
-      for (const [x0, x1] of this._spans(Math.max(g0, tStart), Math.min(g1, playT), xOf, pps, left, right, W)) {
+      for (const [x0, x1] of this._spans(Math.max(g0, tStart), Math.min(g1, playT), xOf, pps, left, right, W, sweep)) {
         const wd = x1 - x0
         if (wd < 1) continue
         ctx.fillStyle = hatchPattern(ctx, color)
@@ -372,13 +379,13 @@ export class EcgRenderer {
       ctx.strokeStyle = leadOff ? 'rgba(113,131,154,0.16)' : C.ecgA18
       ctx.lineWidth = o.lineWidth * 3.2
       ctx.beginPath()
-      this._trace(ctx, view, iStart, write, xOf, yOf, left, dpr, pps, gapTol)
+      this._trace(ctx, view, iTraceStart, write, xOf, yOf, left, dpr, pps, gapTol)
       ctx.stroke()
     }
     ctx.strokeStyle = traceColor
     ctx.lineWidth = o.lineWidth
     ctx.beginPath()
-    this._trace(ctx, view, iStart, write, xOf, yOf, left, dpr, pps, gapTol)
+    this._trace(ctx, view, iTraceStart, write, xOf, yOf, left, dpr, pps, gapTol)
     ctx.stroke()
 
     // ---- R 波打点 ----
@@ -443,8 +450,8 @@ export class EcgRenderer {
       ctx.fill()
     }
 
-    if (leadOff && Math.floor(nowMs / 600) % 2 === 0) {
-      this._text(ctx, 'center', 'middle', `600 13px ${FONT}`, C.red, left + W / 2, mid - 16, '导联脱落 / 无信号')
+    if (leadOff && this.o.grid === 'full' && Math.floor(nowMs / 600) % 2 === 0) {
+      this._tag(ctx, left + W / 2 - 58, mid - 26, '导联脱落 / 无信号', '#fff', C.red, right)
     }
   }
 

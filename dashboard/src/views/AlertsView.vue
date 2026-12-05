@@ -311,44 +311,43 @@ function goChannelsFromRule() {
 
 <template>
   <div class="alerts-page">
-    <!-- 顶栏 + 双标签切换 -->
-    <header class="bar card">
-      <div class="title">
-        <span class="t-ico"><Icon name="bell" :size="18" /></span>
-        <div>
-          <b>报警规则引擎与通用 HTTP 通知</b>
-          <span class="sub">多指标组合条件 · 临床一键预设 · 哪吒风格 Webhook 推送</span>
-        </div>
-      </div>
-
+    <!-- 简洁工具栏：双标签切换 + 目标床位 / 动作 -->
+    <header class="bar">
       <div class="seg main-tabs" role="tablist">
         <button type="button" role="tab" :class="{ 'is-on': tab === 'rules' }" :aria-selected="tab === 'rules'" @click="tab = 'rules'">
-          <Icon name="siren" :size="14" />报警规则
+          报警规则
           <em class="cnt tnum">{{ rules.length }}</em>
         </button>
         <button type="button" role="tab" :class="{ 'is-on': tab === 'channels' }" :aria-selected="tab === 'channels'" @click="tab = 'channels'">
-          <Icon name="radio" :size="14" />HTTP 通知通道
+          通知通道
           <em class="cnt tnum">{{ channels.length }}</em>
         </button>
       </div>
 
+      <label v-if="tab === 'rules' && state.order.length" class="bed-pick">
+        <span>床位</span>
+        <select v-model="selectedId" class="select bed-sel" aria-label="目标床位">
+          <option v-for="id in state.order" :key="id" :value="id">{{ state.devices[id]?.bed_name || id }}</option>
+        </select>
+      </label>
+
       <span class="grow" />
 
       <template v-if="tab === 'rules' && selectedId && canManage">
-        <button type="button" class="btn btn--ecg" @click="presetModalOpen = true">
-          <Icon name="sparkle" :size="15" />从预设一键添加
+        <button type="button" class="btn btn--sm" @click="presetModalOpen = true">
+          <Icon name="sparkle" :size="14" />预设库
         </button>
-        <button type="button" class="btn btn--primary" @click="openNewRule">
-          <Icon name="plus" :size="15" />新建自定义规则
+        <button type="button" class="btn btn--sm btn--primary" @click="openNewRule">
+          <Icon name="plus" :size="14" />新建规则
         </button>
       </template>
 
       <template v-else-if="tab === 'channels'">
-        <button type="button" class="btn" :disabled="loadingLogs" @click="loadChannels(), loadLogs()">
-          <Icon name="refresh" :size="15" :class="{ spin: loadingChannels || loadingLogs }" />刷新
+        <button type="button" class="btn btn--sm" :disabled="loadingLogs" @click="loadChannels(), loadLogs()">
+          <Icon name="refresh" :size="14" :class="{ spin: loadingChannels || loadingLogs }" />刷新
         </button>
-        <button type="button" class="btn btn--primary" @click="openNewChannel">
-          <Icon name="plus" :size="15" />新建通知通道
+        <button type="button" class="btn btn--sm btn--primary" @click="openNewChannel">
+          <Icon name="plus" :size="14" />新建通道
         </button>
       </template>
     </header>
@@ -360,27 +359,7 @@ function goChannelsFromRule() {
       </div>
 
       <template v-else>
-        <!-- 设备选择条 -->
-        <div class="dev-strip card">
-          <span class="lbl">目标床位</span>
-          <div class="chips grow">
-            <button
-              v-for="id in state.order"
-              :key="id"
-              type="button"
-              class="chip"
-              :class="{ 'is-on': selectedId === id }"
-              @click="selectedId = id"
-            >
-              <i class="dot" :class="state.devices[id]?.online !== false ? 'dot--good' : ''" />
-              {{ state.devices[id]?.bed_name || id }}
-              <span class="mini-role">{{ roleInfo(roleOf(id)).label }}</span>
-            </button>
-          </div>
-          <span class="tag" :class="`tag--${myRole.tone}`">
-            {{ canManage ? `${myRole.label} · 可编辑规则` : '只读查看（viewer）' }}
-          </span>
-        </div>
+        <div v-if="!canManage" class="ro-tip">当前设备为只读权限，仅可查看规则</div>
 
         <!-- 规则列表 -->
         <div v-if="loadingRules" class="card empty-panel">
@@ -429,15 +408,10 @@ function goChannelsFromRule() {
               </div>
 
               <div class="meta-row tnum">
-                <span><Icon name="clock" :size="12" />持续 <b>{{ r.duration_s ?? 0 }}s</b></span>
+                <span>持续 <b>{{ r.duration_s ?? 0 }}s</b></span>
                 <span>冷却 <b>{{ r.cooldown_s ?? 60 }}s</b></span>
-                <span v-if="r.ignore_motion_artifact" class="tag tag--good">体动伪影抑制</span>
+                <span v-if="r.ignore_motion_artifact" class="tag tag--good">体动抑制</span>
                 <span v-if="r.notify_on_recover" class="tag tag--cyan">恢复通知</span>
-              </div>
-
-              <div class="tpl-preview">
-                <div><em>标题：</em>{{ r.title_template }}</div>
-                <div class="ellipsis" :title="r.message_template"><em>正文：</em>{{ r.message_template }}</div>
               </div>
 
               <div class="ch-row">
@@ -519,9 +493,7 @@ function goChannelsFromRule() {
       <!-- 最近推送日志表 -->
       <section class="card logs-card">
         <header class="card-hd">
-          <Icon name="list" :size="16" class="muted" />
           <span class="card-title">最近推送日志</span>
-          <span class="card-sub">GET /api/notify-logs</span>
           <span class="grow" />
           <select v-model="logChannelFilter" class="select log-sel" aria-label="按通道筛选" @change="loadLogs">
             <option value="">全部通道</option>
@@ -633,39 +605,29 @@ function goChannelsFromRule() {
 }
 
 .bar {
-  flex-direction: row;
+  display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px 14px;
   flex: 0 0 auto;
   flex-wrap: wrap;
 }
 
-.title {
-  display: flex;
+.bed-pick {
+  display: inline-flex;
   align-items: center;
-  gap: 10px;
-}
-
-.t-ico {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
-  display: grid;
-  place-items: center;
-  color: var(--amber);
-  background: var(--amber-a08);
-  border: 1px solid var(--amber-a30);
-}
-
-.title b {
-  display: block;
-  font-size: 14.5px;
-}
-
-.sub {
-  font-size: 11.5px;
+  gap: 8px;
+  font-size: 12.5px;
   color: var(--ink-3);
+}
+
+.bed-sel {
+  height: 30px;
+  font-size: 12.5px;
+}
+
+.ro-tip {
+  font-size: 12.5px;
+  color: var(--amber);
 }
 
 .main-tabs > button {
