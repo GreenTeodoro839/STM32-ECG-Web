@@ -1,6 +1,6 @@
 {
   "name": "xinji-ecg-dashboard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "心迹 · STM32 ECG 心电监测前端",

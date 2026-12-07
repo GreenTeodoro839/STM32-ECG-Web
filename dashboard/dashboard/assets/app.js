@@ -34,7 +34,7 @@ const state = {
   eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
   paused:false, signalAt:0, chart:null, modalChart:null, pageCleanup:null, modalCleanup:null, modalInvoker:null,
-  unsubscribe:null, deviceEpoch:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
+  unsubscribe:null, deviceEpoch:0, deviceRevision:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
   commandsLoaded:false, config:null
 };
 let refreshTimer;
@@ -91,6 +91,32 @@ function renderShell() {
 function devicePicker() {
   if (!state.devices.length) return '';
   return `<div class="device-picker">${icon('device',18)}<select data-action="device-select" aria-label="选择监测设备">${state.devices.map(d=>`<option value="${esc(d.device_id)}" ${state.device?.device_id===d.device_id?'selected':''}>${esc(d.bed_name||d.device_id)} · ${d.online?'在线':'离线'}</option>`).join('')}</select></div>`;
+}
+function syncDevicePickers() {
+  for(const select of $$('[data-action="device-select"]')) {
+    const options=[...select.options];
+    if(options.length!==state.devices.length||options.some((option,index)=>option.value!==state.devices[index].device_id)) {
+      select.replaceChildren(...state.devices.map(device=>{
+        const option=document.createElement('option');option.value=device.device_id;return option;
+      }));
+    }
+    [...select.options].forEach((option,index)=>{
+      const device=state.devices[index];setText(option,`${device.bed_name||device.device_id} · ${device.online?'在线':'离线'}`);
+    });
+    if(state.device&&select.value!==state.device.device_id)select.value=state.device.device_id;
+  }
+}
+function streamIsActive() {
+  return Boolean(state.device?.online&&state.connection==='connected'&&state.signalAt&&Date.now()-state.signalAt<=6000);
+}
+function syncChartStreaming() {
+  const active=streamIsActive();state.chart?.setStreaming(active);
+  if($('#expanded-canvas'))state.modalChart?.setStreaming(active);
+}
+function restoreChart(chart) {
+  chart.setAmplitude(prefs.amplitude);
+  chart.setSnapshot(state.blocks,{streaming:streamIsActive()});
+  chart.setPaused(state.paused);
 }
 function heading(title, description, actions = devicePicker()) { return `<div class="page-heading"><div><h1>${title}</h1><p>${description}</p></div><div class="heading-actions">${actions}</div></div>`; }
 function footer() { return `<footer class="page-footer"><span>${icon('shield',12)}${demo()?'当前为模拟数据，仅用于课程设计演示':'数据来自已连接设备 · 状态仅反映设备上报结果'}</span><span>心迹 ECG Monitor <span style="color:#bac3bc;margin:0 5px">/</span> 用心记录，每一次心跳</span></footer>`; }
@@ -196,7 +222,7 @@ function renderPage() {
   $('#breadcrumb').textContent=routes[state.route].title;
   $$('.nav-link').forEach(a=>{const active=a.hash===`#/${state.route}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   document.title=`${routes[state.route].title} · 心迹 ECG`;
-  if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds});state.chart.setAmplitude(prefs.amplitude);state.blocks.forEach(b=>state.chart.push(b));state.chart.setPaused(state.paused);}
+  if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.chart);}
   const container=$('#page-content');
   if(state.route==='history'&&hasDevice())state.pageCleanup=mountHistory(container,{
     ...historyOptions(),
@@ -214,11 +240,12 @@ function mountTrends(){
 }
 function updateLive() {
   clearTimeout(liveUpdateTimer);liveUpdateTimer=0;
+  syncDevicePickers();syncChartStreaming();
   const pending=state.events.filter(e=>!e.ack_at_ms).length;
   const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
   if(state.route!=='monitor'||!state.device)return;
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{};
-  const stale=!state.signalAt||!d.online||(!demo()&&state.connection!=='connected')||(state.signalAt&&Date.now()-state.signalAt>6000);
+  const stale=!streamIsActive();
   const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:d.imu?.posture_label||postureNames[d.imu?.posture]||'未知',temp:val(env.temp_c,1),humi:val(env.humi_pct),lux:val(env.lux),'render-fps':val(state.chart?.getStats().fps)};
   for(const [k,vv]of Object.entries(values))$$(`[data-live="${k}"]`).forEach(el=>setText(el,vv));
   $$('[data-live="online"]').forEach(el=>setHTML(el,d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'));
@@ -228,42 +255,78 @@ function updateLive() {
   const detail=$('#detail-info');setText(detail,d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报');
   const notice=$('#stream-notice');if(notice){let text='',type='';if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';}else if(d.imu?.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon('info',17)}<span>${esc(text)}</span></div>${d.sos_active?'<a href="#/events">查看事件</a>':''}</div>`:'');}
 }
-function setDeviceSnapshot(d) {
-  if(!d)return;
+function setDeviceSnapshot(d, {revision}={}) {
+  // A delayed REST read must not roll back a newer WebSocket snapshot/boot.
+  if(!d||!state.device||d.device_id!==state.device.device_id||(revision!==undefined&&revision!==state.deviceRevision))return false;
   const old=state.device;
   if(old&&old.device_id===d.device_id&&old.boot_id!=null&&d.boot_id!=null&&old.boot_id!==d.boot_id){state.blocks=[];state.chart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();state.signalAt=0;}
   const merged={...old,...d,my_role:d.my_role||old?.my_role};state.device=merged;
+  if(!merged.online)state.signalAt=0;
+  ++state.deviceRevision;
   state.devices=state.devices.map(x=>x.device_id===d.device_id?{...x,...merged}:x);
+  syncChartStreaming();syncDevicePickers();
+  return true;
 }
 function onMessage(message, epoch) {
   if(epoch!==state.deviceEpoch)return;
   if(message.type==='snapshot'){
-    state.blocks=[];state.chart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();setDeviceSnapshot(message.device);
-    for(const b of message.backlog||[])addBlock(b);
+    if(!setDeviceSnapshot(message.device))return;
+    // Backlog is a historical snapshot, including when the TCP device is offline.
+    // Only a subsequent live ECG packet can start the playback clock.
+    state.blocks=[];state.signalAt=0;
+    for(const block of message.backlog||[])cacheBlock(block);
+    state.chart?.setSnapshot(state.blocks,{streaming:false});
+    if($('#expanded-canvas'))state.modalChart?.setSnapshot(state.blocks,{streaming:false});
     for(const ev of message.active_events||[])mergeEvent(ev);
+    updateLive();
   }else if(message.type==='ecg'){
     if(message.device_id&&message.device_id!==state.device?.device_id)return;
-    addBlock(message);state.signalAt=Date.now();
+    if(!addBlock(message))return;
     if(state.device){state.device.vitals={...state.device.vitals,...(message.rhythm_code!==undefined?{rhythm_label:rhythmLabels[message.rhythm_code]||'未知'}:{}),...Object.fromEntries(['hr','rr_ms','beat_count','sqi','rhythm_code','ecg_flags'].filter(k=>message[k]!==undefined).map(k=>[k,message[k]]))};}
-  }else if(message.type==='telemetry'){setDeviceSnapshot(message.device);for(const ev of message.active_events||[])mergeEvent(ev);}
+  }else if(message.type==='telemetry'){if(!setDeviceSnapshot(message.device))return;for(const ev of message.active_events||[])mergeEvent(ev);updateLive();}
   else if(message.type==='event')mergeEvent(message.event);
   else if(message.type==='config_shadow'){if(state.device)state.device.config_shadow=message.config_shadow;state.config=message.config_shadow;updateConfigSync();}
   else if(message.type==='backfill_progress'){if(state.device)state.device.sdram={...state.device.sdram,...message,syncing:Boolean(message.syncing&&!message.done)};}
   else if(message.type==='cmd_update'){const cmd=message.cmd;if(cmd){state.commands=[cmd,...state.commands.filter(c=>c.cmd_id!==cmd.cmd_id)];updateCommandStatus(cmd);}}
   scheduleLiveUpdate();
 }
-function addBlock(block) { if(!Array.isArray(block.samples)||!block.samples.length)return;state.blocks.push(block);const end=Number(block.t0)+block.samples.length/(block.fs||250);state.blocks=state.blocks.filter(b=>Number(b.t0)+b.samples.length/(b.fs||250)>end-12);state.chart?.push(block);if(state.modalChart&&$('#expanded-canvas'))state.modalChart.push(block);state.signalAt=Date.now(); }
+function blockEnd(block) { return Number(block.t0)+(block.samples.length-1)/Number(block.fs); }
+function cacheBlock(block, {resuming=false}={}) {
+  const start=Number(block.t0),rate=Number(block.fs);
+  if(block.t0===null||block.t0===undefined||block.t0===''||!Number.isFinite(start)||!Number.isFinite(rate)||rate<=0||rate>100000||!Array.isArray(block.samples)||!block.samples.length)return false;
+  const end=blockEnd(block),last=state.blocks.at(-1);
+  if(last&&end<=blockEnd(last)) {
+    if(resuming&&end<blockEnd(last)-0.5/rate) {
+      state.blocks=[];state.chart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();
+    }else return false;
+  }
+  state.blocks.push(block);
+  state.blocks=state.blocks.filter(item=>blockEnd(item)>=end-12);
+  return true;
+}
+function addBlock(block) {
+  if(!state.device||!cacheBlock(block,{resuming:!streamIsActive()}))return false;
+  state.signalAt=Date.now();++state.deviceRevision;
+  // A live sample also proves that the selected device is connected; do not
+  // wait for the next periodic telemetry to leave an offline UI state.
+  state.device={...state.device,online:true,fs:block.fs};
+  state.devices=state.devices.map(device=>device.device_id===state.device.device_id?{...device,...state.device}:device);
+  syncChartStreaming();state.chart?.push(block);
+  if($('#expanded-canvas'))state.modalChart?.push(block);
+  return true;
+}
 function mergeEvent(event) { if(!event||event.device_id!==state.device?.device_id)return;const old=state.events.find(e=>e.id===event.id);state.events=[event,...state.events.filter(e=>e.id!==event.id)].sort((a,b)=>b.t_start_ms-a.t_start_ms).slice(0,1000);if(state.route==='events'&&state.eventsTab==='records'&&!$('#modal-root').children.length)renderPage(); }
 async function selectDevice(id, {render=true}={}) {
-  const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.chart?.reset();
+  const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.deviceRevision=0;state.chart?.setStreaming(false);state.chart?.reset();
   state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
   if(!state.device){if(render)renderPage();return;}
   const deviceId=state.device.device_id;storage.write(`xinji.selected.${state.client.mode}`,deviceId);state.connection='connecting';
-  state.unsubscribe=state.client.subscribe(deviceId,{onMessage:m=>onMessage(m,epoch),onState:(s)=>{if(epoch!==state.deviceEpoch)return;state.connection=s;updateLive();}});
+  state.unsubscribe=state.client.subscribe(deviceId,{onMessage:m=>onMessage(m,epoch),onState:(s)=>{if(epoch!==state.deviceEpoch)return;state.connection=s;if(s!=='connected')state.signalAt=0;updateLive();}});
   if(render)renderPage();
+  const revision=state.deviceRevision;
   const results=await Promise.allSettled([state.client.getDevice(deviceId),state.client.getVitals(deviceId,{from:Date.now()-3600000,to:Date.now(),limit:3600}),state.client.getEvents(deviceId,{from:Date.now()-86400000,to:Date.now(),limit:1000})]);
   if(epoch!==state.deviceEpoch)return;
-  if(results[0].status==='fulfilled')setDeviceSnapshot(results[0].value);else state.error=errorText(results[0].reason);
+  if(results[0].status==='fulfilled')setDeviceSnapshot(results[0].value,{revision});else state.error=errorText(results[0].reason);
   if(results[1].status==='fulfilled')state.recent=results[1].value;
   if(results[2].status==='fulfilled')state.events=results[2].value;
   state.loading=false;renderPage();await loadRouteData();
@@ -318,7 +381,8 @@ async function exportHistory(button) {
   try{const blob=await state.client.exportCsv(state.device.device_id,state.historyLoadedRange||currentRange());const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`${demo()?'demo-':''}ecg-${state.device.device_id}-${new Date().toISOString().slice(0,10)}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('CSV 已导出，可使用 Excel 打开。');}catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
 }
 function expandWave() {
-  showModal('实时心电波形',`<div class="inline"><span class="badge ${demo()?'neutral':''}">${demo()?'模拟信号':'真实设备'}</span><span class="muted" style="font-size:.8125rem">${esc(state.device?.bed_name)} · ${val(state.device?.fs)} Hz</span></div><div class="wave-wrap" style="height:min(48vh,400px)"><canvas id="expanded-canvas" aria-label="展开的心电电压波形，单位伏"></canvas><div id="expanded-status" class="wave-status hidden"></div></div><div class="wave-footer"><span>纵轴为采集电压 V · 0–3.3 V 映射 · 时间窗口 ${prefs.seconds} 秒</span><span>${state.paused?'当前波形已暂停':''}</span></div>`,'xwide',()=>{state.modalChart=new ECGChart($('#expanded-canvas'),{seconds:prefs.seconds});state.modalChart.setAmplitude(prefs.amplitude);state.blocks.forEach(b=>state.modalChart.push(b));state.modalChart.setPaused(state.paused);});
+  showModal('实时心电波形',`<div class="inline"><span class="badge ${demo()?'neutral':''}">${demo()?'模拟信号':'真实设备'}</span><span class="muted" style="font-size:.8125rem">${esc(state.device?.bed_name)} · ${val(state.device?.fs)} Hz</span></div><div class="wave-wrap" style="height:min(48vh,400px)"><canvas id="expanded-canvas" aria-label="展开的心电电压波形，单位伏"></canvas><div id="expanded-status" class="wave-status hidden"></div></div><div class="wave-footer"><span>纵轴为采集电压 V · 0–3.3 V 映射 · 时间窗口 ${prefs.seconds} 秒</span><span>${state.paused?'当前波形已暂停':''}</span></div>`,'xwide',()=>{state.modalChart=new ECGChart($('#expanded-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.modalChart);});
+  updateLive();
 }
 
 async function openEvent(id) {
@@ -423,16 +487,16 @@ function openConnect(tab='login',saved=null) {
 async function switchClient(client,user) {
   notifications.reset();
   ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;state.unsubscribe?.();state.client?.close();state.chart?.destroy();state.chart=null;
-  state.client=client;state.user=user||client.user;state.devices=[];state.device=null;state.events=[];state.history=[];state.historyLoadedRange=null;state.recent=[];state.blocks=[];state.loading=true;state.authenticated=true;state.error='';state.eventError='';state.historyError='';state.paused=false;state.signalAt=0;state.pageLoading=false;state.authOpening=false;
+  state.client=client;state.user=user||client.user;state.devices=[];state.device=null;state.events=[];state.history=[];state.historyLoadedRange=null;state.recent=[];state.blocks=[];state.loading=true;state.authenticated=true;state.error='';state.eventError='';state.historyError='';state.paused=false;state.signalAt=0;state.deviceRevision=0;state.pageLoading=false;state.authOpening=false;
   state.route='monitor';history.replaceState(null,'','#/monitor');renderShell();renderPage();await loadDevices({keep:false});
 }
 function handleUnauthorized() {
   if(!state.authenticated||demo())return;
   closeModal();notifications.reset();++clientGeneration;++state.routeEpoch;++state.deviceEpoch;state.authenticated=false;state.user=null;storage.remove('xinji.session',true);state.client.token='';state.unsubscribe?.();state.client?.close();++state.deviceEpoch;
-  state.devices=[];state.device=null;state.blocks=[];state.events=[];state.recent=[];state.history=[];state.error='';state.loading=false;renderShell();renderPage();toast('登录已过期，请重新登录。',true);
+  state.devices=[];state.device=null;state.blocks=[];state.events=[];state.recent=[];state.history=[];state.signalAt=0;state.error='';state.loading=false;renderShell();renderPage();toast('登录已过期，请重新登录。',true);
 }
 function logout() {
-  ++clientGeneration;++state.routeEpoch;closeModal();notifications.reset();storage.remove('xinji.session',true);state.client.logout();++state.deviceEpoch;state.unsubscribe?.();state.devices=[];state.device=null;state.events=[];state.history=[];state.recent=[];state.blocks=[];state.authenticated=false;state.user=null;state.loading=false;state.error='';renderShell();renderPage();toast('已退出登录。');
+  ++clientGeneration;++state.routeEpoch;closeModal();notifications.reset();storage.remove('xinji.session',true);state.client.logout();++state.deviceEpoch;state.unsubscribe?.();state.devices=[];state.device=null;state.events=[];state.history=[];state.recent=[];state.blocks=[];state.signalAt=0;state.authenticated=false;state.user=null;state.loading=false;state.error='';renderShell();renderPage();toast('已退出登录。');
 }
 function changePassword() {
   showModal('修改登录密码',`<form class="form" id="password-form"><div class="field"><label for="old-password">当前密码</label><input type="password" id="old-password" name="old_password" autocomplete="current-password" required></div><div class="field"><label for="new-password">新密码</label><input type="password" id="new-password" name="new_password" autocomplete="new-password" minlength="6" required></div><div class="field"><label for="repeat-password">确认新密码</label><input type="password" id="repeat-password" name="repeat_password" autocomplete="new-password" minlength="6" required></div>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">保存密码</button></div></form>`,'',()=>bindForm('#password-form',async data=>{const formElement=$('#password-form');if(data.new_password!==data.repeat_password)throw new Error('两次输入的新密码不一致。');await state.client.changePassword({old_password:data.old_password,new_password:data.new_password});if(!formElement?.isConnected)return;closeModal();toast('登录密码已更新。');}));
@@ -500,8 +564,16 @@ let refreshCount=0, refreshing=false;
 async function refreshBackground() {
   updateLive();refreshCount++;
   if(refreshCount%15||refreshing||state.loading||!state.authenticated||!state.client)return;
-  refreshing=true;const generation=clientGeneration,epoch=state.deviceEpoch;
-  try{const devices=await state.client.getDevices();if(generation!==clientGeneration)return;state.devices=devices;const d=devices.find(d=>d.device_id===state.device?.device_id);if(d)setDeviceSnapshot(d);else if(state.device){await selectDevice(devices[0]?.device_id);return;}if(state.route==='devices'&&!$('.modal')&&document.activeElement?.id!=='device-search')renderPage();
+  refreshing=true;const generation=clientGeneration,epoch=state.deviceEpoch,revision=state.deviceRevision;
+  try{const devices=await state.client.getDevices();if(generation!==clientGeneration||epoch!==state.deviceEpoch)return;
+    const changed=revision!==state.deviceRevision,selected=state.device;
+    state.devices=devices.map(device=>changed&&device.device_id===selected?.device_id?{...device,...selected}:device);
+    const d=devices.find(device=>device.device_id===selected?.device_id);
+    if(changed){if(selected&&!d)state.devices.push(selected);}
+    else if(d)setDeviceSnapshot(d,{revision});
+    else if(selected){await selectDevice(devices[0]?.device_id);return;}
+    updateLive();
+    if(state.route==='devices'&&!$('.modal')&&document.activeElement?.id!=='device-search')renderPage();
     if(refreshCount%60===0&&state.device){const rows=await state.client.getVitals(state.device.device_id,{from:Date.now()-3600000,to:Date.now(),limit:3600});if(generation!==clientGeneration||epoch!==state.deviceEpoch)return;state.recent=rows;const trend=$('#monitor-trend');if(trend&&rows.length){trendObserver?.disconnect();mountTrends();}}
   }catch{}finally{refreshing=false;}
 }

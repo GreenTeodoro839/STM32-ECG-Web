@@ -313,6 +313,149 @@ test('an outage beyond the retained buffer resumes near available data, not disc
   assert.equal(h.pending, 1);
 });
 
+test('an offline snapshot renders its final frame immediately and never plays its old buffer', (t) => {
+  const h = display(t);
+  const chart = h.chart({ streaming: false });
+  const backlog = Array.from({ length: 50 }, (_, index) => packet(index));
+  chart.setSnapshot(backlog, { streaming: false });
+  h.frame(0);
+  close(displayedEnds(h).at(-1), 9.996);
+  assert.equal(h.pending, 0);
+  const frames = chart.getStats().frames;
+  h.frame(1000);
+  assert.equal(chart.getStats().frames, frames, 'opening an offline page never starts a 320 ms animation');
+  h.visibility(true);
+  h.visibility(false);
+  h.frame(2000);
+  close(displayedEnds(h).at(-1), 9.996, 1e-8);
+  assert.equal(h.pending, 0, 'returning to the tab cannot restart an offline trace');
+  chart.setPaused(true);
+  chart.setPaused(false);
+  h.frame(3000);
+  close(displayedEnds(h).at(-1), 9.996);
+  assert.equal(h.pending, 0, 'the user pause button does not override device availability');
+  chart.setSnapshot(backlog, { streaming: false });
+  h.frame(4000);
+  close(displayedEnds(h).at(-1), 9.996);
+  assert.equal(h.pending, 0, 'rebuilding or expanding a static snapshot stays still');
+  assert.equal(chart.getStats().fps, 0);
+});
+
+test('device disconnect freezes the visible frame and reconnect waits for fresh samples', (t) => {
+  const h = display(t);
+  const reports = [];
+  const chart = h.chart({ onFrame: frame => reports.push(frame) });
+  chart.setSnapshot(Array.from({ length: 50 }, (_, index) => packet(index)));
+  h.frame(0);
+  h.frame(50);
+  const stoppedEnd = displayedEnds(h).at(-1);
+  chart.setStreaming(false);
+  h.frame(1000);
+  close(displayedEnds(h).at(-1), stoppedEnd);
+  assert.equal(h.pending, 0);
+  chart.setStreaming(true);
+  h.frame(2000);
+  close(displayedEnds(h).at(-1), stoppedEnd);
+  assert.equal(h.pending, 0, 'online telemetry alone cannot replay stale data');
+  assert.equal(chart.push(packet(49)), false, 'the last cached packet is not fresh data');
+  h.frame(3000);
+  assert.equal(h.pending, 0);
+  h.time(4000);
+  assert.equal(chart.push(packet(90)), true);
+  h.frame(4000);
+  close(reports.at(-1).end, 18.196 - 0.32);
+  assert.equal(h.pending, 1);
+  const commands = h.paths.at(-1).commands;
+  assert.equal(commands.filter(([command]) => command === 'M').length, 2,
+    'rejoining the live edge preserves the real missing interval between both traces');
+});
+
+test('a restarted clock less than twelve seconds behind is accepted on reconnect', (t) => {
+  const h = display(t);
+  const reports = [];
+  const chart = h.chart({ onFrame: frame => reports.push(frame) });
+  chart.setSnapshot(Array.from({ length: 50 }, (_, index) => packet(index, 0)));
+  h.frame(0);
+  chart.setStreaming(false);
+  h.frame(500);
+  chart.setStreaming(true);
+  h.time(1000);
+  assert.equal(chart.push(packet(0, 4095)), true);
+  h.frame(1000);
+  close(reports.at(-1).end, 0.196 - 0.32);
+  assert.ok(h.paths.at(-1).commands.every(([, , y]) => Math.abs(y - 25) < 1e-9),
+    'samples from before the clock restart are never joined to the new boot');
+  assert.equal(chart.push(packet(1, 4095)), true, 'fresh packets continue immediately instead of waiting for the old timestamp');
+});
+
+for (const seconds of [5, 10]) {
+  test(`${seconds} s view retains its whole waveform after a time jump inside the twelve-second buffer`, (t) => {
+    const h = display(t);
+    const chart = h.chart({ seconds });
+    chart.setSnapshot(Array.from({ length: 50 }, (_, index) => packet(index)));
+    h.frame(0);
+    h.frame(1000);
+    // No offline telemetry is delivered: this also covers short outages or
+    // lost telemetry. Old code kept an eight-second lag and cropped the trace
+    // from the middle of the viewport when its buffer began to expire.
+    let nextPacket = 0;
+    const left = 48;
+    const right = 886;
+    for (let frame = 0; frame <= 120 * 16; frame += 1) {
+      const elapsed = frame / 120;
+      const at = 2000 + elapsed * 1000;
+      while (nextPacket * 0.2 <= elapsed + 1e-8) {
+        h.time(2000 + nextPacket * 200);
+        chart.push(packet(90 + nextPacket++));
+      }
+      h.frame(at);
+      if (elapsed < seconds + 1) continue;
+      const drawn = h.canvas.context.strokes.at(-1);
+      const visible = drawn.path.commands.map(([, x]) => x + drawn.translation[0])
+        .filter(x => x >= left && x <= right);
+      assert.ok(visible.length > 100, 'the resumed stream is visible across the viewport');
+      assert.ok(Math.min(...visible) < left + 2,
+        `at ${elapsed.toFixed(3)} s a valid trace must reach the left edge instead of disappearing early`);
+      assert.ok(Math.max(...visible) > right - 2);
+    }
+    close(chart.getStats().fps, 120, 0.05);
+  });
+}
+
+test('an old out-of-order packet cannot erase an uninterrupted stream', (t) => {
+  const h = display(t);
+  const chart = h.chart();
+  chart.setSnapshot(Array.from({ length: 50 }, (_, index) => packet(100 + index)));
+  h.frame(0);
+  const original = h.paths.at(-1);
+  assert.equal(chart.push(packet(0, 0)), false);
+  h.frame(10);
+  assert.equal(h.paths.at(-1), original, 'an unrelated late frame does not reset valid sample history');
+  assert.equal(chart.push(packet(150)), true);
+});
+
+test('disconnect and reconnect never cancel the user pause state', (t) => {
+  const h = display(t);
+  const chart = h.chart();
+  chart.setSnapshot(Array.from({ length: 50 }, (_, index) => packet(index)));
+  h.frame(0);
+  chart.setPaused(true);
+  h.frame(100);
+  const frozen = h.canvas.context.strokes.at(-1);
+  chart.setStreaming(false);
+  h.frame(200);
+  chart.setStreaming(true);
+  chart.push(packet(90));
+  h.frame(300);
+  assert.equal(chart.paused, true);
+  assert.deepEqual(h.canvas.context.strokes.at(-1).path.commands, frozen.path.commands);
+  assert.deepEqual(h.canvas.context.strokes.at(-1).translation, frozen.translation);
+  assert.equal(h.pending, 0);
+  chart.setPaused(false);
+  h.frame(500);
+  assert.equal(h.pending, 1);
+});
+
 test('dense data keeps real extrema and temporal order when reducing to screen pixels', (t) => {
   const h = display(t, { width: 300, ratio: 1 });
   const chart = h.chart({ live: false });

@@ -19,6 +19,10 @@ const size = (value, fallback, minimum) => Math.max(minimum, number(value) ?? fa
 const ADC_MAX = 4095;
 const ADC_REFERENCE_VOLTS = 3.3;
 const DISPLAY_BUFFER_SECONDS = 0.32;
+const RETAINED_SECONDS = 12;
+// The longest viewport is ten seconds. Rejoin the live edge before its
+// playback delay can make retention discard samples still on screen.
+const MAX_LIVE_LAG_SECONDS = 1.5;
 const rawSample = (value) => {
   const sample = number(value);
   return sample !== null && sample >= 0 && sample <= ADC_MAX ? sample : null;
@@ -36,7 +40,7 @@ export function adcToVoltage(value) {
  * The playhead follows the display clock, not the arrival time of each packet.
  */
 export class ECGChart {
-  constructor(canvas, { seconds = 5, live = true, onFrame = () => {} } = {}) {
+  constructor(canvas, { seconds = 5, live = true, streaming = true, onFrame = () => {} } = {}) {
     if (!canvas || typeof canvas.getContext !== 'function') {
       throw new TypeError('ECGChart requires a canvas element.');
     }
@@ -44,6 +48,8 @@ export class ECGChart {
     this.context = canvas.getContext('2d');
     this.seconds = seconds === 10 ? 10 : 5;
     this.live = Boolean(live);
+    this._streaming = Boolean(streaming);
+    this._awaitingLivePacket = false;
     this.paused = false;
     this.amplitude = 1;
     this.onFrame = typeof onFrame === 'function' ? onFrame : () => {};
@@ -90,31 +96,34 @@ export class ECGChart {
     this._schedule();
   }
 
-  /** Append one decoded packet; unknown/invalid samples create visible gaps. */
+  /** Append one decoded packet; return whether new samples were accepted. */
   push({ t0, fs, samples } = {}) {
-    if (this._destroyed || this._replay) return;
+    if (this._destroyed || this._replay) return false;
     const start = number(t0);
     const rate = number(fs);
-    if (start === null || rate === null || rate <= 0 || rate > 100000) return;
-    if (!Array.isArray(samples) && !ArrayBuffer.isView(samples)) return;
-    if (!samples.length) return;
+    if (start === null || rate === null || rate <= 0 || rate > 100000) return false;
+    if (!Array.isArray(samples) && !ArrayBuffer.isView(samples)) return false;
+    if (!samples.length) return false;
 
     // Keep at most twelve seconds, even when a backlog arrives in one block.
-    const offset = Math.max(0, samples.length - Math.ceil(rate * 12));
+    const offset = Math.max(0, samples.length - Math.ceil(rate * RETAINED_SECONDS));
     const values = Array.from(samples.slice(offset), rawSample);
     const packetStart = start + offset / rate;
     const end = packetStart + (values.length - 1) / rate;
 
-    // A device reboot may restart its relative clock. Never join two boots.
-    if (this._latest !== null && end < this._latest - 12) this.reset();
+    // A reconnect may restart the device-relative clock, even by less than
+    // twelve seconds. A delayed packet during an uninterrupted stream must
+    // not erase good history; explicit boot changes are reset by the caller.
+    const resuming = this._awaitingLivePacket;
+    if (resuming && this._latest !== null && end < this._latest - 0.5 / rate) this.reset();
     const last = this._segments.at(-1);
-    if (last && end <= last.end && packetStart >= last.start) return;
+    if (last && end <= last.end && packetStart >= last.start) return false;
 
     let skip = 0;
     if (last && packetStart <= last.end) {
       skip = Math.floor((last.end - packetStart) * rate + 1.00001);
     }
-    if (skip >= values.length) return;
+    if (skip >= values.length) return false;
     const segment = {
       start: packetStart + skip / rate,
       end,
@@ -128,17 +137,19 @@ export class ECGChart {
     this._segments.push(segment);
     this._latest = end;
     this._receivedAt = now;
-    // A long outage can leave the old playhead outside the retained 12 seconds.
-    // Rejoin the available live window instead of scrolling through discarded
-    // history. Ordinary delivery jitter never takes this recovery branch.
-    if (!this._clockStarted || (!this.paused && this._playhead < end - 12)) this._primeClock(now);
+    this._awaitingLivePacket = false;
+    // Offline snapshots are static. Enabling a connection alone does not
+    // restart them; the first accepted live packet establishes the new clock.
+    if (!this._streaming) this._primeClock(now);
+    else if (!this._clockStarted || resuming
+      || (!this.paused && this._playhead < end - MAX_LIVE_LAG_SECONDS)) this._primeClock(now);
     else {
       const lag = this._latest - this._playhead;
       // Slow, bounded drift correction; the frame clock smooths even this small
       // rate change. The packet's 200 ms sawtooth is never used as a frame clock.
       this._targetRate = clamp(1 + (lag - DISPLAY_BUFFER_SECONDS) * 0.08, 0.98, 1.02);
     }
-    const cutoff = end - 12;
+    const cutoff = end - RETAINED_SECONDS;
     while (this._segments.length && this._segments[0].end < cutoff) {
       this._segments.shift();
     }
@@ -157,6 +168,44 @@ export class ECGChart {
       this._dirty = true;
       this._schedule();
     }
+    return true;
+  }
+
+  /**
+   * Load a server backlog atomically. An offline backlog is a static capture,
+   * not newly received live data, so it must not consume the playback buffer.
+   */
+  setSnapshot(blocks = [], { streaming = this._streaming } = {}) {
+    if (this._destroyed) return;
+    this._streaming = false;
+    this._awaitingLivePacket = false;
+    this.reset();
+    for (const block of Array.isArray(blocks) ? blocks : []) this.push(block);
+    this._streaming = Boolean(streaming);
+    this._primeClock(performance.now());
+    if (this.paused) this._frozen = {
+      segments: this._segments.slice(),
+      end: this._playhead ?? this.seconds,
+    };
+    this._dirty = true;
+    this._schedule();
+  }
+
+  /** Device/transport availability, independent of the user's pause button. */
+  setStreaming(streaming) {
+    if (this._destroyed) return;
+    const next = Boolean(streaming);
+    if (next === this._streaming) return;
+    if (!next) this._advanceClock(performance.now());
+    this._streaming = next;
+    this._awaitingLivePacket = next;
+    this._clockAt = null;
+    this._timeHead = 0;
+    this._timeCount = 0;
+    if (this._frame !== null) cancelAnimationFrame(this._frame);
+    this._frame = null;
+    this._dirty = true;
+    this._schedule();
   }
 
   reset() {
@@ -203,7 +252,7 @@ export class ECGChart {
     } else {
       this._frozen = null;
       // Resume the current live window instead of replaying time spent paused.
-      this._primeClock(performance.now());
+      if (this._streaming && !this._awaitingLivePacket) this._primeClock(performance.now());
     }
     this.paused = next;
     this._trace = null;
@@ -269,7 +318,8 @@ export class ECGChart {
     // than turning every reading more than 250 ms after a paint into zero.
     const fresh = interval > 0 && now - last <= Math.max(250, interval * 2);
     const active = !this._destroyed && !this.paused && !this._document?.hidden
-      && this.live && !this._replay && this._latest !== null && this._playhead < this._latest;
+      && this.live && this._streaming && !this._awaitingLivePacket
+      && !this._replay && this._latest !== null && this._playhead < this._latest;
     return {
       // _frame is briefly null inside _tick, including the public onFrame
       // callback. It is a scheduling handle, not evidence that rendering stopped.
@@ -293,7 +343,9 @@ export class ECGChart {
       this._frame = null;
       this._clockAt = null;
     } else {
-      if (!this.paused && !this._replay) this._primeClock(performance.now());
+      if (!this.paused && !this._replay && this._streaming && !this._awaitingLivePacket) {
+        this._primeClock(performance.now());
+      }
       this._dirty = true;
       this._schedule();
     }
@@ -329,14 +381,16 @@ export class ECGChart {
   }
 
   _primeClock(now) {
-    this._playhead = this._latest === null ? null : this._latest - DISPLAY_BUFFER_SECONDS;
+    const buffered = this._streaming && !this._awaitingLivePacket && this.live && !this._replay;
+    this._playhead = this._latest === null ? null : this._latest - (buffered ? DISPLAY_BUFFER_SECONDS : 0);
     this._clockAt = now;
     this._playbackRate = 1;
     this._targetRate = 1;
   }
 
   _advanceClock(now) {
-    if (this._latest === null || this._playhead === null || !this.live || this._replay
+    if (this._latest === null || this._playhead === null || !this.live || !this._streaming
+      || this._awaitingLivePacket || this._replay
       || this.paused || this._document?.hidden) return;
     const clockAt = Math.max(now, this._clockAt ?? now);
     const elapsed = this._clockAt === null ? 0 : (clockAt - this._clockAt) / 1000;
@@ -355,7 +409,8 @@ export class ECGChart {
       || this._width < 30 || this._height < 30) return;
     const previousEnd = this._playhead;
     const end = this.paused && this._frozen ? this._frozen.end : this._displayEnd(now);
-    const moving = this.live && !this.paused && !this._replay && this._latest !== null;
+    const moving = this.live && this._streaming && !this._awaitingLivePacket
+      && !this.paused && !this._replay && this._latest !== null;
     // One draw per requested animation frame: 60/120/144 Hz are all supported
     // without a timer cap. Frame work is a cached grid plus one translated path.
     if (this._dirty || (moving && previousEnd !== end)) {
