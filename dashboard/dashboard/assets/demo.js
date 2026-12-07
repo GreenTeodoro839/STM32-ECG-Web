@@ -1,0 +1,315 @@
+/** Explicit, browser-local demonstration data. Never used as a live-data fallback. */
+import { ApiError } from './api.js';
+
+const STORAGE_KEY = 'xinji.ecg.demo.v1';
+const clone = value => JSON.parse(JSON.stringify(value));
+const now = () => Date.now();
+const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80 };
+const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
+const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', local_mute: '本地静音', env_temp: '环境温度异常', rule: '设备离线提醒', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
+const RHYTHM_LABELS = { 0: '未知', 1: '窦性心律正常', 2: '心动过速', 3: '心动过缓', 4: '心律不齐 / 疑似早搏', 5: '导联脱落 / 无信号' };
+
+const baseRule = { enabled: true, severity: 'warn', logic: 'OR', conditions: [], duration_s: 0, cooldown_s: 60, ignore_motion_artifact: false, notify_on_recover: true, title_template: '【#BED_NAME#】#RULE_NAME#', message_template: '#TIME#，心率 #HR# bpm，信号质量 #SQI#。', channel_ids: [] };
+const PRESETS = [
+  { ...baseRule, preset_key: 'hr_classic', name: '经典心率上下限', description: '心率持续超过设定上下限时记录事件。', severity: 'high', conditions: [{ metric: 'hr', op: '>', value: 120 }, { metric: 'hr', op: '<', value: 50 }], duration_s: 8, cooldown_s: 120, ignore_motion_artifact: true },
+  { ...baseRule, preset_key: 'sos_fall', name: 'SOS / 跌倒急救', description: '关注设备端的 SOS 呼叫与跌倒事件。', severity: 'critical', conditions: [{ metric: 'event_kind', op: 'in', value: ['sos', 'fall'] }], cooldown_s: 30, notify_on_recover: false },
+  { ...baseRule, preset_key: 'resting_tachy', name: '静息心动过速守护', description: '低体动情况下，持续心率偏高时记录事件。', severity: 'high', logic: 'AND', conditions: [{ metric: 'hr', op: '>', value: 115 }, { metric: 'motion_score', op: '<', value: 20 }], duration_s: 10, ignore_motion_artifact: true },
+  { ...baseRule, preset_key: 'heat_stress', name: '高温热应激预警', description: '关注室内高温或设备上报的环境异常。', severity: 'high', conditions: [{ metric: 'temp_c', op: '>=', value: 32 }, { metric: 'env_level', op: '==', value: 'danger' }], duration_s: 30, cooldown_s: 300 },
+  { ...baseRule, preset_key: 'night_guard', name: '夜间异常守护', description: '夜间出现设备识别的心律异常时记录事件。', logic: 'AND', conditions: [{ metric: 'light_state', op: '==', value: 'night' }, { metric: 'rhythm_code', op: 'in', value: [2, 3, 4] }], duration_s: 5, cooldown_s: 180, ignore_motion_artifact: true },
+  { ...baseRule, preset_key: 'link_offline', name: '设备离线守卫', description: '设备离线超过 60 秒后记录提醒。', conditions: [{ metric: 'offline_s', op: '>=', value: 60 }], cooldown_s: 300 },
+];
+
+/** Synthetic P–QRS–T waveform; units are raw 12-bit ADC counts, not millivolts. */
+export function ecgSample(time, bpm = 72) {
+  const phase = ((time * bpm / 60) % 1 + 1) % 1;
+  const gaussian = (center, width, amplitude) => amplitude * Math.exp(-0.5 * ((phase - center) / width) ** 2);
+  const value = 2048 + gaussian(0.17, 0.035, 72) + gaussian(0.32, 0.012, -105)
+    + gaussian(0.35, 0.010, 930) + gaussian(0.385, 0.015, -230) + gaussian(0.62, 0.065, 175)
+    + 9 * Math.sin(time * 1.1) + 2 * Math.sin(time * 41);
+  return Math.max(0, Math.min(4095, Math.round(value)));
+}
+export function generateWave(fs = 250, seconds = 10, start = 0, bpm = 72) {
+  return Array.from({ length: Math.round(fs * seconds) }, (_, index) => ecgSample(start + index / fs, bpm));
+}
+
+function seedDevice(id, name, online, index) {
+  const config = clone(DEFAULT_CONFIG);
+  return {
+    device_id: id, bed_name: name, patient_note: ['STM32 心电采集 · 主监测设备', '备用采集节点', '离线状态展示'][index] || '',
+    my_role: 'owner', owner_username: 'demo', online, boot_id: `demo-boot-${id}`, fw: '1.3.0', fs: 250, n: 50,
+    capabilities: ['ecg', 'imu', 'env', 'sdram', 'dac'],
+    link: { net: '4g', csq: online ? 26 - index * 3 : null, delay_ms: online ? 38 + index * 8 : 0, loss_pct: 0, gaps: 0, last_frame_ms: now() - (online ? 0 : 48 * 60000) },
+    vitals: { hr: online ? 72 + index * 6 : 0, rr_ms: online ? Math.round(60000 / (72 + index * 6)) : 0, sqi: online ? 98 : 0, rhythm_code: online ? 1 : 0, rhythm_label: online ? RHYTHM_LABELS[1] : RHYTHM_LABELS[0], beat_count: 1268, ecg_flags: 0 },
+    imu: { posture: online ? 'sitting' : 'unknown', posture_label: online ? '静坐' : '未知', tilt_deg: online ? 4.2 : null, motion_score: online ? 4 : 0, steps: 126, motion_artifact: false },
+    env: { temp_c: online ? 24.6 : null, humi_pct: online ? 46 : null, press_hpa: online ? 1013.2 : null, press_trend: 'stable', lux: online ? 368 : null, light_state: 'day', env_level: 'comfort', heat_index_c: online ? 24.4 : null },
+    sdram: { used_kb: 1360, total_kb: 32768, pending_blocks: 0, syncing: false, sync_pct: 100 },
+    sos_active: false, active_alarm_count: 0, highest_severity: 'none',
+    config_shadow: { desired: config, reported: online ? clone(config) : null, sync_state: online ? 'synced' : 'offline' },
+    uptime_s: online ? 4128 + index * 156 : 0,
+  };
+}
+
+function seedData() {
+  const timestamp = now();
+  const devices = [seedDevice('ecg-01', '1 号监测设备', true, 0), seedDevice('ecg-02', '2 号监测设备', true, 1), seedDevice('ecg-03', '3 号监测设备', false, 2)];
+  const kinds = ['symptom', 'tachy', 'lead_off', 'arrhythmia', 'local_mute', 'brady', 'symptom', 'lead_off', 'env_temp', 'tachy', 'local_mute', 'arrhythmia', 'symptom', 'brady', 'lead_off', 'env_temp', 'tachy', 'symptom', 'rule', 'lead_off'];
+  const events = kinds.map((kind, index) => {
+    const tStart = timestamp - (7 + index * 22) * 60000;
+    const ongoing = index === 18;
+    const acknowledged = index > 2 && index !== 18;
+    return {
+      id: index + 1, event_uid: `demo-event-${index + 1}`, device_id: index === 18 ? 'ecg-03' : index > 16 ? 'ecg-02' : 'ecg-01',
+      kind, severity: ['tachy', 'brady'].includes(kind) ? 'high' : ['symptom', 'local_mute'].includes(kind) ? 'info' : 'warn',
+      label: LABELS[kind], title: LABELS[kind], state: ongoing ? 'on' : 'off', source: kind === 'rule' ? 'rule' : 'edge',
+      t_start_ms: tStart, t_end_ms: ongoing ? null : tStart + (kind === 'symptom' || kind === 'local_mute' ? 0 : 18000 + (index % 5) * 7000),
+      duration_s: ongoing ? (timestamp - tStart) / 1000 : kind === 'symptom' || kind === 'local_mute' ? 0 : 18 + (index % 5) * 7,
+      hr_trigger: kind === 'tachy' ? 126 : kind === 'brady' ? 48 : 74,
+      hr_min: kind === 'brady' ? 46 : 68, hr_max: kind === 'tachy' ? 129 : 82,
+      meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : {},
+      has_wave: !['local_mute', 'env_temp', 'rule'].includes(kind), has_acc: false,
+      ack_by: acknowledged ? '演示访客' : null, ack_at_ms: acknowledged ? tStart + 65000 : null,
+      ack_note: acknowledged ? '已查看本次记录。' : null, ack_latency_s: acknowledged ? 65 : null,
+    };
+  });
+  const rules = Object.fromEntries(devices.map((device, index) => [device.device_id, [0, 1, 5].map((preset, j) => ({ ...clone(PRESETS[preset]), id: index * 10 + j + 1, device_id: device.device_id, created_at_ms: timestamp - 86400000, updated_at_ms: timestamp - 86400000 }))]));
+  return { version: 1, created_at_ms: timestamp, devices, events, rules };
+}
+
+export class DemoClient {
+  constructor({ baseUrl = '', token = '', onUnauthorized = () => {} } = {}) {
+    this.mode = 'demo'; this.baseUrl = baseUrl; this.token = token || 'demo-only'; this.onUnauthorized = onUnauthorized;
+    this.user = { id: 0, username: 'demo', display_name: '演示访客', is_admin: false, created_at_ms: now() };
+    this._startedAt = now(); this._listeners = new Map(); this._subscriptions = new Set(); this._commands = [];
+    this._pending = new Set();
+    let persisted;
+    try { persisted = JSON.parse(globalThis.localStorage?.getItem(STORAGE_KEY) || 'null'); } catch { persisted = null; }
+    this._data = persisted?.version === 1 && Array.isArray(persisted.devices) && Array.isArray(persisted.events) && persisted.rules ? persisted : seedData();
+    this._sequence = Math.max(now(), ...Object.values(this._data.rules).flat().map(rule => Number(rule.id) || 0));
+    for (const device of this._data.devices) {
+      if (device.online && device.config_shadow?.sync_state === 'pending') {
+        device.config_shadow.reported = clone(device.config_shadow.desired);
+        device.config_shadow.sync_state = 'synced';
+        device.fs = device.config_shadow.desired.fs;
+      }
+    }
+    // Keep saved demo records inside a useful time window without changing live data.
+    const age = now() - this._data.created_at_ms;
+    if (age > 86400000) {
+      for (const event of this._data.events) for (const field of ['t_start_ms', 't_end_ms', 'ack_at_ms']) if (event[field] != null) event[field] += age;
+      this._data.created_at_ms = now();
+    }
+    this._persist();
+  }
+  _persist() { try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(this._data)); } catch { /* Private browsing and storage quota must not break the demo. */ } }
+  _device(id) {
+    const device = this._data.devices.find(item => item.device_id === id);
+    if (!device) throw new ApiError('设备不存在。', 404);
+    return device;
+  }
+  _requireRole(id, owner = false) {
+    const device = this._device(id);
+    if (owner ? device.my_role !== 'owner' : !['owner', 'manager'].includes(device.my_role)) throw new ApiError('当前账号没有此操作权限。', 403);
+    return device;
+  }
+  _snapshot(id) {
+    const device = clone(this._device(id));
+    const active = this._data.events.filter(event => event.device_id === id && event.state === 'on');
+    device.active_alarm_count = active.length;
+    device.highest_severity = active.length ? active[0].severity : 'none';
+    if (device.online) {
+      const offset = id === 'ecg-02' ? 6 : 0;
+      const phase = (now() - this._startedAt) / 1000;
+      const hr = 72 + offset + Math.round(1.5 * Math.sin(phase / 19));
+      device.vitals = { ...device.vitals, hr, rr_ms: Math.round(60000 / hr), sqi: 98 + Math.round(Math.sin(phase / 31)), rhythm_code: 1, rhythm_label: RHYTHM_LABELS[1], beat_count: 1268 + Math.floor(phase * hr / 60) };
+      device.link.last_frame_ms = now();
+      device.link.delay_ms = 38 + offset + Math.round(3 * Math.sin(phase / 5));
+      device.uptime_s += Math.floor(phase);
+      device.env.temp_c = Math.round((24.6 + 0.1 * Math.sin(phase / 50)) * 10) / 10;
+    }
+    return device;
+  }
+  _emit(id, message) { for (const fn of this._listeners.get(id) || []) fn(clone(message)); }
+  _later(fn, delay) {
+    const timer = setTimeout(() => { this._pending.delete(timer); fn(); }, delay);
+    this._pending.add(timer); return timer;
+  }
+  async health() { return { ok: true, ts_ms: now(), devices_online: this._data.devices.filter(device => device.online).length, devices_total: this._data.devices.length }; }
+  async authConfig() { return { allow_register: true }; }
+  async login(body = {}) { this.user = { ...this.user, username: body.username || 'demo', display_name: body.display_name || '演示访客' }; return { token: this.token, user: clone(this.user), expires_at_ms: now() + 7 * 86400000 }; }
+  async register(body = {}) { return this.login(body); }
+  async me() { return { authenticated: true, user: clone(this.user) }; }
+  async changePassword() { return { ok: true }; }
+  async getDevices() { return this._data.devices.map(device => this._snapshot(device.device_id)); }
+  async getDevice(id) { return { ...this._snapshot(id), active_events: clone(this._data.events.filter(event => event.device_id === id && event.state === 'on')) }; }
+
+  async getVitals(id, { from = now() - 3600000, to = now(), limit = 3600 } = {}) {
+    const device = this._device(id);
+    const start = Number(from); const requestedEnd = Number(to);
+    if (!Number.isFinite(start) || !Number.isFinite(requestedEnd) || start > requestedEnd) throw new ApiError('开始时间不能晚于结束时间。', 422);
+    if (!device.online && !device.link.last_frame_ms) return [];
+    const end = Math.min(requestedEnd, now(), device.online ? Infinity : device.link.last_frame_ms);
+    if (start > end) return [];
+    const size = Math.min(Math.max(1, Number(limit) || 3600), 100000, Math.max(0, Math.floor((end - start) / 1000) + 1));
+    const first = Math.floor(end / 1000) * 1000 - (size - 1) * 1000;
+    const offset = id === 'ecg-02' ? 6 : id === 'ecg-03' ? -3 : 0;
+    return Array.from({ length: size }, (_, index) => {
+      const t_ms = first + index * 1000;
+      const phase = t_ms / 1000;
+      const hr = Math.round(72 + offset + 4 * Math.sin(phase / 151) + 2 * Math.sin(phase / 37) + 1.1 * Math.sin(phase / 11));
+      return { t_ms, hr, rr_ms: Math.round(60000 / hr), sqi: 97 + Math.round(2 * Math.sin(phase / 109)), rhythm_code: 1, posture: 'sitting', motion_score: 4 + Math.round(2 * Math.sin(phase / 83)), temp_c: Math.round((24.6 + 0.4 * Math.sin(phase / 300)) * 10) / 10, humi_pct: 46, press_hpa: 1013.2, lux: 368, env_level: 'comfort', net: '4g', source: index % 179 < 8 ? 'backfill' : 'live' };
+    }).filter(row => row.t_ms >= start);
+  }
+  async getEvents(id = null, { from = now() - 86400000, to = now(), limit = 100, kind, severity, state } = {}) {
+    if (id) this._device(id);
+    return clone(this._data.events.filter(event => (!id || event.device_id === id) && event.t_start_ms >= Number(from) && event.t_start_ms <= Number(to) && (!kind || event.kind === kind) && (!severity || event.severity === severity) && (!state || event.state === state)).sort((a, b) => b.t_start_ms - a.t_start_ms).slice(0, Math.min(1000, limit)));
+  }
+  async ackEvent(id, { note = '' } = {}) {
+    const event = this._data.events.find(item => item.id === Number(id));
+    if (!event) throw new ApiError('事件不存在。', 404);
+    this._requireRole(event.device_id);
+    event.ack_at_ms = now(); event.ack_by = this.user.display_name; event.ack_note = note;
+    event.ack_latency_s = Math.round((event.ack_at_ms - event.t_start_ms) / 100) / 10;
+    this._persist(); this._emit(event.device_id, { type: 'event', action: 'ack', event });
+    const cmd = event.kind === 'sos' && event.state === 'on' ? await this.command(event.device_id, 'sos_ack', { note }) : null;
+    return { event: clone(event), cmd };
+  }
+  async getReplay(id) {
+    const event = this._data.events.find(item => item.id === Number(id));
+    if (!event) throw new ApiError('事件不存在。', 404);
+    return { id: event.id, device_id: event.device_id, kind: event.kind, label: event.label, t_start_ms: event.t_start_ms, fs: 250, samples: event.has_wave ? generateWave(250, 10, 0, event.kind === 'tachy' ? 126 : event.kind === 'brady' ? 48 : 72) : [], acc_fs: null, acc_mag_g: [], meta: clone(event.meta) };
+  }
+  async getConfig(id) { return clone(this._device(id).config_shadow); }
+  async updateConfig(id, patch) {
+    const device = this._requireRole(id);
+    const unknown = Object.keys(patch).filter(key => !CONFIG_KEYS.includes(key));
+    if (unknown.length) throw new ApiError('配置包含不支持的字段。', 422);
+    const desired = { ...device.config_shadow.desired, ...patch };
+    if (desired.thr_low >= desired.thr_high || desired.temp_low >= desired.temp_high) throw new ApiError('下限必须小于上限。', 422);
+    if (desired.fs < 100 || desired.fs > 1000) throw new ApiError('采样率须在 100–1000 Hz 之间。', 422);
+    desired.cfg_ver += 1;
+    device.config_shadow = { desired, reported: device.config_shadow.reported, sync_state: device.online ? 'pending' : 'offline' };
+    const cmd = device.online ? await this._command(id, 'set_cfg', desired) : null;
+    this._persist(); this._emit(id, { type: 'config_shadow', device_id: id, config_shadow: device.config_shadow });
+    if (device.online) this._later(() => {
+      if (!this._data.devices.includes(device)) return;
+      device.config_shadow.reported = clone(desired); device.config_shadow.sync_state = 'synced'; device.fs = desired.fs;
+      this._persist(); this._emit(id, { type: 'config_shadow', device_id: id, config_shadow: device.config_shadow });
+    }, 900);
+    return { config_shadow: clone(device.config_shadow), cmd };
+  }
+  async getCommands(id, { limit = 50 } = {}) { this._device(id); return clone(this._commands.filter(cmd => cmd.device_id === id).slice(0, limit)); }
+  async command(id, op, params = {}) {
+    if (!['beep', 'mute', 'sos_ack', 'set_dac'].includes(op)) throw new ApiError('不支持的设备指令。', 422);
+    return this._command(id, op, params);
+  }
+  async _command(id, op, params) {
+    const device = this._requireRole(id);
+    const cmd = { cmd_id: ++this._sequence, device_id: id, op, params: clone(params), operator: this.user.display_name, status: device.online ? 'pending' : 'offline', rtt_ms: null, sent_at_ms: now(), acked_at_ms: null, message: device.online ? null : '设备离线，指令未下发。' };
+    this._commands.unshift(cmd); this._commands = this._commands.slice(0, 500);
+    if (device.online) this._later(() => {
+      cmd.status = 'acked'; cmd.rtt_ms = 48; cmd.acked_at_ms = now(); cmd.message = '设备已确认';
+      if (op === 'set_cfg') { cmd.cfg_ver = params.cfg_ver; cmd.saved_eeprom = true; }
+      this._emit(id, { type: 'cmd_update', cmd });
+    }, 700);
+    return clone(cmd);
+  }
+  async getLinks(id, { limit = 50 } = {}) {
+    if (!this._device(id).link.last_frame_ms) return [];
+    return [{ id: 2, device_id: id, ts_ms: this._data.created_at_ms - 1300000, event: 'backfill_complete', batch_id: 'demo-sync-01', blocks: 64, pending_blocks: 0, detail: { boot_id: `demo-boot-${id}`, filled_from_ms: this._data.created_at_ms - 1320000, filled_to_ms: this._data.created_at_ms - 1307200, sync_pct: 100 } }, { id: 1, device_id: id, ts_ms: this._data.created_at_ms - 1310000, event: 'backfill_start', batch_id: 'demo-sync-01', blocks: null, pending_blocks: 64, detail: { boot_id: `demo-boot-${id}`, first_wall_ms: this._data.created_at_ms - 1320000 } }].slice(0, limit);
+  }
+  async getRules(id) { this._device(id); return clone(this._data.rules[id] || []); }
+  async getPresets() { return { presets: clone(PRESETS) }; }
+  async saveRule(id, rule) {
+    this._requireRole(id);
+    if (!String(rule.name || '').trim() || !Array.isArray(rule.conditions) || !rule.conditions.length) throw new ApiError('请填写规则名称和至少一个条件。', 422);
+    const rules = this._data.rules[id] || (this._data.rules[id] = []);
+    let existing = rule.id != null ? rules.find(item => item.id === Number(rule.id)) : null;
+    if (rule.id != null && !existing) throw new ApiError('规则不存在。', 404);
+    const result = { ...clone(baseRule), ...clone(rule), id: existing?.id || ++this._sequence, device_id: id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
+    if (existing) rules.splice(rules.indexOf(existing), 1, result); else rules.push(result);
+    this._persist(); return clone(result);
+  }
+  async deleteRule(id, ruleId) {
+    this._requireRole(id);
+    const rules = this._data.rules[id] || [];
+    const index = rules.findIndex(rule => rule.id === Number(ruleId));
+    if (index < 0) throw new ApiError('规则不存在。', 404);
+    rules.splice(index, 1); this._persist(); return { ok: true };
+  }
+  async createDevice(body = {}) {
+    const id = String(body.device_id || `ecg-${(++this._sequence).toString(36).slice(-6)}`).trim();
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new ApiError('设备 ID 仅支持字母、数字、点、下划线和短横线。', 422);
+    if (this._data.devices.some(device => device.device_id === id)) throw new ApiError('设备 ID 已存在。', 409);
+    const device = seedDevice(id, String(body.bed_name || id).trim(), false, 3);
+    device.patient_note = body.patient_note || ''; device.link.last_frame_ms = 0; device.fw = null; device.boot_id = null; device.sdram.used_kb = 0;
+    this._data.devices.push(device); this._data.rules[id] = []; this._persist();
+    return { device: clone(device), device_token: `demo-only-${id}-not-a-real-secret` };
+  }
+  async bindDevice(body = {}) {
+    if (!body.device_token) throw new ApiError('请输入设备密钥。', 422);
+    if (this._data.devices.some(device => device.device_id === body.device_id)) throw new ApiError('设备已被认领。', 409);
+    const result = await this.createDevice(body); return { device: result.device };
+  }
+  async updateDevice(id, body) {
+    const device = this._requireRole(id);
+    if (body.bed_name !== undefined) device.bed_name = String(body.bed_name).trim().slice(0, 128);
+    if (body.patient_note !== undefined) device.patient_note = String(body.patient_note).trim().slice(0, 512);
+    this._persist(); this._emit(id, { type: 'telemetry', device: this._snapshot(id) }); return this._snapshot(id);
+  }
+  async deleteDevice(id) {
+    this._requireRole(id, true);
+    this._data.devices = this._data.devices.filter(device => device.device_id !== id);
+    this._data.events = this._data.events.filter(event => event.device_id !== id);
+    delete this._data.rules[id]; this._persist(); return { ok: true };
+  }
+  async getCredentials(id) { this._requireRole(id, true); return { device_id: id, device_token: `demo-only-${id}-not-a-real-secret`, tcp_port: 9000 }; }
+  async exportCsv(id, query = {}) {
+    const records = await this.getVitals(id, { ...query, limit: 100000 });
+    const columns = ['timestamp_ms', 'iso_time', 'device', 'hr_bpm', 'rr_ms', 'sqi', 'posture', 'motion_score', 'temp_c', 'humi_pct', 'press_hpa', 'lux', 'env_level', 'net', 'source'];
+    const quote = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+    const lines = records.map(row => [row.t_ms, new Date(row.t_ms).toISOString(), id, row.hr, row.rr_ms, row.sqi, row.posture, row.motion_score, row.temp_c, row.humi_pct, row.press_hpa, row.lux, row.env_level, row.net, row.source].map(quote).join(','));
+    return new Blob(['\uFEFF', columns.join(','), '\r\n', lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  }
+
+  subscribe(id, { onMessage = () => {}, onState = () => {} } = {}) {
+    this._device(id);
+    let stopped = false; let timer = null; let streamTime = 10; let blockSequence = 50; let cycles = 0;
+    const listeners = this._listeners.get(id) || new Set();
+    const deliver = message => { if (!stopped) onMessage(message); };
+    listeners.add(deliver); this._listeners.set(id, listeners);
+    onState('connecting');
+    const initial = setTimeout(() => {
+      if (stopped) return;
+      onState('connected');
+      const device = this._snapshot(id); const bpm = id === 'ecg-02' ? 78 : 72;
+      const fs = device.fs || 250;
+      deliver({ type: 'snapshot', device, active_events: clone(this._data.events.filter(event => event.device_id === id && event.state === 'on')), backlog: device.online ? [{ t0: 0, fs, samples: generateWave(fs, 10, 0, bpm) }] : [] });
+      timer = setInterval(() => {
+        if (stopped) return;
+        if (!this._data.devices.some(item => item.device_id === id)) { stop(); onState('forbidden', '设备已移除。'); return; }
+        const current = this._snapshot(id); cycles++;
+        if (current.online) {
+          const sampleRate = current.fs || 250; const size = Math.round(sampleRate * 0.2); const t0 = streamTime;
+          const samples = Array.from({ length: size }, (_, i) => ecgSample(t0 + i / sampleRate, bpm));
+          deliver({ type: 'ecg', device_id: id, block_seq: blockSequence++, t0: Math.round(t0 * 1000) / 1000, fs: sampleRate, ...current.vitals, net: '4g', samples });
+          streamTime += size / sampleRate;
+        }
+        if (cycles % 5 === 0) deliver({ type: 'telemetry', device: current });
+      }, 200);
+    }, 120);
+    const stop = () => {
+      if (stopped) return;
+      stopped = true; clearTimeout(initial); clearInterval(timer); listeners.delete(deliver);
+      if (!listeners.size) this._listeners.delete(id);
+      this._subscriptions.delete(stop);
+    };
+    this._subscriptions.add(stop);
+    return stop;
+  }
+  close() {
+    for (const stop of [...this._subscriptions]) stop();
+    for (const timer of this._pending) clearTimeout(timer);
+    this._pending.clear();
+  }
+  logout() { this.close(); }
+}

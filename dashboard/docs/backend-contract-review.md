@@ -1,0 +1,167 @@
+# 后端接入核对
+
+本说明按用户提供的 `API_CONTRACT.md` 和 `server/app/api.py`、`session.py`、`models.py`、`store.py` 实际实现整理，未修改后端。以下示例中的数值仅用于说明字段。
+
+## 连接与认证
+
+- 推荐同源部署：静态前端放在 Nginx 的 `/`，将 `/api/`、`/ws/` 反向代理至 `127.0.0.1:8010`；设备连接 TCP 9000。
+- 异源连接可指定 HTTP(S) 后端地址。REST 使用 `Authorization: Bearer <token>`；WebSocket 使用 `/ws/devices/{device_id}?token=<token>`。HTTPS 前端应连接 HTTPS/WSS 后端。
+- CORS 默认 `*`，`allow_credentials=false`，允许 Authorization 头；使用 Bearer 鉴权，无须设置 `credentials: include`。
+- 登录与注册响应为 `{token,user,expires_at_ms}`。Token 实际是两段自定义 HMAC 签名字符串，应作为不透明值使用，不要依赖标准 JWT 解码库。
+- `401`、WS `4401` 表示认证失效；`403`、WS `4403` 表示无设备权限。权限为 `viewer`、`manager`、`owner`，应根据 `my_role` 控制写操作入口。
+
+## 设备快照
+
+`GET /api/devices` 返回 `{devices:[DeviceSnapshot]}`。`GET /api/devices/{id}` 返回快照本身，另含 `active_events` 数组。
+
+```json
+{
+  "device_id": "ecg-01",
+  "bed_name": "01床",
+  "patient_note": "演示设备",
+  "my_role": "owner",
+  "owner_username": "alice",
+  "online": true,
+  "boot_id": "boot-example",
+  "fw": "1.0.0",
+  "fs": 250,
+  "n": 50,
+  "capabilities": [],
+  "link": {
+    "net": "4g", "csq": 23, "delay_ms": 42,
+    "loss_pct": 0, "gaps": 0, "last_frame_ms": 1796372400000
+  },
+  "vitals": {
+    "hr": 74, "rr_ms": 811, "beat_count": 135, "sqi": 96,
+    "rhythm_code": 1, "ecg_flags": 4, "rhythm_label": "窦性心律正常"
+  },
+  "imu": {
+    "posture": "supine", "tilt_deg": 3, "motion_score": 4,
+    "steps": 100, "motion_artifact": false, "posture_label": "平躺"
+  },
+  "env": {
+    "temp_c": 25.6, "humi_pct": 50, "press_hpa": 1012,
+    "press_trend": "stable", "lux": 200, "light_state": "dim",
+    "env_level": "comfort", "heat_index_c": 25.9
+  },
+  "sdram": {
+    "used_kb": 100, "total_kb": 32768, "pending_blocks": 0,
+    "syncing": false, "sync_pct": 100
+  },
+  "sos_active": false,
+  "active_alarm_count": 0,
+  "highest_severity": "none",
+  "config_shadow": {
+    "desired": {
+      "cfg_ver": 1, "thr_low": 50, "thr_high": 120,
+      "notch_50hz": true, "fs": 250, "fall_sens": "medium",
+      "temp_high": 32, "temp_low": 14, "humi_high": 80
+    },
+    "reported": null,
+    "sync_state": "pending"
+  },
+  "uptime_s": 60
+}
+```
+
+环境数据、倾角、信号强度可能为 `null`。离线快照可能保留最后收到的生理数据，前端必须同时显示离线状态，不能将旧值呈现为正在实时测量。新设备初始心率、RR、SQI 为 0，宜显示“暂无数据”，避免“0 bpm 正常”之类误导。
+
+## 单设备 WebSocket
+
+| type | 主要结构与处理 |
+| --- | --- |
+| `snapshot` | `{device,active_events,backlog:[{t0,fs,samples}]}`；初始化快照与最近约 10 秒波形 |
+| `ecg` | `{device_id,block_seq,t0,fs,hr,rr_ms,beat_count,sqi,rhythm_code,ecg_flags,net,samples}`；追加实时波形并更新 vitals |
+| `telemetry` | `{device:DeviceSnapshot}`；替换设备快照，包括在线状态 |
+| `event` | `{action:"on"|"off"|"acked",event:EventItem}`；按事件 id 合并 |
+| `cmd_update` | `{cmd:CommandItem}`；更新命令响应状态 |
+| `config_shadow` | `{device_id,config_shadow:{desired,reported,sync_state}}` |
+| `backfill_progress` | `{device_id,syncing,synced_blocks,pending_blocks,total_blocks,sync_pct,filled_from_ms,filled_to_ms,done}` |
+
+实时 `t0` 是相对块序号推导的秒数，不是 Unix 时间。切换设备或 `boot_id` 变化时应清空旧波形；`block_seq` 或 `t0` 跳跃时不要把缺失时段画成连续采样。所有 `samples` 为原始无符号整数 ADC 计数；示例设备用 0–4095、中心 2048，后端没有提供电极输入电压校准或放大增益，因此不得将样本直接标成 mV 或声称具有 10 mm/mV 的医学标定。
+
+`ecg_flags` 位：`0x01` 无有效心率，`0x02` 本地告警，`0x04` 50 Hz 陷波，`0x08` DAC，`0x10` 运动干扰，`0x20` SOS，`0x40` SDRAM 待补传。
+
+## 历史、事件与分页
+
+- `GET /api/devices/{id}/vitals?from=<Unix毫秒>&to=<Unix毫秒>&limit=3600`：直接返回数组；默认最近 1 小时；limit 1–100000。数据库选取时间范围内最近 limit 条，再按时间升序返回。
+- 历史行：`{t_ms,hr,rr_ms,sqi,rhythm_code,posture,motion_score,temp_c,humi_pct,press_hpa,lux,env_level,net,source}`。`source` 为 `live` / `backfill`；无原始 ECG 波形。
+- `GET /api/devices/{id}/events` 和 `GET /api/events`：直接返回事件数组，按 `t_start_ms` 倒序。参数 `from,to,kind,severity,state,limit`，全设备端点另支持 `device`；默认最近 24 小时，limit 1–1000。
+- 这些接口没有 `page`、`offset`、`cursor` 或 `total`。使用前端分页时，应称“已载入 N 条”，不能宣称这是数据库全部记录；达到上限时提示缩小查询时间范围。
+- 事件时间过滤为与区间重叠：`t_end_ms >= from` 或仍未结束，并且 `t_start_ms <= to`，不是仅比较开始时间。
+
+事件行：
+
+```json
+{
+  "id": 12, "event_uid": "boot-001", "device_id": "ecg-01",
+  "kind": "tachy", "severity": "high", "label": "心动过速",
+  "title": "心率超过阈值", "state": "on", "source": "edge",
+  "t_start_ms": 1796372400000, "t_end_ms": null, "duration_s": 8,
+  "hr_trigger": 125, "hr_min": 121, "hr_max": 128,
+  "meta": {}, "has_wave": false, "has_acc": false,
+  "ack_by": null, "ack_at_ms": null, "ack_note": null, "ack_latency_s": null
+}
+```
+
+`POST /api/events/{event_id}/ack` 接受 `{ack_by?,note?}`，返回 `{event,cmd}`。确认只填 `ack_at_ms` 等字段，**不会将 state 改成 acked，也不等于生理异常恢复**。待确认使用 `!ack_at_ms`；是否仍活动使用 `state === "on" && t_end_ms == null`。活动 SOS 确认会自动下发 `sos_ack`。
+
+## 波形回放与 CSV
+
+`GET /api/events/{event_id}/replay`：
+
+```json
+{
+  "id": 12, "device_id": "ecg-01", "kind": "tachy", "label": "心动过速",
+  "t_start_ms": 1796372400000, "fs": 250, "samples": [2048, 2051, 2056],
+  "acc_fs": null, "acc_mag_g": [], "meta": {}
+}
+```
+
+回放默认采集事件触发前后各 5 秒，`t_start_ms` 仍是事件触发时间，而非 samples 第一项的时间。缺失样本会填为 2048，接口没有缺失掩码。可用 `samples.length / fs` 计算片段长度，以相对片段时间展示最稳妥。事件刚触发时 `has_wave` 可能为 false，约 5 秒后才完成持久化；没有完整波形时显示等待或空态。
+
+`GET /api/devices/{id}/export.csv?from=...&to=...` 返回 UTF-8 BOM CSV，需使用带 Authorization 的 fetch 获取 Blob，再触发下载；直接 `<a href>` 无法自动附 Bearer 头。
+
+## 配置与指令
+
+`GET /api/devices/{id}/config` 返回 `{desired,reported,sync_state}`；`PUT` 返回 `{config_shadow,cmd}`。PUT 仅传需要更新的字段，不传 `cfg_ver` 或 snapshot 其他字段，未知字段会 422。
+
+| 字段 | 允许值 |
+| --- | --- |
+| `thr_low` | 20–220，且小于 thr_high |
+| `thr_high` | 30–250 |
+| `notch_50hz` | boolean |
+| `fs` | 整数 100–1000 |
+| `fall_sens` | `low` / `medium` / `high` |
+| `temp_low`, `temp_high` | -20–60，low < high |
+| `humi_high` | 0–100 |
+
+配置版本由服务端分配。`sync_state` 为 `synced` / `pending` / `offline`；离线时可保存期望配置，重连后同步。
+
+`POST /api/devices/{id}/cmd` 请求 `{op,params}`，后端只接受四种 op：
+
+```json
+{"op":"beep","params":{"pattern":"short"}}
+{"op":"mute","params":{"duration_s":60}}
+{"op":"set_dac","params":{"enabled":true}}
+{"op":"sos_ack","params":{"ack_by":"操作者","note":"已响应"}}
+```
+
+`params` 后端为开放字典，上述键由配套模拟设备支持；实际硬件仍以其固件为准。`set_cfg` 不能通过此接口直接发送，应走 PUT config。
+
+命令响应结构为 `{cmd_id,device_id,op,params,operator,status,rtt_ms,sent_at_ms,acked_at_ms,message,cfg_ver?,saved_eeprom?}`。status 可能 `pending` / `acked` / `failed` / `timeout` / `offline`。HTTP 200 不等于硬件已执行，须显示真实命令状态；默认 8 秒超时。离线普通指令只记录 `offline`，不会等重连执行。`GET /api/devices/{id}/cmds?limit=50` 返回倒序数组。
+
+## 告警规则与通知
+
+- `GET /api/alarm-presets` → `{presets:[...]}`。
+- `GET /api/devices/{id}/rules` → `{rules:[...]}`。
+- POST 新建、PUT `/rules/{rule_id}` 更新、DELETE 删除。PUT 是整对象替换，**启停时须回传规则原有条件等全部字段**，至少保留 `name`、`conditions`，否则默认值可能覆盖原有配置。
+- 规则字段：`name,preset_key,enabled,severity,logic,conditions,duration_s,cooldown_s,ignore_motion_artifact,notify_on_recover,title_template,message_template,channel_ids`。严重级别 `info/warn/high/critical`，logic `AND/OR`。
+- 通知 `/api/notify-presets`、`/api/notify-channels`、`/api/notify-logs` 分别返回 `{presets,placeholders,tokens}`、`{channels}`、`{logs}`。通道归属当前账号，规则只能绑定本人通道。
+
+## 已发现的实现注意点
+
+1. `/ws/share/{token}` 的 `_share_filter` 在处理 event 时先检查外层 `device_id`，而事件广播只在 `event.device_id` 内有 ID，因此分享流的后续 event 消息可能被过滤。若实现只读分享，应额外定期读取 REST events，或先修后端；普通单床流无此问题。
+2. `/ws/ward` 波形下采样后固定宣称 `fs:125`，当原设备采样率并非 125 的合适整数倍时可能不精确。主监测页面优先使用单床 WS 的真实 fs。
+3. 创建账号/服务启动均不自动绑定设备；真实连接后的空设备列表是正常状态，应提供“添加设备”入口，不能偷偷填入模拟设备。
+4. 网络断开后不要保留“实时连接”标签或继续用模拟波形填补真实设备；演示模式应有清楚标识，与真实连接模式独立。
