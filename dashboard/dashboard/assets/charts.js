@@ -1,6 +1,7 @@
 /**
  * Dependency-free charts for the ECG dashboard.
- * Samples are raw ADC counts. No medical voltage calibration is implied.
+ * Packets retain their raw 12-bit ADC samples; the chart displays ADC-pin volts.
+ * This is not a calibration of voltage at the body's electrodes.
  */
 
 const TRACE = '#217b70';
@@ -15,10 +16,24 @@ const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[char]));
 const size = (value, fallback, minimum) => Math.max(minimum, number(value) ?? fallback);
+const ADC_MAX = 4095;
+const ADC_REFERENCE_VOLTS = 3.3;
+const DISPLAY_BUFFER_SECONDS = 0.32;
+const rawSample = (value) => {
+  const sample = number(value);
+  return sample !== null && sample >= 0 && sample <= ADC_MAX ? sample : null;
+};
+
+/** 12-bit ADC-pin voltage. Invalid samples remain gaps, never clipped values. */
+export function adcToVoltage(value) {
+  const sample = rawSample(value);
+  return sample === null ? null : sample * ADC_REFERENCE_VOLTS / ADC_MAX;
+}
 
 /**
  * The clock in ECG packets is device-relative seconds, not a Unix timestamp.
- * A 200 ms display buffer keeps normal 50-sample/250-Hz packets moving smoothly.
+ * A 320 ms buffer absorbs normal 200 ms packet delivery and modest jitter.
+ * The playhead follows the display clock, not the arrival time of each packet.
  */
 export class ECGChart {
   constructor(canvas, { seconds = 5, live = true, onFrame = () => {} } = {}) {
@@ -43,10 +58,28 @@ export class ECGChart {
     this._ratio = 1;
     this._frame = null;
     this._dirty = true;
-    this._lastDraw = 0;
+    this._layout = null;
+    this._grid = null;
+    this._gridContext = null;
+    this._gridDirty = true;
+    this._trace = null;
+    this._playhead = null;
+    this._clockAt = null;
+    this._clockStarted = false;
+    this._playbackRate = 1;
+    this._targetRate = 1;
     this._lastNotice = 0;
+    this._frameTimes = new Float64Array(512);
+    this._timeHead = 0;
+    this._timeCount = 0;
+    this._drawCount = 0;
+    this._drawTotalMs = 0;
+    this._drawPeakMs = 0;
+    this._document = canvas.ownerDocument || globalThis.document;
     this._tick = this._tick.bind(this);
     this._resize = this._resize.bind(this);
+    this._visibilityChanged = this._visibilityChanged.bind(this);
+    this._document?.addEventListener('visibilitychange', this._visibilityChanged);
     this._observer = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(this._resize) : null;
     this._observer?.observe(canvas);
@@ -68,10 +101,7 @@ export class ECGChart {
 
     // Keep at most twelve seconds, even when a backlog arrives in one block.
     const offset = Math.max(0, samples.length - Math.ceil(rate * 12));
-    const values = Array.from(samples.slice(offset), (value) => {
-      const sample = number(value);
-      return sample !== null && sample >= 0 && sample <= 65535 ? sample : null;
-    });
+    const values = Array.from(samples.slice(offset), rawSample);
     const packetStart = start + offset / rate;
     const end = packetStart + (values.length - 1) / rate;
 
@@ -91,9 +121,23 @@ export class ECGChart {
       fs: rate,
       samples: skip ? values.slice(skip) : values,
     };
+    const now = performance.now();
+    // Advance using the old buffer before admitting a new packet. Arrival never
+    // snaps a running playhead forwards or backwards.
+    this._advanceClock(now);
     this._segments.push(segment);
     this._latest = end;
-    this._receivedAt = performance.now();
+    this._receivedAt = now;
+    // A long outage can leave the old playhead outside the retained 12 seconds.
+    // Rejoin the available live window instead of scrolling through discarded
+    // history. Ordinary delivery jitter never takes this recovery branch.
+    if (!this._clockStarted || (!this.paused && this._playhead < end - 12)) this._primeClock(now);
+    else {
+      const lag = this._latest - this._playhead;
+      // Slow, bounded drift correction; the frame clock smooths even this small
+      // rate change. The packet's 200 ms sawtooth is never used as a frame clock.
+      this._targetRate = clamp(1 + (lag - DISPLAY_BUFFER_SECONDS) * 0.08, 0.98, 1.02);
+    }
     const cutoff = end - 12;
     while (this._segments.length && this._segments[0].end < cutoff) {
       this._segments.shift();
@@ -108,27 +152,46 @@ export class ECGChart {
         samples: first.samples.slice(trim),
       };
     }
-    this._dirty = true;
-    this._schedule();
+    if (!this.paused) {
+      this._trace = null;
+      this._dirty = true;
+      this._schedule();
+    }
   }
 
   reset() {
+    if (this._destroyed) return;
     this._segments = [];
     this._latest = null;
     this._receivedAt = 0;
     this._frozen = this.paused ? { segments: [], end: this.seconds } : null;
     this._replay = false;
+    this._playhead = null;
+    this._clockAt = null;
+    this._clockStarted = false;
+    this._playbackRate = 1;
+    this._targetRate = 1;
+    this._trace = null;
+    this._gridDirty = true;
+    this._timeHead = 0;
+    this._timeCount = 0;
+    this._drawCount = 0;
+    this._drawTotalMs = 0;
+    this._drawPeakMs = 0;
     this._dirty = true;
     this._schedule();
   }
 
   setSeconds(seconds) {
+    if (this._destroyed) return;
     this.seconds = seconds === 10 ? 10 : 5;
+    this._invalidateLayout();
     this._dirty = true;
     this._schedule();
   }
 
   setPaused(paused) {
+    if (this._destroyed) return;
     const next = Boolean(paused);
     if (next === this.paused) return;
     if (next) {
@@ -139,37 +202,41 @@ export class ECGChart {
       };
     } else {
       this._frozen = null;
+      // Resume the current live window instead of replaying time spent paused.
+      this._primeClock(performance.now());
     }
     this.paused = next;
+    this._trace = null;
     this._dirty = true;
     this._schedule();
   }
 
   setAmplitude(amplitude = 1) {
+    if (this._destroyed) return;
     this.amplitude = clamp(number(amplitude) ?? 1, 0.25, 4);
+    this._invalidateLayout();
     this._dirty = true;
     this._schedule();
   }
 
   /** Show a static event capture. duration is an optional visible span in seconds. */
   setReplay({ samples = [], fs = 250 } = {}, { duration } = {}) {
+    if (this._destroyed) return;
     this.reset();
     this._replay = true;
     this.paused = false;
     const rate = number(fs);
-    if ((!Array.isArray(samples) && !ArrayBuffer.isView(samples)) || !rate || rate < 0) {
+    if ((!Array.isArray(samples) && !ArrayBuffer.isView(samples)) || !rate || rate < 0 || rate > 100000) {
       return;
     }
-    const values = Array.from(samples.slice(0, Math.ceil(rate * 12)), (value) => {
-      const sample = number(value);
-      return sample !== null && sample >= 0 && sample <= 65535 ? sample : null;
-    });
+    const values = Array.from(samples.slice(0, Math.ceil(rate * 12)), rawSample);
     const span = values.length / rate;
     this.seconds = clamp(number(duration) ?? (span || 10), 0.1, 12);
     if (values.length) {
       this._segments = [{ start: 0, end: (values.length - 1) / rate, fs: rate, samples: values }];
       this._latest = this.seconds;
     }
+    this._invalidateLayout();
     this._dirty = true;
     this._schedule();
   }
@@ -182,8 +249,54 @@ export class ECGChart {
     if (!this._observer && typeof window !== 'undefined') {
       window.removeEventListener('resize', this._resize);
     }
+    this._document?.removeEventListener('visibilitychange', this._visibilityChanged);
     this._segments = [];
     this._frozen = null;
+    this._trace = null;
+    this._grid = null;
+    this._gridContext = null;
+  }
+
+  /** Renderer diagnostics only; refresh cadence is measured, never promised. */
+  getStats() {
+    const now = performance.now();
+    const first = this._frameTimes[this._timeHead];
+    const last = this._frameTimes[(this._timeHead + this._timeCount - 1) % this._frameTimes.length];
+    const interval = this._timeCount > 1 && last > first
+      ? (last - first) / (this._timeCount - 1) : 0;
+    // Some browsers throttle painting while still delivering data/timers.
+    // Keep a slow but genuine cadence observable between its frames, rather
+    // than turning every reading more than 250 ms after a paint into zero.
+    const fresh = interval > 0 && now - last <= Math.max(250, interval * 2);
+    const active = !this._destroyed && !this.paused && !this._document?.hidden
+      && this.live && !this._replay && this._latest !== null && this._playhead < this._latest;
+    return {
+      // _frame is briefly null inside _tick, including the public onFrame
+      // callback. It is a scheduling handle, not evidence that rendering stopped.
+      fps: active && fresh ? 1000 / interval : 0,
+      frames: this._drawCount,
+      averageDrawMs: this._drawCount ? this._drawTotalMs / this._drawCount : 0,
+      peakDrawMs: this._drawPeakMs,
+    };
+  }
+
+  _invalidateLayout() {
+    this._layout = null;
+    this._gridDirty = true;
+    this._trace = null;
+  }
+
+  _visibilityChanged() {
+    if (this._destroyed) return;
+    if (this._document?.hidden) {
+      if (this._frame !== null) cancelAnimationFrame(this._frame);
+      this._frame = null;
+      this._clockAt = null;
+    } else {
+      if (!this.paused && !this._replay) this._primeClock(performance.now());
+      this._dirty = true;
+      this._schedule();
+    }
   }
 
   _resize() {
@@ -196,12 +309,14 @@ export class ECGChart {
     const height = Math.round(this._height * this._ratio);
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
+    this._invalidateLayout();
     this._dirty = true;
     this._schedule();
   }
 
   _schedule() {
-    if (!this._destroyed && this._frame === null && typeof requestAnimationFrame === 'function') {
+    if (!this._destroyed && !this._document?.hidden && this._frame === null
+      && typeof requestAnimationFrame === 'function') {
       this._frame = requestAnimationFrame(this._tick);
     }
   }
@@ -209,46 +324,97 @@ export class ECGChart {
   _displayEnd(now) {
     if (this._latest === null) return this.seconds;
     if (this._replay || !this.live) return this._latest;
-    const elapsed = clamp((now - this._receivedAt) / 1000, 0, 0.2);
-    return this._latest - 0.2 + elapsed;
+    this._advanceClock(now);
+    return this._playhead;
+  }
+
+  _primeClock(now) {
+    this._playhead = this._latest === null ? null : this._latest - DISPLAY_BUFFER_SECONDS;
+    this._clockAt = now;
+    this._playbackRate = 1;
+    this._targetRate = 1;
+  }
+
+  _advanceClock(now) {
+    if (this._latest === null || this._playhead === null || !this.live || this._replay
+      || this.paused || this._document?.hidden) return;
+    const clockAt = Math.max(now, this._clockAt ?? now);
+    const elapsed = this._clockAt === null ? 0 : (clockAt - this._clockAt) / 1000;
+    this._clockAt = clockAt;
+    const previousRate = this._playbackRate;
+    this._playbackRate += (this._targetRate - this._playbackRate) * Math.min(1, elapsed);
+    // Never extrapolate unseen samples. When the buffer runs dry the final
+    // known frame stays still, and no further animation callbacks are needed.
+    this._playhead = Math.min(this._latest,
+      this._playhead + elapsed * (previousRate + this._playbackRate) / 2);
   }
 
   _tick(now) {
     this._frame = null;
-    if (this._destroyed) return;
-    const moving = this.live && !this.paused && !this._replay && this._latest !== null
-      && now - this._receivedAt < 240;
-    // 30 fps is ample for this monitor while avoiding needless high-DPI redraws.
-    if ((this._dirty || moving) && now - this._lastDraw >= 30) {
-      this._draw(now);
-      this._lastDraw = now;
+    if (this._destroyed || this._document?.hidden || !this.context
+      || this._width < 30 || this._height < 30) return;
+    const previousEnd = this._playhead;
+    const end = this.paused && this._frozen ? this._frozen.end : this._displayEnd(now);
+    const moving = this.live && !this.paused && !this._replay && this._latest !== null;
+    // One draw per requested animation frame: 60/120/144 Hz are all supported
+    // without a timer cap. Frame work is a cached grid plus one translated path.
+    if (this._dirty || (moving && previousEnd !== end)) {
+      const started = performance.now();
+      this._draw(now, end);
+      this._recordFrame(now, Math.max(0, performance.now() - started));
       this._dirty = false;
     }
-    if (this._dirty || moving) this._schedule();
+    if (moving) this._clockStarted = true;
+    if (this._dirty || (moving && this._playhead < this._latest)) this._schedule();
   }
 
-  _draw(now) {
-    const ctx = this.context;
+  _recordFrame(now, duration) {
+    this._drawCount += 1;
+    this._drawTotalMs += duration;
+    this._drawPeakMs = Math.max(this._drawPeakMs, duration);
+    const times = this._frameTimes;
+    if (this._timeCount === times.length) {
+      this._timeHead = (this._timeHead + 1) % times.length;
+      this._timeCount -= 1;
+    }
+    times[(this._timeHead + this._timeCount) % times.length] = now;
+    this._timeCount += 1;
+    // At low display cadences retain the last two real frames so there is still
+    // a measurable interval; a one-second window alone may contain only one.
+    while (this._timeCount > 2 && times[this._timeHead] < now - 1000) {
+      this._timeHead = (this._timeHead + 1) % times.length;
+      this._timeCount -= 1;
+    }
+  }
+
+  _getLayout() {
+    if (this._layout) return this._layout;
     const width = this._width;
     const height = this._height;
-    if (!ctx || width < 30 || height < 30) return;
-    ctx.setTransform(this._ratio, 0, 0, this._ratio, 0, 0);
-    ctx.clearRect(0, 0, width, height);
-
     const left = width < 420 ? 42 : 48;
     const right = 14;
     const top = 25;
     const bottom = 27;
     const plotWidth = Math.max(1, width - left - right);
     const plotHeight = Math.max(1, height - top - bottom);
-    const halfRange = 1536 / this.amplitude;
-    const minY = 2048 - halfRange;
-    const maxY = 2048 + halfRange;
-    const y = (value) => top + (maxY - value) / (maxY - minY) * plotHeight;
-    const end = this.paused && this._frozen ? this._frozen.end : this._displayEnd(now);
-    const start = end - this.seconds;
-    const x = (time) => left + (time - start) / this.seconds * plotWidth;
-    const segments = this.paused && this._frozen ? this._frozen.segments : this._segments;
+    const midpoint = ADC_REFERENCE_VOLTS / 2;
+    const halfRange = midpoint / this.amplitude;
+    const minY = midpoint - halfRange;
+    const maxY = midpoint + halfRange;
+    const pxPerVolt = plotHeight / (maxY - minY);
+    this._layout = {
+      left, top, plotWidth, plotHeight, minY, maxY,
+      pxPerSecond: plotWidth / this.seconds,
+      pxPerVolt, yBase: top + maxY * pxPerVolt,
+    };
+    return this._layout;
+  }
+
+  _drawGrid(ctx, layout) {
+    const { left, top, plotWidth, plotHeight, minY, maxY, pxPerVolt, yBase } = layout;
+    const width = this._width;
+    ctx.setTransform(this._ratio, 0, 0, this._ratio, 0, 0);
+    ctx.clearRect(0, 0, width, this._height);
 
     ctx.fillStyle = '#fefcfc';
     ctx.fillRect(left, top, plotWidth, plotHeight);
@@ -265,29 +431,26 @@ export class ECGChart {
       ctx.lineTo(px, top + plotHeight);
       ctx.stroke();
     }
-    const fineStep = 256 / this.amplitude;
-    const firstY = Math.ceil(minY / fineStep) * fineStep;
-    for (let value = firstY; value <= maxY + 0.001; value += fineStep) {
-      const py = y(value);
-      const major = Math.abs(value / (fineStep * 4) - Math.round(value / (fineStep * 4))) < 0.01;
+    for (let index = 0; index <= 20; index += 1) {
+      const py = top + index / 20 * plotHeight;
+      const major = index % 5 === 0;
       ctx.strokeStyle = major ? '#e9dddc' : '#f3eaea';
       ctx.beginPath();
       ctx.moveTo(left, py);
       ctx.lineTo(left + plotWidth, py);
       ctx.stroke();
     }
-    ctx.font = `11px ${FONT}`;
+    ctx.font = `12px ${FONT}`;
     ctx.fillStyle = '#879392';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    const labelStep = 1024 / this.amplitude;
-    for (const value of [2048 - labelStep, 2048, 2048 + labelStep]) {
-      ctx.fillText(String(Math.round(value)), left - 9, y(value));
+    for (const value of [minY, ADC_REFERENCE_VOLTS / 2, maxY]) {
+      ctx.fillText(String(Number(value.toFixed(3))), left - 9, yBase - value * pxPerVolt);
     }
     ctx.textAlign = 'left';
     ctx.font = `10px ${FONT}`;
-    ctx.fillText('ADC', 3, 12);
-    ctx.font = `11px ${FONT}`;
+    ctx.fillText('V', 3, 12);
+    ctx.font = `12px ${FONT}`;
     ctx.textBaseline = 'top';
     const tickCount = width < 420 ? 3 : 5;
     for (let index = 0; index <= tickCount; index += 1) {
@@ -298,42 +461,137 @@ export class ECGChart {
       ctx.fillText(`${rounded} s`, left + value / this.seconds * plotWidth, top + plotHeight + 10);
     }
 
-    let hasVisible = false;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(left, top, plotWidth, plotHeight);
-    ctx.clip();
-    ctx.strokeStyle = TRACE;
-    ctx.lineWidth = 1.65;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.beginPath();
+  }
+
+  _prepareGrid(layout) {
+    if (!this._grid) {
+      this._grid = typeof OffscreenCanvas === 'function'
+        ? new OffscreenCanvas(1, 1) : this._document?.createElement('canvas');
+      this._gridContext = this._grid?.getContext('2d') || null;
+    }
+    if (this._gridDirty && this._gridContext) {
+      this._grid.width = this.canvas.width;
+      this._grid.height = this.canvas.height;
+      this._drawGrid(this._gridContext, layout);
+      this._gridDirty = false;
+    }
+  }
+
+  _prepareTrace(segments, layout) {
+    if (this._trace) return this._trace;
+    const path = typeof Path2D === 'function' ? new Path2D() : null;
+    const commands = path ? null : [];
+    const ranges = [];
+    const origin = segments[0]?.start || 0;
+    const rawScale = ADC_REFERENCE_VOLTS / ADC_MAX * layout.pxPerVolt;
     let previousTime = null;
     let previousRate = null;
     let drawing = false;
+    let range = null;
+    let bucket = null;
+    let firstTime = 0, firstValue = 0, lastTime = 0, lastValue = 0;
+    let minTime = 0, minValue = 0, maxTime = 0, maxValue = 0;
+    const append = (time, value) => {
+      const x = (time - origin) * layout.pxPerSecond;
+      const y = layout.yBase - value * rawScale;
+      if (path) {
+        if (drawing) path.lineTo(x, y);
+        else path.moveTo(x, y);
+      } else commands.push(drawing ? 1 : 0, x, y);
+      drawing = true;
+    };
+    const flush = () => {
+      if (bucket === null) return;
+      append(firstTime, firstValue);
+      // Keep first/last and both extrema in their original time order. Dense
+      // samples share a physical-pixel column; peaks are never averaged away.
+      if (minTime < maxTime) {
+        if (minTime > firstTime) append(minTime, minValue);
+        if (maxTime > firstTime) append(maxTime, maxValue);
+      } else {
+        if (maxTime > firstTime) append(maxTime, maxValue);
+        if (minTime > firstTime && minTime !== maxTime) append(minTime, minValue);
+      }
+      if (lastTime > Math.max(firstTime, minTime, maxTime)) append(lastTime, lastValue);
+      bucket = null;
+    };
+    const split = () => {
+      flush();
+      drawing = false;
+      range = null;
+      previousTime = null;
+    };
     for (const segment of segments) {
-      if (segment.end < start || segment.start > end) continue;
-      const first = Math.max(0, Math.floor((start - segment.start) * segment.fs));
-      const last = Math.min(segment.samples.length - 1, Math.ceil((end - segment.start) * segment.fs));
-      for (let i = first; i <= last; i += 1) {
+      for (let i = 0; i < segment.samples.length; i += 1) {
         const time = segment.start + i / segment.fs;
         const value = segment.samples[i];
         if (value === null) {
-          drawing = false;
-          previousTime = null;
+          split();
           continue;
         }
         const gap = previousTime !== null
           && time - previousTime > 1.8 / Math.min(previousRate || segment.fs, segment.fs);
-        if (!drawing || gap) ctx.moveTo(x(time), y(value));
-        else ctx.lineTo(x(time), y(value));
-        drawing = true;
+        if (gap) split();
+        if (!range) {
+          range = { start: time, end: time };
+          ranges.push(range);
+        } else range.end = time;
+        const column = Math.floor((time - origin) * layout.pxPerSecond * this._ratio);
+        if (column !== bucket) {
+          flush();
+          bucket = column;
+          firstTime = minTime = maxTime = lastTime = time;
+          firstValue = minValue = maxValue = lastValue = value;
+        } else {
+          lastTime = time;
+          lastValue = value;
+          if (value < minValue) { minTime = time; minValue = value; }
+          if (value > maxValue) { maxTime = time; maxValue = value; }
+        }
         previousTime = time;
         previousRate = segment.fs;
-        hasVisible = true;
       }
     }
-    ctx.stroke();
+    flush();
+    this._trace = { path, commands, ranges, origin };
+    return this._trace;
+  }
+
+  _draw(now, end) {
+    const ctx = this.context;
+    const layout = this._getLayout();
+    const { left, top, plotWidth, plotHeight, pxPerSecond } = layout;
+    const start = end - this.seconds;
+    const segments = this.paused && this._frozen ? this._frozen.segments : this._segments;
+    this._prepareGrid(layout);
+    ctx.setTransform(this._ratio, 0, 0, this._ratio, 0, 0);
+    ctx.clearRect(0, 0, this._width, this._height);
+    if (this._gridContext) ctx.drawImage(this._grid, 0, 0, this._width, this._height);
+    else this._drawGrid(ctx, layout);
+    const trace = this._prepareTrace(segments, layout);
+    let hasVisible = false;
+    for (const range of trace.ranges) {
+      if (range.end >= start && range.start <= end) { hasVisible = true; break; }
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, plotWidth, plotHeight);
+    ctx.clip();
+    ctx.translate(left + (trace.origin - start) * pxPerSecond, 0);
+    ctx.strokeStyle = TRACE;
+    ctx.lineWidth = 1.65;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (trace.path) ctx.stroke(trace.path);
+    else {
+      ctx.beginPath();
+      for (let i = 0; i < trace.commands.length; i += 3) {
+        const x = trace.commands[i + 1], y = trace.commands[i + 2];
+        if (trace.commands[i]) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+      }
+      ctx.stroke();
+    }
     ctx.restore();
     if (!hasVisible) {
       ctx.fillStyle = 'rgba(254, 252, 252, .94)';

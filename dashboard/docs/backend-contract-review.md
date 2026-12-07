@@ -4,8 +4,8 @@
 
 ## 连接与认证
 
-- 推荐同源部署：静态前端放在 Nginx 的 `/`，将 `/api/`、`/ws/` 反向代理至 `127.0.0.1:8010`；设备连接 TCP 9000。
-- 异源连接可指定 HTTP(S) 后端地址。REST 使用 `Authorization: Bearer <token>`；WebSocket 使用 `/ws/devices/{device_id}?token=<token>`。HTTPS 前端应连接 HTTPS/WSS 后端。
+- 前端统一同源部署：静态前端放在 Nginx 的 `/`，将 `/api/`、`/ws/` 反向代理至 `127.0.0.1:8010`；设备连接 TCP 9000。
+- 页面不提供后端地址配置，REST 请求当前站点 `/api`，WS 请求当前站点 `/ws`。本地 `npm start` 代理到 8010；正式部署使用 Nginx。REST 使用 `Authorization: Bearer <token>`；WebSocket 使用 `/ws/devices/{device_id}?token=<token>`。HTTPS 页面自动使用同源 WSS。
 - CORS 默认 `*`，`allow_credentials=false`，允许 Authorization 头；使用 Bearer 鉴权，无须设置 `credentials: include`。
 - 登录与注册响应为 `{token,user,expires_at_ms}`。Token 实际是两段自定义 HMAC 签名字符串，应作为不透明值使用，不要依赖标准 JWT 解码库。
 - `401`、WS `4401` 表示认证失效；`403`、WS `4403` 表示无设备权限。权限为 `viewer`、`manager`、`owner`，应根据 `my_role` 控制写操作入口。
@@ -78,16 +78,16 @@
 | `config_shadow` | `{device_id,config_shadow:{desired,reported,sync_state}}` |
 | `backfill_progress` | `{device_id,syncing,synced_blocks,pending_blocks,total_blocks,sync_pct,filled_from_ms,filled_to_ms,done}` |
 
-实时 `t0` 是相对块序号推导的秒数，不是 Unix 时间。切换设备或 `boot_id` 变化时应清空旧波形；`block_seq` 或 `t0` 跳跃时不要把缺失时段画成连续采样。所有 `samples` 为原始无符号整数 ADC 计数；示例设备用 0–4095、中心 2048，后端没有提供电极输入电压校准或放大增益，因此不得将样本直接标成 mV 或声称具有 10 mm/mV 的医学标定。
+实时 `t0` 是相对块序号推导的秒数，不是 Unix 时间。切换设备或 `boot_id` 变化时应清空旧波形；`block_seq` 或 `t0` 跳跃时不要把缺失时段画成连续采样。所有 `samples` 为原始无符号整数 ADC 计数；课设采用 12 位采样与 3.3 V 参考，前端按用户指定使用 `V = sample × 3.3 / 4095`，实时、展开和回放统一显示采集端电压。0→0 V，4095→3.3 V。后端未提供电极输入端放大增益，不另行换算为电极端 mV。无效或超出 0–4095 的数据画为缺口。
 
 `ecg_flags` 位：`0x01` 无有效心率，`0x02` 本地告警，`0x04` 50 Hz 陷波，`0x08` DAC，`0x10` 运动干扰，`0x20` SOS，`0x40` SDRAM 待补传。
 
-## 历史、事件与分页
+## 历史、事件与分段
 
 - `GET /api/devices/{id}/vitals?from=<Unix毫秒>&to=<Unix毫秒>&limit=3600`：直接返回数组；默认最近 1 小时；limit 1–100000。数据库选取时间范围内最近 limit 条，再按时间升序返回。
 - 历史行：`{t_ms,hr,rr_ms,sqi,rhythm_code,posture,motion_score,temp_c,humi_pct,press_hpa,lux,env_level,net,source}`。`source` 为 `live` / `backfill`；无原始 ECG 波形。
 - `GET /api/devices/{id}/events` 和 `GET /api/events`：直接返回事件数组，按 `t_start_ms` 倒序。参数 `from,to,kind,severity,state,limit`，全设备端点另支持 `device`；默认最近 24 小时，limit 1–1000。
-- 这些接口没有 `page`、`offset`、`cursor` 或 `total`。使用前端分页时，应称“已载入 N 条”，不能宣称这是数据库全部记录；达到上限时提示缩小查询时间范围。
+- 这些接口没有 `page`、`offset`、`cursor` 或 `total`。历史按约 12 个时段摘要展示，详情直接选择分钟。统计只覆盖已载入数据；CSV 与视图使用同一固定时间范围。事件仍为前端分页，达到接口上限时提示缩小范围。
 - 事件时间过滤为与区间重叠：`t_end_ms >= from` 或仍未结束，并且 `t_start_ms <= to`，不是仅比较开始时间。
 
 事件行：
@@ -157,7 +157,12 @@
 - `GET /api/devices/{id}/rules` → `{rules:[...]}`。
 - POST 新建、PUT `/rules/{rule_id}` 更新、DELETE 删除。PUT 是整对象替换，**启停时须回传规则原有条件等全部字段**，至少保留 `name`、`conditions`，否则默认值可能覆盖原有配置。
 - 规则字段：`name,preset_key,enabled,severity,logic,conditions,duration_s,cooldown_s,ignore_motion_artifact,notify_on_recover,title_template,message_template,channel_ids`。严重级别 `info/warn/high/critical`，logic `AND/OR`。
-- 通知 `/api/notify-presets`、`/api/notify-channels`、`/api/notify-logs` 分别返回 `{presets,placeholders,tokens}`、`{channels}`、`{logs}`。通道归属当前账号，规则只能绑定本人通道。
+- 通知 `/api/notify-presets`、`/api/notify-channels`、`/api/notify-logs` 分别返回 `{presets,placeholders,tokens}`、`{channels}`、`{logs}`。渠道归属当前账号，规则只能绑定本人渠道。
+- 渠道 POST/PUT 字段：`name,preset_key,enabled,url,request_method,request_type,request_headers,request_body,verify_tls`；HTTP 方法支持 GET/POST/PUT，类型支持 json/form/text。PUT 保留全部字段。
+- `POST /api/notify-channels/{id}/test` 可接收 `{device_id}`，会真实发送通知；前端只由显式点击发起。自动测试使用禁用渠道和模拟响应，不调用外部发送。
+- `GET /api/notify-logs?channel_id=&device_id=&limit=50` 支持渠道/设备筛选，limit 1–500。
+- 规则页完整覆盖恢复通知、标题/正文模板、渠道选择；枚举值提供中文选择，数值条件也允许 `in`。
+- 后端规则模板支持的变量比 notify-presets 的 tokens 稍多，前端补充 `#LUX#/#ENV_LEVEL#/#LIGHT_STATE#/#RHYTHM_CODE#/#OFFLINE_S#`。模板预览是本地快照代入；最终通知由后端在事件触发时渲染。
 
 ## 已发现的实现注意点
 

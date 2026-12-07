@@ -2,6 +2,8 @@ import { ApiClient } from './api.js';
 import { DemoClient } from './demo.js';
 import { ECGChart, sparkline, trendChart } from './charts.js';
 import { icon } from './icons.js';
+import { renderHistory, mountHistory } from './history.js';
+import { createNotificationUI } from './notifications.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -23,28 +25,45 @@ const roleNames = {owner:'拥有者',manager:'管理员',viewer:'只读查看'};
 const postureNames = {unknown:'未知',supine:'平躺',sitting:'静坐',standing:'站立',walking:'活动',fallen:'疑似跌倒'};
 const metricNames = {hr:'心率',rr_ms:'R-R 间期',sqi:'信号质量',motion_score:'体动强度',tilt_deg:'倾斜角度',temp_c:'环境温度',humi_pct:'环境湿度',press_hpa:'气压',lux:'光照',offline_s:'离线时长',rhythm_code:'心律编码',posture:'体位',light_state:'光照状态',env_level:'环境状态',event_kind:'事件类型'};
 const routes = {monitor:{title:'实时监测',icon:'pulse'},history:{title:'历史数据',icon:'history'},events:{title:'事件中心',icon:'bell'},devices:{title:'设备管理',icon:'device'},settings:{title:'系统设置',icon:'settings'}};
-const prefs = {...{seconds:5,amplitude:1,pageSize:8}, ...(storage.read('xinji.preferences') || {})};
+const prefs = {...{seconds:5,amplitude:1,pageSize:8,showFrameRate:false}, ...(storage.read('xinji.preferences') || {})};
 if (![5,10].includes(prefs.seconds)) prefs.seconds = 5;
 if (![8,15,30].includes(prefs.pageSize)) prefs.pageSize = 8;
 const state = {
   client:null, user:null, devices:[], device:null, events:[], history:[], recent:[], rules:[], commands:[],
-  route:'monitor', eventsTab:'records', eventFilter:'all', severity:'', historyHours:1, historyRange:null,
-  historyPage:1, eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
+  route:'monitor', eventsTab:'records', eventFilter:'all', severity:'', historyHours:1, historyRange:null, historyLoadedRange:null,
+  eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
-  paused:false, signalAt:0, chart:null, modalChart:null, modalCleanup:null, modalInvoker:null,
+  paused:false, signalAt:0, chart:null, modalChart:null, pageCleanup:null, modalCleanup:null, modalInvoker:null,
   unsubscribe:null, deviceEpoch:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
   commandsLoaded:false, config:null
 };
 let refreshTimer;
 let trendObserver;
 let trendRaf;
+let liveUpdateTimer;
+const htmlCache = new WeakMap();
+function setText(el, text) { if(el && el.textContent!==String(text))el.textContent=String(text); }
+function setHTML(el, html) { if(el && htmlCache.get(el)!==html){el.innerHTML=html;htmlCache.set(el,html);} }
+function scheduleLiveUpdate() { if(!liveUpdateTimer)liveUpdateTimer=setTimeout(()=>{liveUpdateTimer=0;updateLive();},250); }
 let clientGeneration = 0;
+let ruleRevision = 0;
+const ruleWrites = new Map();
+const ruleWriteKey = (id,deviceId=state.device?.device_id) => `${deviceId}/${id}`;
+const ruleBusy = rule => ruleWrites.get(ruleWriteKey(rule.id))?.client===state.client;
 const manage = d => ['owner','manager'].includes((d || state.device)?.my_role);
 const owner = d => (d || state.device)?.my_role === 'owner';
 const demo = () => state.client?.mode === 'demo';
 const hasDevice = () => !!state.device;
 const badge = (text, type = '') => `<span class="badge ${esc(type)}">${esc(text)}</span>`;
-const offlineText = () => state.device?.online ? '' : '设备离线';
+const notifications = createNotificationUI({
+  getClient:()=>state.client,
+  getDevice:()=>state.device,
+  canManage:()=>manage(),
+  showModal,closeModal,toast,
+  onRulesChanged:async()=>{++ruleRevision;if(state.route==='events'&&state.eventsTab==='rules')await loadRouteData();},
+  onGoChannels:()=>{state.eventsTab='channels';if(state.route==='events'){renderPage();loadRouteData();}else location.hash='#/events';},
+  onRender:()=>{if(state.route==='events'&&state.eventsTab==='channels')renderPage();}
+});
 
 function toast(message, error = false) {
   const el = document.createElement('div'); el.className = `toast${error?' error':''}`;
@@ -60,12 +79,12 @@ function renderShell() {
       <a class="brand" href="#/monitor" aria-label="心迹，返回实时监测"><span class="brand-symbol">${icon('pulse',27)}</span><span><span class="brand-name">心迹</span><span class="brand-sub" style="display:block">ECG MONITOR</span></span></a>
       <div class="nav-label">监测工作台</div><nav class="nav-items">${['monitor','history','events','devices'].map(navItem).join('')}</nav>
       <div class="sidebar-bottom"><nav>${navItem('settings')}</nav>
-        <div class="sidebar-status"><div class="sidebar-status-title">${icon('server',15)}<span id="sidebar-mode">${demo()?'演示工作台':'设备服务'}</span></div><p id="sidebar-mode-desc">${demo()?'使用模拟数据体验完整流程':'已启用真实设备数据连接'}</p><button data-action="connect">${icon('link',13)}${demo()?'连接我的设备':'管理连接'}</button></div>
+        <div class="sidebar-status"><div class="sidebar-status-title">${icon('server',15)}<span id="sidebar-mode">${demo()?'演示工作台':'设备服务'}</span></div><p id="sidebar-mode-desc">${demo()?'使用模拟数据体验完整流程':'已启用真实设备数据连接'}</p><button data-action="connect">${icon('link',13)}${demo()?'登录设备账户':'账户设置'}</button></div>
         <div class="profile"><div class="avatar">${icon('user',18)}</div><div class="profile-text"><strong id="profile-name">${esc(demo()?'演示用户':state.user?.display_name||state.user?.username||'未登录')}</strong><small>${demo()?'课程设计 · 展示模式':'ECG 监测工作台'}</small></div><button class="icon-button" data-action="account" aria-label="账户设置">${icon('settings',16)}</button></div>
       </div>
     </aside><button class="sidebar-overlay" id="sidebar-overlay" data-action="close-menu" aria-label="关闭导航菜单"></button>
     <header class="topbar"><div class="topbar-left"><button class="icon-button mobile-menu" data-action="menu" aria-label="打开导航菜单" aria-expanded="false">${icon('menu')}</button><div class="breadcrumbs"><span>监测工作台</span><span class="separator">/</span><span class="current" id="breadcrumb">${routes[state.route].title}</span></div></div>
-      <div class="topbar-right"><span class="date">${dateLabel()}</span><button data-action="connect" class="mode-tag ${demo()?'':'live'}">${icon(demo()?'grid':'link',13)}${demo()?'演示模式':'真实连接'}</button><a href="#/events" class="topbar-bell" aria-label="查看事件中心">${icon('bell',19)}</a></div>
+      <div class="topbar-right"><span class="date">${dateLabel()}</span><button data-action="connect" class="mode-tag ${demo()?'':'live'}">${icon(demo()?'grid':'link',13)}${demo()?'演示模式':'设备数据'}</button><a href="#/events" class="topbar-bell" aria-label="查看事件中心">${icon('bell',19)}</a></div>
     </header><main class="page" id="page-content" tabindex="-1"></main>
   </div>`;
 }
@@ -77,7 +96,7 @@ function heading(title, description, actions = devicePicker()) { return `<div cl
 function footer() { return `<footer class="page-footer"><span>${icon('shield',12)}${demo()?'当前为模拟数据，仅用于课程设计演示':'数据来自已连接设备 · 状态仅反映设备上报结果'}</span><span>心迹 ECG Monitor <span style="color:#bac3bc;margin:0 5px">/</span> 用心记录，每一次心跳</span></footer>`; }
 function empty(title, text, button = '', symbol='pulse', small=false) { return `<div class="empty ${small?'small':''}">${icon(symbol,34)}<h3>${esc(title)}</h3><p>${esc(text)}</p>${button}</div>`; }
 function noDevices() {
-  if (!state.authenticated) return `<div class="panel">${empty('登录后连接设备','登录你的 ECG 服务，查看已绑定设备与采集记录。','<button class="btn primary" data-action="connect">连接并登录</button>','lock')}</div>`;
+  if (!state.authenticated) return `<div class="panel">${empty('登录后连接设备','登录你的 ECG 服务，查看已绑定设备与采集记录。','<button class="btn primary" data-action="connect">登录账户</button>','lock')}</div>`;
   if (state.error) return `<div class="panel">${empty('暂时无法载入设备',state.error,'<button class="btn" data-action="reload">重新加载</button>','server')}</div>`;
   return `<div class="panel">${empty('还没有监测设备','添加新设备，或使用设备 ID 和密钥绑定已有设备。','<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
 }
@@ -96,8 +115,8 @@ function monitorPage() {
     <section class="stat-card"><div class="stat-head">设备连接${icon('wifi')}</div><div class="stat-value"><span class="stat-number connection-value" data-live="online">${d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'}</span><span class="stat-unit">4G</span></div><div class="stat-foot"><span data-live="link">${d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接'}</span>${badge(roleNames[d.my_role]||'查看','neutral')}</div></section>
   </div>
   <section class="panel wave-panel"><div class="panel-heading wave-heading"><div><div class="panel-title"><h2>实时心电图</h2><span class="live-label" id="wave-live-label"><span class="dot"></span>实时</span></div><p class="panel-subtitle">单导联 · <span data-live="fs">${val(d.fs)}</span> Hz 采样</p></div><div class="panel-tools"><div class="segmented" aria-label="波形时间窗口"><button data-action="wave-seconds" data-value="5" class="${prefs.seconds===5?'selected':''}" aria-pressed="${prefs.seconds===5}">5 秒</button><button data-action="wave-seconds" data-value="10" class="${prefs.seconds===10?'selected':''}" aria-pressed="${prefs.seconds===10}">10 秒</button></div><button class="btn small" data-action="pause" id="pause-btn">${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}</button><button class="icon-button" data-action="expand-wave" aria-label="展开波形">${icon('expand',17)}</button></div></div>
-    <div class="wave-wrap"><canvas id="live-canvas" role="img" aria-label="实时心电波形，纵轴为原始 ADC 采样值，横轴为秒"></canvas><span class="wave-stamp">${demo()?'DEMO SIGNAL':'ECG SIGNAL'}</span><div id="wave-overlay" class="wave-status hidden"></div></div>
-    <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'原始采样'}</b></span><span>幅值 <b>ADC</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary"><span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
+    <div class="wave-wrap"><canvas id="live-canvas" role="img" aria-label="实时心电波形，纵轴为采集电压，单位伏，范围 0 至 3.3 伏；横轴为秒"></canvas><span class="wave-stamp">${demo()?'DEMO SIGNAL':'ECG SIGNAL'}</span><div id="wave-overlay" class="wave-status hidden"></div></div>
+    <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'采集电压'}</b></span><span>电压 <b>0–3.3 V</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary">${prefs.showFrameRate?'<span>绘制 <b data-live="render-fps">—</b> fps</span>':''}<span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
   </section>
   <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><a class="text-btn" href="#/history">查看历史</a></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
     <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span class="legend">设备上报</span></div><dl class="details-grid">
@@ -108,33 +127,28 @@ function monitorPage() {
     </dl><div class="detail-footer">${icon('info',13)}<span id="detail-info">${d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报'}</span></div></section></div>`;
   return content+footer();
 }
-function rangeLabel() { return state.historyRange ? `${fmt(state.historyRange.from,true)} — ${fmt(state.historyRange.to,true)}` : `最近 ${state.historyHours} 小时`; }
-function currentRange() { return state.historyRange || {from:Date.now()-state.historyHours*3600000,to:Date.now()}; }
+function currentRange() { const to=Date.now();return state.historyRange || {from:to-state.historyHours*3600000,to}; }
 function pagination(total, current, kind) {
   const size=prefs.pageSize, pages=Math.max(1,Math.ceil(total/size)); current=Math.min(pages,Math.max(1,current));
   let numbers=[]; for(let i=1;i<=pages;i++) if(i===1||i===pages||Math.abs(i-current)<=1) numbers.push(i);
   let before=0; const buttons=numbers.map(i=>{const gap=before&&i-before>1?'<span class="page-gap">…</span>':'';before=i;return gap+`<button class="${current===i?'current':''}" data-action="page" data-kind="${kind}" data-page="${i}" aria-label="第 ${i} 页" ${current===i?'aria-current="page"':''}>${i}</button>`;}).join('');
   return `<div class="pagination"><div class="pagination-meta"><span>${total?`第 ${(current-1)*size+1}–${Math.min(total,current*size)} 条，已载入 ${total.toLocaleString()} 条`:'已载入 0 条'}</span><select class="page-size" data-action="page-size" aria-label="每页条数">${[8,15,30].map(n=>`<option value="${n}" ${size===n?'selected':''}>${n} 条 / 页</option>`).join('')}</select></div><div class="page-controls"><button data-action="page" data-kind="${kind}" data-page="${current-1}" ${current<=1?'disabled':''} aria-label="上一页">${icon('chevronLeft',16)}</button>${buttons}<button data-action="page" data-kind="${kind}" data-page="${current+1}" ${current>=pages?'disabled':''} aria-label="下一页">${icon('chevronRight',16)}</button></div></div>`;
 }
+function historyOptions() {
+  return {rows:state.history,range:state.historyLoadedRange||currentRange(),hours:state.historyHours,customRange:!!state.historyRange,loading:state.pageLoading,error:state.historyError,demo:demo()};
+}
 function historyPage() {
-  let content=heading('历史数据','回看心率变化，让记录有迹可循。');
+  const content=heading('历史数据','先看趋势，再回到值得关注的时刻。');
   if(!hasDevice()) return content+noDevices()+footer();
-  const rows=state.history, hrs=rows.filter(r=>r.hr!=null&&Number.isFinite(Number(r.hr))).map(r=>Number(r.hr));
-  const mean=hrs.length?Math.round(hrs.reduce((a,b)=>a+b,0)/hrs.length):null;
-  const min=hrs.length?hrs.reduce((a,b)=>Math.min(a,b),Infinity):null, max=hrs.length?hrs.reduce((a,b)=>Math.max(a,b),-Infinity):null;
-  const sorted=[...rows].reverse(), pages=Math.max(1,Math.ceil(rows.length/prefs.pageSize));state.historyPage=Math.min(state.historyPage,pages);
-  const shown=sorted.slice((state.historyPage-1)*prefs.pageSize,state.historyPage*prefs.pageSize);
-  content+=`<div class="toolbar"><div class="toolbar-main"><div class="segmented" aria-label="历史时间范围">${[1,6,24].map(h=>`<button data-action="history-range" data-hours="${h}" class="${!state.historyRange&&state.historyHours===h?'selected':''}">近 ${h} 小时</button>`).join('')}</div><button class="btn" data-action="custom-range">${icon('calendar',16)}自定义时间</button></div><div class="inline"><button class="icon-button" data-action="reload-page" aria-label="刷新历史数据">${icon('refresh',17)}</button><button class="btn" data-action="export" ${state.pageLoading?'disabled':''}>${icon('download',16)}导出 CSV</button></div></div>`;
-  if(state.historyError) content+=panelError(state.historyError);
-  content+=`<section class="panel">${state.pageLoading?'<div class="loading-bar"></div>':''}<div class="panel-heading"><div><div class="panel-title"><h2>心率趋势</h2></div><p class="panel-subtitle">${esc(rangeLabel())}</p></div><span class="legend">心率 · bpm</span></div><div class="summary-line"><span class="summary-item">平均心率 <b>${val(mean)}</b><small>bpm</small></span><span class="summary-item">最低 <b>${val(min)}</b><small>bpm</small></span><span class="summary-item">最高 <b>${val(max)}</b><small>bpm</small></span></div><div class="large-trend">${rows.length?trendChart(rows,{width:1100,height:215}):empty(state.pageLoading?'正在查询':'这段时间没有数据',state.pageLoading?'请稍候…':'尝试切换时间范围，或检查设备是否上传数据。','','history',true)}</div></section>
-  <section class="panel history-table"><div class="table-heading"><h2>采样记录</h2><small>按时间倒序 · ${demo()?'模拟记录':'设备上报'}</small></div>${shown.length?`<div class="table-scroll"><table><thead><tr><th>采集时间</th><th>心率 <span class="muted">bpm</span></th><th>R-R 间期 <span class="muted">ms</span></th><th>信号质量</th><th>体位</th><th>数据来源</th></tr></thead><tbody>${shown.map(r=>`<tr><td>${fmt(r.t_ms,true)}</td><td class="table-primary">${val(r.hr)}</td><td>${val(r.rr_ms)}</td><td>${val(r.sqi)} <span class="muted">/ 100</span></td><td>${esc(postureNames[r.posture]||'未知')}</td><td>${badge(r.source==='backfill'?'离线补传':'实时采集',r.source==='backfill'?'info':'neutral')}</td></tr>`).join('')}</tbody></table></div>`:empty('暂无采样记录','所选时段内的采样记录会显示在这里。','','file',true)}${pagination(rows.length,state.historyPage,'history')}</section>${rows.length>=100000?'<p class="list-note">已达到单次查询上限，建议缩小时间范围以查看完整记录。</p>':''}`;
-  return content+footer();
+  return content+renderHistory(historyOptions())+footer();
 }
 function filteredEvents() { return state.events.filter(e=>(state.eventFilter==='all'||(state.eventFilter==='pending'?!e.ack_at_ms:!!e.ack_at_ms))&&(!state.severity||e.severity===state.severity)); }
 function eventsPage() {
   let content=heading('事件中心','关注重要变化，及时查看与确认。');
+  if(!state.authenticated) return content+noDevices()+footer();
+  content+=`<div class="tabs" role="tablist" aria-label="事件中心页面">${[['records','事件记录'],['rules','报警规则'],['channels','通知渠道']].map(([key,label])=>`<button class="tab ${state.eventsTab===key?'active':''}" role="tab" aria-selected="${state.eventsTab===key}" data-action="events-tab" data-tab="${key}">${label}</button>`).join('')}</div>`;
+  if(state.eventsTab==='channels') return content+notifications.renderChannels()+footer();
   if(!hasDevice()) return content+noDevices()+footer();
-  content+=`<div class="tabs" role="tablist" aria-label="事件中心页面"><button class="tab ${state.eventsTab==='records'?'active':''}" role="tab" aria-selected="${state.eventsTab==='records'}" data-action="events-tab" data-tab="records">事件记录</button><button class="tab ${state.eventsTab==='rules'?'active':''}" role="tab" aria-selected="${state.eventsTab==='rules'}" data-action="events-tab" data-tab="rules">报警规则</button></div>`;
   if(state.eventsTab==='rules') return content+rulesPage()+footer();
   const rows=filteredEvents();state.eventPage=Math.min(state.eventPage,Math.max(1,Math.ceil(rows.length/prefs.pageSize)));
   const shown=rows.slice((state.eventPage-1)*prefs.pageSize,state.eventPage*prefs.pageSize);
@@ -151,7 +165,7 @@ function rulesPage() {
   if(state.eventError)content+=panelError(state.eventError);
   if(state.pageLoading) return content+`<div class="panel">${empty('正在载入规则','请稍候…','','settings')}</div>`;
   if(!state.rules.length)return content+`<div class="panel">${empty('还没有报警规则','从常用预设开始，再根据课设需要调整。',manage()?'<button class="btn" data-action="rule-presets">选择预设规则</button>':'','bell')}</div>`;
-  content+=`<div class="rule-grid">${state.rules.map(r=>`<section class="panel rule-card"><div class="rule-top"><h3>${esc(r.name)}</h3><label class="switch"><input type="checkbox" data-action="toggle-rule" data-id="${r.id}" ${r.enabled?'checked':''} ${manage()?'':'disabled'} aria-label="${esc(r.name)} 启用"><span class="switch-track"></span></label></div><p class="rule-description">${esc(conditionText(r))}</p><div class="rule-footer"><div class="inline">${badge(severityNames[r.severity]||'关注',r.severity)}<small>持续 ${val(r.duration_s)} 秒</small></div><button class="text-btn" data-action="edit-rule" data-id="${r.id}">${manage()?'编辑规则':'查看规则'}</button></div></section>`).join('')}</div><p class="list-note">规则在后端持续评估；前端关闭后仍会按配置运行。</p>`;
+  content+=`<div class="rule-grid">${state.rules.map(r=>`<section class="panel rule-card"><div class="rule-top"><h3>${esc(r.name)}</h3><label class="switch"><input type="checkbox" data-action="toggle-rule" data-id="${r.id}" ${r.enabled?'checked':''} ${manage()&&!ruleBusy(r)?'':'disabled'} aria-label="${esc(r.name)} 启用"><span class="switch-track"></span></label></div><p class="rule-description">${esc(conditionText(r))}</p><p class="rule-notification-summary">${r.channel_ids?.length?`${r.channel_ids.length} 个通知渠道`:'仅记录事件'}${r.notify_on_recover?' · 恢复时通知':''}</p><div class="rule-footer"><div class="inline">${badge(severityNames[r.severity]||'关注',r.severity)}<small>持续 ${val(r.duration_s)} 秒</small></div><button class="text-btn" data-action="edit-rule" data-id="${r.id}" ${ruleBusy(r)?'disabled':''}>${manage()?'编辑规则':'查看规则'}</button></div></section>`).join('')}</div><p class="list-note">规则在后端持续评估；前端关闭后仍会按配置运行。</p>`;
   return content;
 }
 function devicesPage() {
@@ -166,14 +180,15 @@ function devicesPage() {
 }
 function settingsPage() {
   let content=heading('系统设置','让工作台适合你的使用习惯。','');
-  content+=`<div class="settings-layout"><nav class="settings-nav" aria-label="设置分类">${[['connection','server','数据连接'],['display','grid','显示偏好'],['account','user','账户安全'],['about','info','关于项目']].map(([k,i,n])=>`<button data-action="settings-tab" data-tab="${k}" class="${state.settingsTab===k?'active':''}">${icon(i,17)}${n}</button>`).join('')}</nav><section class="panel settings-panel">`;
-  if(state.settingsTab==='connection') content+=`<h2>数据连接</h2><p class="settings-intro">演示模式可用于体验页面与答辩展示。连接后端后，工作台会切换为你的设备数据。</p><div class="connection-card">${icon(demo()?'grid':'server',24)}<div><h3>${demo()?'当前使用演示数据':'已配置后端服务'}</h3><p>${demo()?'模拟设备、采样与事件，不来自真实采集。':esc(state.client.baseUrl||'当前站点（同源 /api 与 /ws）')}</p></div>${badge(demo()?'演示模式':state.authenticated?'已登录':'需要登录',demo()?'neutral':'')}</div><div class="setting-row"><div><h3>${demo()?'接入 ECG 服务':'管理服务连接'}</h3><p>使用后端账号登录，读取设备、波形与历史记录。</p></div><button class="btn primary" data-action="connect">${demo()?'连接后端':'重新连接'}</button></div>${!demo()?'<div class="setting-row"><div><h3>切换到演示模式</h3><p>使用独立模拟数据，便于演示页面功能。</p></div><button class="btn" data-action="demo-mode">进入演示</button></div>':''}<div class="setting-row"><div><h3>连接方式</h3><p>支持同源部署，也支持指定后端地址。推荐将前端和后端放在同一域名下。</p></div></div>`;
-  if(state.settingsTab==='display')content+=`<h2>显示偏好</h2><p class="settings-intro">偏好保存在当前浏览器，下次打开时自动恢复。</p><div class="setting-row"><div><h3>默认波形窗口</h3><p>每屏显示的心电信号时长。</p></div><select data-action="preference-seconds" aria-label="默认波形窗口"><option value="5" ${prefs.seconds===5?'selected':''}>5 秒</option><option value="10" ${prefs.seconds===10?'selected':''}>10 秒</option></select></div><div class="setting-row"><div><h3>波形纵向缩放</h3><p>仅影响显示，原始采样值保持不变。</p></div><select data-action="preference-amplitude" aria-label="波形纵向缩放">${[.5,1,2].map(v=>`<option value="${v}" ${prefs.amplitude===v?'selected':''}>${v} ×</option>`).join('')}</select></div><div class="setting-row"><div><h3>列表每页条数</h3><p>应用于历史数据与事件记录。</p></div><select data-action="page-size" aria-label="列表每页条数">${[8,15,30].map(n=>`<option value="${n}" ${prefs.pageSize===n?'selected':''}>${n} 条</option>`).join('')}</select></div>`;
-  if(state.settingsTab==='account')content+=`<h2>账户安全</h2><p class="settings-intro">${demo()?'演示模式无需登录。接入后端后，可以在这里管理账户。':'登录信息仅保存在当前标签页会话中，关闭标签页后清除。'}</p><div class="connection-card">${icon('user',24)}<div><h3>${esc(demo()?'演示用户':state.user?.display_name||state.user?.username||'未登录')}</h3><p>${esc(demo()?'用于课程设计体验':state.user?.username||'请连接后端并登录')}</p></div></div>${demo()?'<button class="btn primary" data-action="connect">连接并登录</button>':'<div class="setting-row"><div><h3>登录密码</h3><p>修改当前账户的登录密码。</p></div><button class="btn" data-action="change-password">修改密码</button></div><div class="setting-row"><div><h3>退出登录</h3><p>清除当前会话并断开实时数据连接。</p></div><button class="btn" data-action="logout">退出登录</button></div>'}`;
-  if(state.settingsTab==='about')content+=`<div class="about-mark"><span class="brand-symbol">${icon('pulse',34)}</span><div><h2>心迹 · ECG Monitor</h2><p>STM32 心电监测课程设计</p></div></div><p class="about-copy">从单片机到浏览器，让每一次采集清晰可见。心迹以实时心电为核心，将历史记录、事件与设备管理组织在各自的页面中。</p><div class="about-grid">${[['pulse','实时监测','原始 ECG 波形与关键指标'],['history','历史回看','心率趋势、分页与 CSV 导出'],['bell','事件记录','波形片段回放与人工确认'],['device','设备管理','设备接入、配置与指令记录']].map(([i,t,d])=>`<div class="about-feature">${icon(i,21)}<h3>${t}</h3><p>${d}</p></div>`).join('')}</div><p class="about-copy">版本 1.0 · 本项目用于课程设计与功能展示。波形显示原始 ADC 计数，设备状态与心律文字来自上报数据。</p>`;
+  content+=`<div class="settings-layout"><nav class="settings-nav" aria-label="设置分类">${[['connection','server','运行模式'],['display','grid','显示偏好'],['account','user','账户安全'],['about','info','关于项目']].map(([k,i,n])=>`<button data-action="settings-tab" data-tab="${k}" class="${state.settingsTab===k?'active':''}">${icon(i,17)}${n}</button>`).join('')}</nav><section class="panel settings-panel">`;
+  if(state.settingsTab==='connection') content+=`<h2>运行模式</h2><p class="settings-intro">演示模式用于体验页面与答辩展示。登录账户后，可查看你的设备和采集记录。</p><div class="connection-card">${icon(demo()?'grid':'server',24)}<div><h3>${demo()?'当前使用演示数据':state.authenticated?'当前使用设备数据':'等待登录账户'}</h3><p>${demo()?'模拟设备、采样与事件，不来自真实采集。':state.authenticated?'采集记录与设备状态来自当前站点。':'登录后继续查看设备和采集记录。'}</p></div>${badge(demo()?'演示模式':state.authenticated?'已登录':'未登录',demo()?'neutral':'')}</div><div class="setting-row"><div><h3>${demo()?'使用我的设备':'设备账户'}</h3><p>使用账户登录，查看设备、波形与历史记录。</p></div><button class="btn primary" data-action="${!demo()&&state.authenticated?'account':'connect'}">${!demo()&&state.authenticated?'管理账户':'登录账户'}</button></div>${!demo()?'<div class="setting-row"><div><h3>切换到演示模式</h3><p>使用独立模拟数据，便于演示页面功能。</p></div><button class="btn" data-action="demo-mode">进入演示</button></div>':''}`;
+  if(state.settingsTab==='display')content+=`<h2>显示偏好</h2><p class="settings-intro">偏好保存在当前浏览器，下次打开时自动恢复。</p><div class="setting-row"><div><h3>默认波形窗口</h3><p>每屏显示的心电信号时长。</p></div><select data-action="preference-seconds" aria-label="默认波形窗口"><option value="5" ${prefs.seconds===5?'selected':''}>5 秒</option><option value="10" ${prefs.seconds===10?'selected':''}>10 秒</option></select></div><div class="setting-row"><div><h3>波形纵向缩放</h3><p>仅影响显示，原始采样值保持不变。</p></div><select data-action="preference-amplitude" aria-label="波形纵向缩放">${[.5,1,2].map(v=>`<option value="${v}" ${prefs.amplitude===v?'selected':''}>${v} ×</option>`).join('')}</select></div><div class="setting-row"><div><h3>显示刷新率</h3><p>在实时波形下显示绘制帧率，便于检查高刷新率显示效果。</p></div><select data-action="preference-fps" aria-label="显示刷新率"><option value="off" ${!prefs.showFrameRate?'selected':''}>关闭</option><option value="on" ${prefs.showFrameRate?'selected':''}>显示</option></select></div><div class="setting-row"><div><h3>列表每页条数</h3><p>应用于事件记录列表。历史数据按时段整理。</p></div><select data-action="page-size" aria-label="列表每页条数">${[8,15,30].map(n=>`<option value="${n}" ${prefs.pageSize===n?'selected':''}>${n} 条</option>`).join('')}</select></div>`;
+  if(state.settingsTab==='account')content+=`<h2>账户安全</h2><p class="settings-intro">${demo()?'演示模式无需登录。登录设备账户后，可以在这里管理账户。':'登录信息仅保存在当前标签页会话中，关闭标签页后清除。'}</p><div class="connection-card">${icon('user',24)}<div><h3>${esc(demo()?'演示用户':state.user?.display_name||state.user?.username||'未登录')}</h3><p>${esc(demo()?'用于课程设计体验':state.user?.username||'请登录账户')}</p></div></div>${demo()?'<button class="btn primary" data-action="connect">登录账户</button>':'<div class="setting-row"><div><h3>登录密码</h3><p>修改当前账户的登录密码。</p></div><button class="btn" data-action="change-password">修改密码</button></div><div class="setting-row"><div><h3>退出登录</h3><p>清除当前会话并断开实时数据连接。</p></div><button class="btn" data-action="logout">退出登录</button></div>'}`;
+  if(state.settingsTab==='about')content+=`<div class="about-mark"><span class="brand-symbol">${icon('pulse',34)}</span><div><h2>心迹 · ECG Monitor</h2><p>STM32 心电监测课程设计</p></div></div><p class="about-copy">从单片机到浏览器，让每一次采集清晰可见。心迹以实时心电为核心，将历史记录、事件与设备管理组织在各自的页面中。</p><div class="about-grid">${[['pulse','实时监测','电压波形与关键指标'],['history','历史回看','时段摘要、分钟明细与 CSV 导出'],['bell','事件中心','报警规则、消息模板与通知渠道'],['device','设备管理','设备接入、配置与指令记录']].map(([i,t,d])=>`<div class="about-feature">${icon(i,21)}<h3>${t}</h3><p>${d}</p></div>`).join('')}</div><p class="about-copy">版本 1.1 · 本项目用于课程设计与功能展示。波形将 12 位采样映射为 0–3.3 V 采集电压，设备状态与心律文字来自上报数据。</p>`;
   return content+'</section></div>'+footer();
 }
 function renderPage() {
+  state.pageCleanup?.();state.pageCleanup=null;
   trendObserver?.disconnect();cancelAnimationFrame(trendRaf);
   state.chart?.destroy();state.chart=null;
   if(!$('#page-content'))return;
@@ -182,27 +197,36 @@ function renderPage() {
   $$('.nav-link').forEach(a=>{const active=a.hash===`#/${state.route}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   document.title=`${routes[state.route].title} · 心迹 ECG`;
   if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds});state.chart.setAmplitude(prefs.amplitude);state.blocks.forEach(b=>state.chart.push(b));state.chart.setPaused(state.paused);}
+  const container=$('#page-content');
+  if(state.route==='history'&&hasDevice())state.pageCleanup=mountHistory(container,{
+    ...historyOptions(),
+    onRangeChange:(range,hours)=>{state.historyRange=range;state.historyHours=hours||state.historyHours;return loadRouteData();},
+    onExport:exportHistory,onRefresh:loadRouteData,showModal,
+    onModalCleanup:cleanup=>{state.modalCleanup=cleanup;}
+  });
+  if(state.route==='events'&&state.eventsTab==='channels'&&state.authenticated)state.pageCleanup=notifications.mountChannels(container);
   mountTrends();updateLive();
 }
 function mountTrends(){
-  const containers=$$('#monitor-trend, .large-trend');
+  const containers=$$('#monitor-trend');
   const draw=()=>{for(const el of containers){if(!el.isConnected)continue;const rows=el.id==='monitor-trend'?state.recent:state.history;if(!rows.length)continue;const css=getComputedStyle(el);const width=el.clientWidth-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight);const height=el.clientHeight-parseFloat(css.paddingTop)-parseFloat(css.paddingBottom);el.innerHTML=trendChart(rows,{width:Math.max(240,width),height:Math.max(130,height)});}};
   draw();trendObserver=new ResizeObserver(()=>{cancelAnimationFrame(trendRaf);trendRaf=requestAnimationFrame(draw);});containers.forEach(el=>trendObserver.observe(el));
 }
 function updateLive() {
+  clearTimeout(liveUpdateTimer);liveUpdateTimer=0;
   const pending=state.events.filter(e=>!e.ack_at_ms).length;
-  const nb=$('#nav-event-count');if(nb){nb.textContent=pending;nb.classList.toggle('hidden',!pending);}
+  const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
   if(state.route!=='monitor'||!state.device)return;
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{};
   const stale=!state.signalAt||!d.online||(!demo()&&state.connection!=='connected')||(state.signalAt&&Date.now()-state.signalAt>6000);
-  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:d.imu?.posture_label||postureNames[d.imu?.posture]||'未知',temp:val(env.temp_c,1),humi:val(env.humi_pct),lux:val(env.lux)};
-  for(const [k,vv]of Object.entries(values))$$(`[data-live="${k}"]`).forEach(el=>el.textContent=vv);
-  $$('[data-live="online"]').forEach(el=>el.innerHTML=d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线');
+  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:d.imu?.posture_label||postureNames[d.imu?.posture]||'未知',temp:val(env.temp_c,1),humi:val(env.humi_pct),lux:val(env.lux),'render-fps':val(state.chart?.getStats().fps)};
+  for(const [k,vv]of Object.entries(values))$$(`[data-live="${k}"]`).forEach(el=>setText(el,vv));
+  $$('[data-live="online"]').forEach(el=>setHTML(el,d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'));
   $$('#quality-track i').forEach((el,i)=>el.classList.toggle('filled',i<Math.round((v.sqi||0)/10)));
-  const label=$('#wave-live-label');if(label){label.innerHTML=state.paused?`${icon('pause',12)}已暂停`:stale?`<span class="dot offline"></span>${d.online?'等待数据':'离线'}`:'<span class="dot"></span>实时';}
-  const overlay=$('#wave-overlay');if(overlay){const text=!d.online?(state.blocks.length?'设备离线 · 保留最近一次波形':'设备离线 · 暂无波形数据'):state.connection==='unauthorized'?'登录已过期，请重新登录':state.connection==='forbidden'?'设备访问权限已变更':!demo()&&state.connection!=='connected'?'实时连接中断，正在重连…':!state.signalAt?'等待首个心电采样包':Date.now()-state.signalAt>6000?'暂未收到新采样 · 显示最近波形':state.paused?'波形已暂停 · 后台仍在接收':'';overlay.textContent=text;overlay.classList.toggle('hidden',!text);const expanded=$('#expanded-status');if(expanded){expanded.textContent=text;expanded.classList.toggle('hidden',!text);}}
-  const detail=$('#detail-info');if(detail)detail.textContent=d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报';
-  const notice=$('#stream-notice');if(notice){let text='',type='';if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';}else if(d.imu?.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;notice.innerHTML=text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon('info',17)}<span>${esc(text)}</span></div>${d.sos_active?'<a href="#/events">查看事件</a>':''}</div>`:'';}
+  const label=$('#wave-live-label');if(label){setHTML(label,state.paused?`${icon('pause',12)}已暂停`:stale?`<span class="dot offline"></span>${d.online?'等待数据':'离线'}`:'<span class="dot"></span>实时');}
+  const overlay=$('#wave-overlay');if(overlay){const text=!d.online?(state.blocks.length?'设备离线 · 保留最近一次波形':'设备离线 · 暂无波形数据'):state.connection==='unauthorized'?'登录已过期，请重新登录':state.connection==='forbidden'?'设备访问权限已变更':!demo()&&state.connection!=='connected'?'实时连接中断，正在重连…':!state.signalAt?'等待首个心电采样包':Date.now()-state.signalAt>6000?'暂未收到新采样 · 显示最近波形':state.paused?'波形已暂停 · 后台仍在接收':'';setText(overlay,text);overlay.classList.toggle('hidden',!text);const expanded=$('#expanded-status');if(expanded){setText(expanded,text);expanded.classList.toggle('hidden',!text);}}
+  const detail=$('#detail-info');setText(detail,d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报');
+  const notice=$('#stream-notice');if(notice){let text='',type='';if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';}else if(d.imu?.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon('info',17)}<span>${esc(text)}</span></div>${d.sos_active?'<a href="#/events">查看事件</a>':''}</div>`:'');}
 }
 function setDeviceSnapshot(d) {
   if(!d)return;
@@ -226,13 +250,13 @@ function onMessage(message, epoch) {
   else if(message.type==='config_shadow'){if(state.device)state.device.config_shadow=message.config_shadow;state.config=message.config_shadow;updateConfigSync();}
   else if(message.type==='backfill_progress'){if(state.device)state.device.sdram={...state.device.sdram,...message,syncing:Boolean(message.syncing&&!message.done)};}
   else if(message.type==='cmd_update'){const cmd=message.cmd;if(cmd){state.commands=[cmd,...state.commands.filter(c=>c.cmd_id!==cmd.cmd_id)];updateCommandStatus(cmd);}}
-  updateLive();
+  scheduleLiveUpdate();
 }
 function addBlock(block) { if(!Array.isArray(block.samples)||!block.samples.length)return;state.blocks.push(block);const end=Number(block.t0)+block.samples.length/(block.fs||250);state.blocks=state.blocks.filter(b=>Number(b.t0)+b.samples.length/(b.fs||250)>end-12);state.chart?.push(block);if(state.modalChart&&$('#expanded-canvas'))state.modalChart.push(block);state.signalAt=Date.now(); }
 function mergeEvent(event) { if(!event||event.device_id!==state.device?.device_id)return;const old=state.events.find(e=>e.id===event.id);state.events=[event,...state.events.filter(e=>e.id!==event.id)].sort((a,b)=>b.t_start_ms-a.t_start_ms).slice(0,1000);if(state.route==='events'&&state.eventsTab==='records'&&!$('#modal-root').children.length)renderPage(); }
 async function selectDevice(id, {render=true}={}) {
   const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.chart?.reset();
-  state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.historyPage=state.eventPage=1;
+  state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
   if(!state.device){if(render)renderPage();return;}
   const deviceId=state.device.device_id;storage.write(`xinji.selected.${state.client.mode}`,deviceId);state.connection='connecting';
   state.unsubscribe=state.client.subscribe(deviceId,{onMessage:m=>onMessage(m,epoch),onState:(s)=>{if(epoch!==state.deviceEpoch)return;state.connection=s;updateLive();}});
@@ -250,14 +274,25 @@ async function loadDevices({keep=true}={}) {
   catch(e){if(generation!==clientGeneration)return;state.error=errorText(e);state.loading=false;renderPage();}
 }
 async function loadRouteData() {
-  if(!state.device)return;
-  const route=state.route,epoch=++state.routeEpoch,deviceEpoch=state.deviceEpoch,id=state.device.device_id;
+  const route=state.route,epoch=++state.routeEpoch,deviceEpoch=state.deviceEpoch;
+  if(route==='events'&&state.eventsTab==='channels'){
+    if(state.authenticated){
+      const pending=notifications.loadChannels();renderPage();
+      await pending;
+      if(epoch===state.routeEpoch&&state.route==='events'&&state.eventsTab==='channels')renderPage();
+    }
+    return;
+  }
+  if(!state.device){renderPage();return;}
   if(!['history','events'].includes(route))return;
+  const id=state.device.device_id;
+  if(route==='history'){state.historyError='';state.historyLoadedRange=currentRange();state.history=[];}
+  else state.eventError='';
   state.pageLoading=true;renderPage();
   try{
-    if(route==='history'){state.historyError='';const rows=await state.client.getVitals(id,{...currentRange(),limit:100000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.history=rows;}
-    else if(state.eventsTab==='rules'){state.eventError='';const rules=await state.client.getRules(id);if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.rules=rules;}
-    else{state.eventError='';const events=await state.client.getEvents(id,{from:Date.now()-86400000,to:Date.now(),limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.events=events;}
+    if(route==='history'){const rows=await state.client.getVitals(id,{...state.historyLoadedRange,limit:100000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.history=rows;}
+    else if(state.eventsTab==='rules'){const revision=ruleRevision;const rules=await state.client.getRules(id);if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch&&revision===ruleRevision)state.rules=rules.map(rule=>{const pending=ruleWrites.get(ruleWriteKey(rule.id,id));return pending?.client===state.client?{...rule,enabled:pending.enabled}:rule;});}
+    else{const events=await state.client.getEvents(id,{from:Date.now()-86400000,to:Date.now(),limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.events=events;}
   }catch(e){if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){if(route==='history')state.historyError=errorText(e);else state.eventError=errorText(e);}}
   finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){state.pageLoading=false;if(state.route===route)renderPage();}}
 }
@@ -278,16 +313,12 @@ function formObject(form) { return Object.fromEntries(new FormData(form)); }
 async function withForm(form, callback) { const submit=$('button[type=submit]',form);if(submit?.disabled)return;const label=submit?.innerHTML;if(submit){submit.disabled=true;submit.textContent='处理中…';}const error=$('#modal-error');if(error)error.textContent='';try{await callback(formObject(form));}catch(e){if(form.isConnected&&e.code!=='CANCELLED')modalError(errorText(e));}finally{if(submit?.isConnected){submit.disabled=false;submit.innerHTML=label;}} }
 function bindForm(selector, fn) { $(selector)?.addEventListener('submit',e=>{e.preventDefault();withForm(e.currentTarget,fn);}); }
 const errorSlot='<div class="form-error" id="modal-error" role="alert"></div>';
-function timeInput(ms) { const d=new Date(ms);return new Date(ms-d.getTimezoneOffset()*60000).toISOString().slice(0,16); }
-function openCustomRange() {
-  const range=currentRange();showModal('选择时间范围',`<p class="modal-description">一次查询最长 24 小时。范围内的数据将按页显示。</p><form id="range-form" class="form"><div class="field"><label for="range-from">开始时间</label><input type="datetime-local" id="range-from" name="from" value="${timeInput(range.from)}" required></div><div class="field"><label for="range-to">结束时间</label><input type="datetime-local" id="range-to" name="to" value="${timeInput(range.to)}" required></div>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">查询数据</button></div></form>`, '',()=>bindForm('#range-form',async data=>{const from=new Date(data.from).getTime(),to=new Date(data.to).getTime();if(!Number.isFinite(from)||!Number.isFinite(to)||from>=to)throw new Error('结束时间必须晚于开始时间。');if(to-from>86400000)throw new Error('请将时间范围控制在 24 小时以内。');state.historyRange={from,to};state.historyPage=1;closeModal();await loadRouteData();}));
-}
 async function exportHistory(button) {
   if(!state.device)return;button.disabled=true;
-  try{const blob=await state.client.exportCsv(state.device.device_id,currentRange());const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`${demo()?'demo-':''}ecg-${state.device.device_id}-${new Date().toISOString().slice(0,10)}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('CSV 已导出，可使用 Excel 打开。');}catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
+  try{const blob=await state.client.exportCsv(state.device.device_id,state.historyLoadedRange||currentRange());const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`${demo()?'demo-':''}ecg-${state.device.device_id}-${new Date().toISOString().slice(0,10)}.csv`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('CSV 已导出，可使用 Excel 打开。');}catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
 }
 function expandWave() {
-  showModal('实时心电波形',`<div class="inline"><span class="badge ${demo()?'neutral':''}">${demo()?'模拟信号':'真实设备'}</span><span class="muted" style="font-size:.8125rem">${esc(state.device?.bed_name)} · ${val(state.device?.fs)} Hz</span></div><div class="wave-wrap" style="height:min(48vh,400px)"><canvas id="expanded-canvas" aria-label="展开的原始 ADC 心电波形"></canvas><div id="expanded-status" class="wave-status hidden"></div></div><div class="wave-footer"><span>纵轴为原始 ADC 计数 · 时间窗口 ${prefs.seconds} 秒</span><span>${state.paused?'当前波形已暂停':''}</span></div>`,'xwide',()=>{state.modalChart=new ECGChart($('#expanded-canvas'),{seconds:prefs.seconds});state.modalChart.setAmplitude(prefs.amplitude);state.blocks.forEach(b=>state.modalChart.push(b));state.modalChart.setPaused(state.paused);});
+  showModal('实时心电波形',`<div class="inline"><span class="badge ${demo()?'neutral':''}">${demo()?'模拟信号':'真实设备'}</span><span class="muted" style="font-size:.8125rem">${esc(state.device?.bed_name)} · ${val(state.device?.fs)} Hz</span></div><div class="wave-wrap" style="height:min(48vh,400px)"><canvas id="expanded-canvas" aria-label="展开的心电电压波形，单位伏"></canvas><div id="expanded-status" class="wave-status hidden"></div></div><div class="wave-footer"><span>纵轴为采集电压 V · 0–3.3 V 映射 · 时间窗口 ${prefs.seconds} 秒</span><span>${state.paused?'当前波形已暂停':''}</span></div>`,'xwide',()=>{state.modalChart=new ECGChart($('#expanded-canvas'),{seconds:prefs.seconds});state.modalChart.setAmplitude(prefs.amplitude);state.blocks.forEach(b=>state.modalChart.push(b));state.modalChart.setPaused(state.paused);});
 }
 
 async function openEvent(id) {
@@ -299,7 +330,7 @@ async function openEvent(id) {
   const target=$('#event-replay');
   try{const replay=await state.client.getReplay(event.id);if(!target.isConnected)return;
     if(!replay.samples?.length){target.innerHTML=empty('暂无可回放片段',event.has_wave?'波形尚未就绪，可稍后重新打开。':'该事件未保存心电波形片段。','','pulse',true);return;}
-    target.innerHTML=`<div class="wave-wrap"><canvas id="replay-canvas" role="img" aria-label="事件波形片段，ADC 原始采样值"></canvas></div><div class="wave-footer"><span>${val(replay.fs)} Hz · ${val(replay.samples.length/replay.fs,1)} 秒片段</span><span>原始 ADC · 相对时间轴</span></div>`;
+    target.innerHTML=`<div class="wave-wrap"><canvas id="replay-canvas" role="img" aria-label="事件波形片段，采集电压，单位伏"></canvas></div><div class="wave-footer"><span>${val(replay.fs)} Hz · ${val(replay.samples.length/replay.fs,1)} 秒片段</span><span>电压 V · 相对时间轴</span></div>`;
     state.modalChart=new ECGChart($('#replay-canvas'),{live:false});state.modalChart.setReplay(replay);
   }catch(e){if(target.isConnected)target.innerHTML=empty('波形载入失败',errorText(e),'','alert',true);}
 }
@@ -307,24 +338,21 @@ async function openRulePresets() {
   showModal('选择报警规则预设',`<p class="modal-description">先选择一个预设，再调整触发条件。规则仅对当前设备生效。</p><div id="preset-list">${empty('正在加载预设','请稍候…','','settings',true)}</div>`,'wide');
   const target=$('#preset-list');try{const result=await state.client.getPresets();if(!target.isConnected)return;state.presets=result.presets||[];target.innerHTML=`<div class="preset-grid">${state.presets.map((p,i)=>`<div class="preset-option"><div><h3>${esc(p.name)}</h3><p>${esc(p.description||conditionText(p))}</p></div><button class="btn small" data-action="use-preset" data-index="${i}">使用预设</button></div>`).join('')}</div>`;}catch(e){if(target.isConnected)target.innerHTML=empty('预设加载失败',errorText(e),'','alert',true);}
 }
-const numericMetrics=['hr','rr_ms','sqi','motion_score','tilt_deg','temp_c','humi_pct','press_hpa','lux','offline_s'];
-function conditionRow(c={metric:'hr',op:'>',value:120}) {
-  return `<div class="condition-row" style="display:grid;grid-template-columns:minmax(110px,1fr) 85px minmax(80px,1.15fr) 28px;gap:9px;align-items:center"><select class="condition-metric" aria-label="条件指标" ${manage()?'':'disabled'}>${Object.entries(metricNames).map(([k,v])=>`<option value="${k}" ${k===c.metric?'selected':''}>${v}</option>`).join('')}</select><select class="condition-op" aria-label="比较方式" ${manage()?'':'disabled'}>${['>','>=','<','<=','==','!=','in'].map(v=>`<option value="${v}" ${v===c.op?'selected':''}>${esc(v==='in'?'包含':v)}</option>`).join('')}</select><input class="condition-value" aria-label="触发值" required value="${esc(Array.isArray(c.value)?c.value.join(', '):c.value)}" ${manage()?'':'disabled'}><button type="button" class="icon-button" data-action="remove-condition" aria-label="移除条件" ${manage()?'':'disabled'}>${icon('close',15)}</button></div>`;
+function openRuleEditor(rule) { return notifications.openRuleEditor(rule); }
+async function toggleRule(id, checkbox) {
+  const rule=state.rules.find(r=>r.id===Number(id));if(!rule||!manage()||ruleBusy(rule))return;
+  const next=checkbox.checked,client=state.client,idAtStart=state.device.device_id,key=ruleWriteKey(rule.id,idAtStart);
+  const write={client,enabled:next};ruleWrites.set(key,write);++ruleRevision;
+  const current=()=>state.client===client&&state.device?.device_id===idAtStart;
+  state.rules=state.rules.map(r=>r.id===rule.id?{...r,enabled:next}:r);checkbox.disabled=true;
+  if(state.route==='events'&&state.eventsTab==='rules')renderPage();
+  try{const result=await client.saveRule(idAtStart,{...rule,enabled:next});if(!current())return;++ruleRevision;state.rules=state.rules.map(r=>r.id===rule.id?result:r);toast(next?'规则已启用。':'规则已暂停。');}
+  catch(e){if(!current()||e.code==='CANCELLED')return;++ruleRevision;state.rules=state.rules.map(r=>r.id===rule.id?rule:r);toast(errorText(e),true);}
+  finally{
+    if(ruleWrites.get(key)===write)ruleWrites.delete(key);
+    if(current()&&state.route==='events'&&state.eventsTab==='rules')await loadRouteData();
+  }
 }
-function openRuleEditor(rule) {
-  state.ruleDraft=structuredClone(rule);const editable=manage();
-  showModal(rule.id?'编辑报警规则':'添加报警规则',`<form class="form" id="rule-form"><div class="field"><label for="rule-name">规则名称</label><input id="rule-name" name="name" maxlength="128" required value="${esc(rule.name||'')}"></div><div class="form-grid"><div class="field"><label for="rule-severity">事件等级</label><select id="rule-severity" name="severity">${Object.entries(severityNames).map(([k,v])=>`<option value="${k}" ${rule.severity===k?'selected':''}>${v}</option>`).join('')}</select></div><div class="field"><label for="rule-logic">满足方式</label><select id="rule-logic" name="logic"><option value="AND" ${rule.logic!=='OR'?'selected':''}>满足全部条件</option><option value="OR" ${rule.logic==='OR'?'selected':''}>满足任一条件</option></select></div></div><div class="field"><label>触发条件</label><div class="stack" id="condition-list">${(rule.conditions?.length?rule.conditions:[{metric:'hr',op:'>',value:120}]).map(conditionRow).join('')}</div><div><button type="button" class="text-btn" data-action="add-condition" ${editable?'':'disabled'}>${icon('plus',14)}添加条件</button></div><small>多选值用英文逗号分隔；体位、事件等字段使用后端枚举值。</small></div><div class="form-grid"><div class="field"><label for="rule-duration">连续满足 <span class="muted">（秒）</span></label><input type="number" id="rule-duration" name="duration_s" min="0" max="86400" value="${val(rule.duration_s||0)}" required></div><div class="field"><label for="rule-cooldown">再次提醒间隔 <span class="muted">（秒）</span></label><input type="number" id="rule-cooldown" name="cooldown_s" min="0" max="604800" value="${val(rule.cooldown_s??60)}" required></div></div><label class="switch"><input type="checkbox" name="enabled" ${rule.enabled!==false?'checked':''}><span class="switch-track"></span>启用这条规则</label><label class="inline" style="font-size:.8125rem;color:var(--body)"><input type="checkbox" name="ignore_motion_artifact" ${rule.ignore_motion_artifact?'checked':''}>忽略体动干扰期间的信号</label>${errorSlot}<div class="form-actions">${rule.id&&editable?`<button type="button" class="btn danger" data-action="delete-rule" data-id="${rule.id}" style="margin-right:auto">删除规则</button>`:''}<button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary" ${editable?'':'disabled'}>保存规则</button></div></form>`,'wide',()=>{
-    if(!editable)$$('input,select',$('#rule-form')).forEach(el=>el.disabled=true);
-    bindForm('#rule-form',async data=>{
-      const formElement=$('#rule-form');const conditions=$$('.condition-row').map(row=>{const metric=$('.condition-metric',row).value,op=$('.condition-op',row).value,raw=$('.condition-value',row).value.trim();if(!raw)throw new Error('请填写每个条件的触发值。');let value=raw;
-        if(numericMetrics.includes(metric)){if(op==='in')throw new Error('数值指标请使用大小比较，不支持“包含”。');value=Number(raw);if(!Number.isFinite(value))throw new Error(`${metricNames[metric]} 需要数值。`);}else{if(!['==','!=','in'].includes(op))throw new Error('体位、事件、心律等枚举指标请使用 ==、!= 或包含。');if(op==='in')value=raw.split(',').map(v=>v.trim()).filter(Boolean);if(Array.isArray(value)&&!value.length)throw new Error('请填写至少一个触发值。');const allowed={posture:['supine','sitting','standing','walking','fallen'],light_state:['day','dim','night'],env_level:['comfort','warn','danger'],event_kind:Object.keys(kindNames).filter(k=>k!=='rule')};if(allowed[metric]&&(Array.isArray(value)?value:[value]).some(v=>!allowed[metric].includes(v)))throw new Error(`${metricNames[metric]} 的可用值：${allowed[metric].join(', ')}`);if(metric==='rhythm_code'){value=Array.isArray(value)?value.map(Number):Number(value);const values=Array.isArray(value)?value:[value];if(values.some(n=>!Number.isInteger(n)||n<1||n>5))throw new Error('心律编码须为 1 至 5。');}}
-        return {metric,op,value};});if(!conditions.length)throw new Error('请至少保留一个触发条件。');
-      const body={...state.ruleDraft,name:data.name.trim(),severity:data.severity,logic:data.logic,conditions,duration_s:Number(data.duration_s),cooldown_s:Number(data.cooldown_s),enabled:data.enabled==='on',ignore_motion_artifact:data.ignore_motion_artifact==='on'};
-      await state.client.saveRule(state.device.device_id,body);if(!formElement?.isConnected)return;closeModal();toast('报警规则已保存。');await loadRouteData();
-    });
-  });
-}
-async function toggleRule(id, checkbox) {const rule=state.rules.find(r=>r.id===Number(id));if(!rule)return;const next=checkbox.checked;checkbox.disabled=true;try{const result=await state.client.saveRule(state.device.device_id,{...rule,enabled:next});state.rules=state.rules.map(r=>r.id===rule.id?result:r);toast(next?'规则已启用。':'规则已暂停。');}catch(e){checkbox.checked=!next;toast(errorText(e),true);}finally{checkbox.disabled=!manage();}}
 function confirmAction(title, description, label, handler) {showModal(title,`<p class="modal-description">${esc(description)}</p><form class="form" id="confirm-form">${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn danger">${esc(label)}</button></div></form>`,'',()=>bindForm('#confirm-form',handler));}
 function openAddDevice(bind=false) {
   if(!state.authenticated)return openConnect();
@@ -380,33 +408,31 @@ async function sendCommand(button) {
   }catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
 }
 function openConnect(tab='login',saved=null) {
-  const data=saved||{baseUrl:state.client?.baseUrl||storage.read('xinji.backend')||'',username:''};
-  showModal(tab==='register'?'注册 ECG 账户':'连接你的 ECG 服务',`<p class="modal-description">填写后端服务地址并登录。连接成功后，将显示你账户下的真实设备。</p><div class="tabs"><button class="tab ${tab==='login'?'active':''}" data-action="auth-tab" data-tab="login">登录账户</button><button class="tab ${tab==='register'?'active':''}" data-action="auth-tab" data-tab="register">注册账户</button></div><form id="connect-form" class="form"><div class="field"><label for="backend-url">后端地址</label><input type="url" id="backend-url" name="baseUrl" placeholder="https://ecg.example.com" value="${esc(data.baseUrl)}"><small>填写根地址，不含 /api；同源部署可留空。</small><div class="inline"><button type="button" class="text-btn" data-action="test-connection">${icon('link',14)}测试连接</button><small id="connection-test-result" role="status"></small></div></div><div class="field"><label for="login-username">用户名</label><input id="login-username" name="username" required pattern="[A-Za-z0-9_]{3,32}" minlength="3" maxlength="32" autocomplete="username" value="${esc(data.username)}" placeholder="3–32 位字母、数字或下划线"></div>${tab==='register'?'<div class="field"><label for="display-name">显示名称 <span class="muted">（选填）</span></label><input name="display_name" id="display-name" maxlength="64" autocomplete="nickname" placeholder="例如：课设演示员"></div>':''}<div class="field"><label for="login-password">密码</label><input type="password" id="login-password" name="password" required minlength="6" autocomplete="${tab==='register'?'new-password':'current-password'}" placeholder="至少 6 位"></div>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">${tab==='register'?'注册并连接':'登录并连接'}</button></div></form>`,'',()=>bindForm('#connect-form',async form=>{
-    const formEl=$('#connect-form');const client=new ApiClient({baseUrl:form.baseUrl});client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};
-    if(location.protocol==='https:'&&client.baseUrl.startsWith('http:'))throw new Error('当前页面使用 HTTPS。请提供 HTTPS 后端地址，或在本地同源 HTTP 部署后连接。');
-    if(tab==='register'){const config=await client.authConfig();if(!config.allow_register)throw new Error('此服务未开放注册，请联系管理员获取账户。');}
-    const result=tab==='register'?await client.register({username:form.username,password:form.password,display_name:form.display_name||form.username}):await client.login({username:form.username,password:form.password});
-    if(!formEl.isConnected){client.close();return;}
-    storage.write('xinji.backend',client.baseUrl);storage.write('xinji.session',{baseUrl:client.baseUrl,token:result.token,user:result.user},true);
-    closeModal();await switchClient(client,result.user);toast('已连接后端，当前显示真实设备数据。');
+  const data=saved||{username:''};
+  showModal(tab==='register'?'注册 ECG 账户':'登录 ECG 账户',`<p class="modal-description">登录后，查看你的设备、实时心电与采集记录。</p><div class="tabs"><button class="tab ${tab==='login'?'active':''}" data-action="auth-tab" data-tab="login">登录账户</button><button class="tab ${tab==='register'?'active':''}" data-action="auth-tab" data-tab="register">注册账户</button></div><form id="connect-form" class="form"><div class="field"><label for="login-username">用户名</label><input id="login-username" name="username" required pattern="[A-Za-z0-9_]{3,32}" minlength="3" maxlength="32" autocomplete="username" value="${esc(data.username)}" placeholder="3–32 位字母、数字或下划线"></div>${tab==='register'?'<div class="field"><label for="display-name">显示名称 <span class="muted">（选填）</span></label><input name="display_name" id="display-name" maxlength="64" autocomplete="nickname" placeholder="例如：课设演示员"></div>':''}<div class="field"><label for="login-password">密码</label><input type="password" id="login-password" name="password" required minlength="6" autocomplete="${tab==='register'?'new-password':'current-password'}" placeholder="至少 6 位"></div>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">${tab==='register'?'注册并登录':'登录账户'}</button></div></form>`,'',()=>bindForm('#connect-form',async form=>{
+    const formEl=$('#connect-form');const client=new ApiClient();client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};
+    try{
+      if(tab==='register'){const config=await client.authConfig();if(!formEl.isConnected){client.close();return;}if(!config.allow_register)throw new Error('此服务未开放注册，请联系管理员获取账户。');}
+      const result=tab==='register'?await client.register({username:form.username,password:form.password,display_name:form.display_name||form.username}):await client.login({username:form.username,password:form.password});
+      if(!formEl.isConnected){client.close();return;}
+      storage.write('xinji.session',{token:result.token,user:result.user},true);
+      closeModal();await switchClient(client,result.user);toast('已登录，当前显示设备采集数据。');
+    }catch(error){if(state.client!==client)client.close();throw error;}
   }));
 }
-async function testConnection(button) {
-  const result=$('#connection-test-result');button.disabled=true;if(result)result.textContent='正在连接…';
-  try{const client=new ApiClient({baseUrl:$('#backend-url').value});if(location.protocol==='https:'&&client.baseUrl.startsWith('http:'))throw new Error('HTTPS 页面需连接 HTTPS 后端。');const status=await client.health();if(!status.ok)throw new Error('服务未就绪。');if(result?.isConnected){result.textContent='连接正常';result.style.color='var(--green)';}}catch(e){if(result?.isConnected){result.textContent=errorText(e);result.style.color='var(--red)';}}finally{if(button.isConnected)button.disabled=false;}
-}
 async function switchClient(client,user) {
+  notifications.reset();
   ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;state.unsubscribe?.();state.client?.close();state.chart?.destroy();state.chart=null;
-  state.client=client;state.user=user||client.user;state.devices=[];state.device=null;state.events=[];state.history=[];state.recent=[];state.blocks=[];state.loading=true;state.authenticated=true;state.error='';state.eventError='';state.historyError='';state.paused=false;state.signalAt=0;state.pageLoading=false;state.authOpening=false;
+  state.client=client;state.user=user||client.user;state.devices=[];state.device=null;state.events=[];state.history=[];state.historyLoadedRange=null;state.recent=[];state.blocks=[];state.loading=true;state.authenticated=true;state.error='';state.eventError='';state.historyError='';state.paused=false;state.signalAt=0;state.pageLoading=false;state.authOpening=false;
   state.route='monitor';history.replaceState(null,'','#/monitor');renderShell();renderPage();await loadDevices({keep:false});
 }
 function handleUnauthorized() {
   if(!state.authenticated||demo())return;
-  closeModal();++clientGeneration;++state.routeEpoch;++state.deviceEpoch;state.authenticated=false;state.user=null;storage.remove('xinji.session',true);state.client.token='';state.unsubscribe?.();state.client?.close();++state.deviceEpoch;
-  state.devices=[];state.device=null;state.blocks=[];state.events=[];state.recent=[];state.history=[];state.error='';state.loading=false;renderShell();renderPage();toast('登录已过期，请重新连接。',true);
+  closeModal();notifications.reset();++clientGeneration;++state.routeEpoch;++state.deviceEpoch;state.authenticated=false;state.user=null;storage.remove('xinji.session',true);state.client.token='';state.unsubscribe?.();state.client?.close();++state.deviceEpoch;
+  state.devices=[];state.device=null;state.blocks=[];state.events=[];state.recent=[];state.history=[];state.error='';state.loading=false;renderShell();renderPage();toast('登录已过期，请重新登录。',true);
 }
 function logout() {
-  ++clientGeneration;++state.routeEpoch;closeModal();storage.remove('xinji.session',true);state.client.logout();++state.deviceEpoch;state.unsubscribe?.();state.devices=[];state.device=null;state.events=[];state.history=[];state.recent=[];state.blocks=[];state.authenticated=false;state.user=null;state.loading=false;state.error='';renderShell();renderPage();toast('已退出登录。');
+  ++clientGeneration;++state.routeEpoch;closeModal();notifications.reset();storage.remove('xinji.session',true);state.client.logout();++state.deviceEpoch;state.unsubscribe?.();state.devices=[];state.device=null;state.events=[];state.history=[];state.recent=[];state.blocks=[];state.authenticated=false;state.user=null;state.loading=false;state.error='';renderShell();renderPage();toast('已退出登录。');
 }
 function changePassword() {
   showModal('修改登录密码',`<form class="form" id="password-form"><div class="field"><label for="old-password">当前密码</label><input type="password" id="old-password" name="old_password" autocomplete="current-password" required></div><div class="field"><label for="new-password">新密码</label><input type="password" id="new-password" name="new_password" autocomplete="new-password" minlength="6" required></div><div class="field"><label for="repeat-password">确认新密码</label><input type="password" id="repeat-password" name="repeat_password" autocomplete="new-password" minlength="6" required></div>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">保存密码</button></div></form>`,'',()=>bindForm('#password-form',async data=>{const formElement=$('#password-form');if(data.new_password!==data.repeat_password)throw new Error('两次输入的新密码不一致。');await state.client.changePassword({old_password:data.old_password,new_password:data.new_password});if(!formElement?.isConnected)return;closeModal();toast('登录密码已更新。');}));
@@ -415,7 +441,7 @@ function changePassword() {
 async function handleAction(event) {
   const target=event.target.closest('[data-action]');if(!target||target.disabled)return;
   const {action}=target.dataset;
-  const changeOnly=['device-select','severity','page-size','toggle-rule','preference-seconds','preference-amplitude'];
+  const changeOnly=['device-select','severity','page-size','toggle-rule','preference-seconds','preference-amplitude','preference-fps'];
   if(changeOnly.includes(action)&&event.type!=='change')return;
   if(!changeOnly.includes(action)&&event.type==='change')return;
   if(action==='device-search')return;
@@ -430,21 +456,16 @@ async function handleAction(event) {
     else if(action==='wave-seconds'){prefs.seconds=Number(target.dataset.value);savePrefs();state.chart?.setSeconds(prefs.seconds);$$('[data-action="wave-seconds"]').forEach(b=>{const active=Number(b.dataset.value)===prefs.seconds;b.classList.toggle('selected',active);b.setAttribute('aria-pressed',String(active));});$('#window-label').textContent=`${prefs.seconds} s`;}
     else if(action==='pause'){state.paused=!state.paused;state.chart?.setPaused(state.paused);target.innerHTML=`${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}`;updateLive();}
     else if(action==='expand-wave')expandWave();
-    else if(action==='history-range'){state.historyRange=null;state.historyHours=Number(target.dataset.hours);state.historyPage=1;await loadRouteData();}
-    else if(action==='custom-range')openCustomRange();
-    else if(action==='export')await exportHistory(target);
-    else if(action==='page'){if(target.dataset.kind==='history')state.historyPage=Number(target.dataset.page);else state.eventPage=Number(target.dataset.page);renderPage();}
-    else if(action==='page-size'){prefs.pageSize=Number(target.value);savePrefs();state.historyPage=state.eventPage=1;renderPage();}
-    else if(action==='events-tab'){state.eventsTab=target.dataset.tab;state.eventPage=1;await loadRouteData();}
+    else if(action==='page'){state.eventPage=Number(target.dataset.page);renderPage();}
+    else if(action==='page-size'){prefs.pageSize=Number(target.value);savePrefs();state.eventPage=1;renderPage();}
+    else if(action==='events-tab'){state.eventsTab=target.dataset.tab;state.eventPage=1;state.pageLoading=false;renderPage();await loadRouteData();}
     else if(action==='event-filter'){state.eventFilter=target.dataset.filter;state.eventPage=1;renderPage();}
     else if(action==='severity'){state.severity=target.value;state.eventPage=1;renderPage();}
     else if(action==='event-detail')await openEvent(target.dataset.id);
     else if(action==='rule-presets')await openRulePresets();
     else if(action==='use-preset')openRuleEditor(state.presets[Number(target.dataset.index)]);
-    else if(action==='edit-rule'){const r=state.rules.find(r=>r.id===Number(target.dataset.id));if(r)openRuleEditor(r);}
+    else if(action==='edit-rule'){const r=state.rules.find(r=>r.id===Number(target.dataset.id));if(r&&!ruleBusy(r))openRuleEditor(r);}
     else if(action==='toggle-rule')await toggleRule(target.dataset.id,target);
-    else if(action==='add-condition')$('#condition-list')?.insertAdjacentHTML('beforeend',conditionRow());
-    else if(action==='remove-condition'){if($$('.condition-row').length<=1){toast('请至少保留一个触发条件。',true);return;}target.closest('.condition-row')?.remove();}
     else if(action==='delete-rule'){const id=Number(target.dataset.id);confirmAction('删除报警规则','删除后，这条规则将不再触发新的事件。','删除规则',async()=>{const formElement=$('#confirm-form');await state.client.deleteRule(state.device.device_id,id);if(!formElement?.isConnected)return;closeModal();await loadRouteData();toast('规则已删除。');});}
     else if(action==='device-filter'){state.deviceFilter=target.dataset.filter;renderPage();}
     else if(action==='add-device')openAddDevice();
@@ -459,8 +480,8 @@ async function handleAction(event) {
     else if(action==='account'){state.settingsTab='account';if(state.route==='settings')renderPage();else location.hash='#/settings';}
     else if(action==='preference-seconds'){prefs.seconds=Number(target.value);savePrefs();toast('波形窗口偏好已保存。');}
     else if(action==='preference-amplitude'){prefs.amplitude=Number(target.value);savePrefs();toast('波形缩放偏好已保存。');}
-    else if(action==='auth-tab'){if(target.dataset.tab===($('#connect-form [name="display_name"]')?'register':'login'))return;openConnect(target.dataset.tab,{baseUrl:$('#backend-url')?.value||'',username:$('#login-username')?.value||''});}
-    else if(action==='test-connection')await testConnection(target);
+    else if(action==='preference-fps'){prefs.showFrameRate=target.value==='on';savePrefs();toast(prefs.showFrameRate?'已显示波形绘制帧率。':'已关闭帧率显示。');}
+    else if(action==='auth-tab'){if(target.dataset.tab===($('#connect-form [name="display_name"]')?'register':'login'))return;openConnect(target.dataset.tab,{username:$('#login-username')?.value||''});}
     else if(action==='demo-mode'){storage.remove('xinji.session',true);closeModal();await switchClient(new DemoClient());toast('已切换至独立演示数据。');}
     else if(action==='logout')logout();
     else if(action==='change-password')changePassword();
@@ -474,7 +495,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Tab'&&modal){const items=$$('button:not(:disabled),[href],input:not(:disabled):not([type=hidden]),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]',modal).filter(el=>el.getClientRects().length);const first=items[0],last=items[items.length-1];if(!first)return;if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
 });
 window.addEventListener('hashchange',routeTo);
-window.addEventListener('beforeunload',()=>{state.client?.close();state.chart?.destroy();state.modalChart?.destroy();clearInterval(refreshTimer);});
+window.addEventListener('beforeunload',()=>{notifications.destroy();state.pageCleanup?.();clearTimeout(liveUpdateTimer);state.client?.close();state.chart?.destroy();state.modalChart?.destroy();clearInterval(refreshTimer);});
 let refreshCount=0, refreshing=false;
 async function refreshBackground() {
   updateLive();refreshCount++;
@@ -486,8 +507,11 @@ async function refreshBackground() {
 }
 async function init() {
   const route=location.hash.replace(/^#\/?/,'').split('?')[0];state.route=routes[route]?route:'monitor';
-  const session=storage.read('xinji.session',true);
-  if(session?.token){const client=new ApiClient({baseUrl:session.baseUrl,token:session.token});client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};state.client=client;state.user=session.user;}
+  let session=storage.read('xinji.session',true);
+  // Older builds allowed another service origin. Never send its saved token to this origin.
+  if(session?.baseUrl){storage.remove('xinji.session',true);session=null;}
+  storage.remove('xinji.backend');
+  if(session?.token){const client=new ApiClient({token:session.token});client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};state.client=client;state.user=session.user;}
   else state.client=new DemoClient();
   state.user=state.user||state.client.user;renderShell();renderPage();
   const initialClient=state.client;refreshTimer=setInterval(refreshBackground,1000);

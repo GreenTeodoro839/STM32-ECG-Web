@@ -7,7 +7,8 @@ Usage:
 
 Requires the backend runtime dependencies, httpx and websockets; does not need pytest
 or MariaDB. Only loopback listeners and a temporary SQLite database are used. Random
-credentials stay in memory. No notification channel or external request is created.
+credentials stay in memory. Disabled notification channels are created only in the
+throwaway database; no notification test/send endpoint or external request is used.
 """
 
 from __future__ import annotations
@@ -122,11 +123,20 @@ check(Array.isArray(await api.getCommands('node-smoke')), 'command audit array')
 check(Array.isArray(await api.getLinks('node-smoke')), 'link audit array');
 const presets = await api.getPresets();
 check(Array.isArray(presets.presets), 'rule preset wrapper');
-const rule = await api.saveRule('node-smoke',{name:'Node测试规则',enabled:false,severity:'warn',logic:'AND',conditions:[{metric:'hr',op:'>',value:190}],duration_s:20,cooldown_s:60,channel_ids:[]});
+const notifyPresets = await api.getNotifyPresets();
+check(notifyPresets.presets.length === 7 && notifyPresets.tokens.some(t=>t.tag==='#MESSAGE#'), 'notification preset and token contract');
+const channel = await api.saveChannel({name:'Disabled local contract fixture',preset_key:'webhook',enabled:false,url:'https://example.com/ecg-contract-fixture',request_method:'POST',request_type:'json',request_headers:{'X-Fixture':'local-only'},request_body:'{"title":"#TITLE#","message":"#MESSAGE#"}',verify_tls:true});
+check(channel.enabled === false && channel.request_headers['X-Fixture'] === 'local-only', 'disabled notification channel creation');
+const editedChannel = await api.saveChannel({...channel,name:'Updated contract fixture',request_method:'PUT',request_type:'text',request_body:'#TITLE#\n#MESSAGE#'});
+check(editedChannel.request_method==='PUT' && editedChannel.request_type==='text' && editedChannel.verify_tls, 'full notification channel update');
+check((await api.getChannels()).some(c=>c.id===channel.id), 'account notification channel list');
+check(Array.isArray(await api.getNotifyLogs({channel_id:channel.id,limit:10})), 'notification log filter and wrapper');
+const rule = await api.saveRule('node-smoke',{name:'Node测试规则',enabled:false,severity:'warn',logic:'AND',conditions:[{metric:'hr',op:'>',value:190}],duration_s:20,cooldown_s:60,ignore_motion_artifact:true,notify_on_recover:true,title_template:'#BED_NAME# · #RULE_NAME#',message_template:'心率 #HR# bpm，#STATE#',channel_ids:[channel.id]});
 const changed = await api.saveRule('node-smoke',{...rule,name:'Node规则已更新'});
-check(changed.name === 'Node规则已更新' && changed.conditions.length === 1, 'full rule create/update');
+check(changed.name === 'Node规则已更新' && changed.conditions.length === 1 && changed.notify_on_recover && changed.ignore_motion_artifact && changed.title_template === '#BED_NAME# · #RULE_NAME#' && changed.message_template === '心率 #HR# bpm，#STATE#' && changed.channel_ids.includes(channel.id), 'full rule create/update preserves templates, recovery, and channel binding');
 check((await api.getRules('node-smoke')).length === 1, 'unwrapped rule list');
 check((await api.deleteRule('node-smoke',rule.id)).ok, 'rule deletion');
+check((await api.deleteChannel(channel.id)).ok && !(await api.getChannels()).some(c=>c.id===channel.id), 'notification channel deletion');
 const vitals = await api.getVitals(cfg.device,{from:cfg.from,to:cfg.to,limit:100});
 check(vitals.length > 0 && vitals[0].hr === 74, 'real TCP sample history');
 const events = await api.getEvents(cfg.device,{from:cfg.from,to:cfg.to,limit:100});

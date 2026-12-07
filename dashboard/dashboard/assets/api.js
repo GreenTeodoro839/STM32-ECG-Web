@@ -22,6 +22,7 @@ export function normalizeBaseUrl(value = '') {
 
 const segment = value => encodeURIComponent(String(value));
 const ruleKeys = ['name', 'preset_key', 'enabled', 'severity', 'logic', 'conditions', 'duration_s', 'cooldown_s', 'ignore_motion_artifact', 'notify_on_recover', 'title_template', 'message_template', 'channel_ids'];
+const channelKeys = ['name', 'preset_key', 'enabled', 'url', 'request_method', 'request_type', 'request_headers', 'request_body', 'verify_tls'];
 const configKeys = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]));
 function queryString(query = {}) {
@@ -127,6 +128,18 @@ export class ApiClient {
     });
   }
   deleteRule(id, ruleId) { return this.request(`/api/devices/${segment(id)}/rules/${segment(ruleId)}`, { method: 'DELETE' }); }
+  getNotifyPresets() { return this.request('/api/notify-presets'); }
+  async getChannels() { return (await this.request('/api/notify-channels')).channels || []; }
+  saveChannel(channel) {
+    return this.request(`/api/notify-channels${channel.id != null ? `/${segment(channel.id)}` : ''}`, {
+      method: channel.id != null ? 'PUT' : 'POST', body: pick(channel, channelKeys),
+    });
+  }
+  deleteChannel(id) { return this.request(`/api/notify-channels/${segment(id)}`, { method: 'DELETE' }); }
+  testChannel(id, { device_id } = {}) {
+    return this.request(`/api/notify-channels/${segment(id)}/test`, { method: 'POST', body: device_id ? { device_id } : {}, timeout: 45000 });
+  }
+  async getNotifyLogs(query = {}) { return (await this.request(`/api/notify-logs${queryString(query)}`)).logs || []; }
   createDevice(body) { return this.request('/api/devices', { method: 'POST', body }); }
   bindDevice(body) { return this.request('/api/devices/bind', { method: 'POST', body }); }
   updateDevice(id, body) { return this.request(`/api/devices/${segment(id)}`, { method: 'PATCH', body: pick(body, ['bed_name', 'patient_note']) }); }

@@ -9,14 +9,327 @@ const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'te
 const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', local_mute: '本地静音', env_temp: '环境温度异常', rule: '设备离线提醒', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
 const RHYTHM_LABELS = { 0: '未知', 1: '窦性心律正常', 2: '心动过速', 3: '心动过缓', 4: '心律不齐 / 疑似早搏', 5: '导联脱落 / 无信号' };
 
-const baseRule = { enabled: true, severity: 'warn', logic: 'OR', conditions: [], duration_s: 0, cooldown_s: 60, ignore_motion_artifact: false, notify_on_recover: true, title_template: '【#BED_NAME#】#RULE_NAME#', message_template: '#TIME#，心率 #HR# bpm，信号质量 #SQI#。', channel_ids: [] };
+// These templates are copied field-for-field from the supplied backend rules.py / notifier.py.
+const baseRule = { enabled: true, preset_key: null, severity: 'warn', logic: 'AND', conditions: [], duration_s: 0, cooldown_s: 60, ignore_motion_artifact: false, notify_on_recover: false, title_template: '', message_template: '', channel_ids: [] };
 const PRESETS = [
-  { ...baseRule, preset_key: 'hr_classic', name: '经典心率上下限', description: '心率持续超过设定上下限时记录事件。', severity: 'high', conditions: [{ metric: 'hr', op: '>', value: 120 }, { metric: 'hr', op: '<', value: 50 }], duration_s: 8, cooldown_s: 120, ignore_motion_artifact: true },
-  { ...baseRule, preset_key: 'sos_fall', name: 'SOS / 跌倒急救', description: '关注设备端的 SOS 呼叫与跌倒事件。', severity: 'critical', conditions: [{ metric: 'event_kind', op: 'in', value: ['sos', 'fall'] }], cooldown_s: 30, notify_on_recover: false },
-  { ...baseRule, preset_key: 'resting_tachy', name: '静息心动过速守护', description: '低体动情况下，持续心率偏高时记录事件。', severity: 'high', logic: 'AND', conditions: [{ metric: 'hr', op: '>', value: 115 }, { metric: 'motion_score', op: '<', value: 20 }], duration_s: 10, ignore_motion_artifact: true },
-  { ...baseRule, preset_key: 'heat_stress', name: '高温热应激预警', description: '关注室内高温或设备上报的环境异常。', severity: 'high', conditions: [{ metric: 'temp_c', op: '>=', value: 32 }, { metric: 'env_level', op: '==', value: 'danger' }], duration_s: 30, cooldown_s: 300 },
-  { ...baseRule, preset_key: 'night_guard', name: '夜间异常守护', description: '夜间出现设备识别的心律异常时记录事件。', logic: 'AND', conditions: [{ metric: 'light_state', op: '==', value: 'night' }, { metric: 'rhythm_code', op: 'in', value: [2, 3, 4] }], duration_s: 5, cooldown_s: 180, ignore_motion_artifact: true },
-  { ...baseRule, preset_key: 'link_offline', name: '设备离线守卫', description: '设备离线超过 60 秒后记录提醒。', conditions: [{ metric: 'offline_s', op: '>=', value: 60 }], cooldown_s: 300 },
+  {
+    "preset_key": "hr_classic",
+    "name": "经典心率上下限",
+    "description": "心率持续高于 120 bpm 或低于 50 bpm 时报警（默认抑制体动伪影）。",
+    "enabled": true,
+    "severity": "high",
+    "logic": "OR",
+    "conditions": [
+      {
+        "metric": "hr",
+        "op": ">",
+        "value": 120
+      },
+      {
+        "metric": "hr",
+        "op": "<",
+        "value": 50
+      }
+    ],
+    "duration_s": 8,
+    "cooldown_s": 120,
+    "ignore_motion_artifact": true,
+    "notify_on_recover": true,
+    "title_template": "【#BED_NAME#】#RULE_NAME#告警",
+    "message_template": "#TIME# 检测到心率异常 #HR# bpm（R-R #RR# ms，信号质量 #SQI#），当前姿态 #POSTURE#，体动 #MOTION#，室温 #TEMP#°C",
+    "channel_ids": []
+  },
+  {
+    "preset_key": "sos_fall",
+    "name": "SOS / 跌倒急救",
+    "description": "端侧 SOS 长按或跌倒事件立即推送急救通知。",
+    "enabled": true,
+    "severity": "critical",
+    "logic": "OR",
+    "conditions": [
+      {
+        "metric": "event_kind",
+        "op": "in",
+        "value": [
+          "sos",
+          "fall"
+        ]
+      }
+    ],
+    "duration_s": 0,
+    "cooldown_s": 30,
+    "ignore_motion_artifact": false,
+    "notify_on_recover": false,
+    "title_template": "【#BED_NAME#】紧急： #KIND#",
+    "message_template": "#TIME# #BED_NAME# 发生 #KIND#（患者 #PATIENT_NOTE#），当前心率 #HR# bpm，请立即查看！",
+    "channel_ids": []
+  },
+  {
+    "preset_key": "resting_tachy",
+    "name": "静息心动过速守护",
+    "description": "静息状态下（体动 < 20）心率持续超过 115 bpm 时报警。",
+    "enabled": true,
+    "severity": "high",
+    "logic": "AND",
+    "conditions": [
+      {
+        "metric": "hr",
+        "op": ">",
+        "value": 115
+      },
+      {
+        "metric": "motion_score",
+        "op": "<",
+        "value": 20
+      }
+    ],
+    "duration_s": 10,
+    "cooldown_s": 60,
+    "ignore_motion_artifact": true,
+    "notify_on_recover": true,
+    "title_template": "【#BED_NAME#】#RULE_NAME#告警",
+    "message_template": "#TIME# 检测到静息心率 #HR# bpm（体动 #MOTION#），当前姿态 #POSTURE#，室温 #TEMP#°C",
+    "channel_ids": []
+  },
+  {
+    "preset_key": "heat_stress",
+    "name": "高温热应激预警",
+    "description": "环境温度超过 32°C 或端侧评估为 danger 时报警。",
+    "enabled": true,
+    "severity": "high",
+    "logic": "OR",
+    "conditions": [
+      {
+        "metric": "temp_c",
+        "op": ">=",
+        "value": 32
+      },
+      {
+        "metric": "env_level",
+        "op": "==",
+        "value": "danger"
+      }
+    ],
+    "duration_s": 30,
+    "cooldown_s": 300,
+    "ignore_motion_artifact": false,
+    "notify_on_recover": true,
+    "title_template": "【#BED_NAME#】#RULE_NAME#",
+    "message_template": "#TIME# 环境温度 #TEMP#°C、湿度 #HUMI#%，气压 #PRESSURE# hPa，端侧环境评级 #ENV_LEVEL#，请及时通风降温。",
+    "channel_ids": []
+  },
+  {
+    "preset_key": "night_guard",
+    "name": "夜间异常守护",
+    "description": "夜间（灯态 night）出现心动过速/过缓/心律不齐时低打扰报警。",
+    "enabled": true,
+    "severity": "warn",
+    "logic": "AND",
+    "conditions": [
+      {
+        "metric": "light_state",
+        "op": "==",
+        "value": "night"
+      },
+      {
+        "metric": "rhythm_code",
+        "op": "in",
+        "value": [
+          2,
+          3,
+          4
+        ]
+      }
+    ],
+    "duration_s": 5,
+    "cooldown_s": 180,
+    "ignore_motion_artifact": true,
+    "notify_on_recover": true,
+    "title_template": "【#BED_NAME#】夜间守护提醒",
+    "message_template": "#TIME# 夜间检测到心律异常（码 #RHYTHM_CODE#），心率 #HR# bpm，姿态 #POSTURE#，体动 #MOTION#。",
+    "channel_ids": []
+  },
+  {
+    "preset_key": "link_offline",
+    "name": "设备离线守卫",
+    "description": "设备离线超过 60 秒时报警，恢复后自动推送恢复通知。",
+    "enabled": true,
+    "severity": "warn",
+    "logic": "OR",
+    "conditions": [
+      {
+        "metric": "offline_s",
+        "op": ">=",
+        "value": 60
+      }
+    ],
+    "duration_s": 0,
+    "cooldown_s": 300,
+    "ignore_motion_artifact": false,
+    "notify_on_recover": true,
+    "title_template": "【#BED_NAME#】#RULE_NAME#",
+    "message_template": "#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，请检查设备供电与 4G 信号。",
+    "channel_ids": []
+  }
+];
+const NOTIFY_PRESETS = [
+  {
+    "preset_key": "bark",
+    "name": "Bark（iOS 推送）",
+    "description": "GET 请求，标题与正文直接拼接在 URL 路径中。",
+    "url": "https://api.day.app/YOUR_KEY/#TITLE#/#MESSAGE#?group=ECG监护",
+    "request_method": "GET",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "wecom",
+    "name": "企业微信群机器人",
+    "description": "POST JSON 到群机器人 webhook。",
+    "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY",
+    "request_method": "POST",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "{\"msgtype\":\"text\",\"text\":{\"content\":\"#TITLE#\\n#MESSAGE#\"}}",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "feishu",
+    "name": "飞书自定义机器人",
+    "description": "POST JSON 到飞书群机器人 webhook。",
+    "url": "https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_TOKEN",
+    "request_method": "POST",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "{\"msg_type\":\"text\",\"content\":{\"text\":\"#TITLE#\\n#MESSAGE#\"}}",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "dingtalk",
+    "name": "钉钉群机器人",
+    "description": "POST JSON 到钉钉群机器人 webhook。",
+    "url": "https://oapi.dingtalk.com/robot/send?access_token=YOUR_TOKEN",
+    "request_method": "POST",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "{\"msgtype\":\"text\",\"text\":{\"content\":\"#TITLE#\\n#MESSAGE#\"}}",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "telegram",
+    "name": "Telegram Bot",
+    "description": "POST JSON 到 Telegram Bot API sendMessage。",
+    "url": "https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage",
+    "request_method": "POST",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "{\"chat_id\":\"YOUR_CHAT_ID\",\"text\":\"#TITLE#\\n#MESSAGE#\"}",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "pushplus",
+    "name": "PushPlus 微信推送",
+    "description": "GET 请求，标题与正文作为查询参数。",
+    "url": "https://www.pushplus.plus/send?token=YOUR_TOKEN&title=#TITLE#&content=#MESSAGE#&template=html",
+    "request_method": "GET",
+    "request_type": "json",
+    "request_headers": {},
+    "request_body": "",
+    "verify_tls": true
+  },
+  {
+    "preset_key": "webhook",
+    "name": "通用 Webhook",
+    "description": "POST 结构化 JSON 到任意自建服务。",
+    "url": "https://example.com/ecg-webhook",
+    "request_method": "POST",
+    "request_type": "json",
+    "request_headers": {
+      "X-Source": "ECG-IoT"
+    },
+    "request_body": "{\"title\":\"#TITLE#\",\"message\":\"#MESSAGE#\",\"device_id\":\"#DEVICE_ID#\",\"bed_name\":\"#BED_NAME#\",\"rule_name\":\"#RULE_NAME#\",\"severity\":\"#SEVERITY#\",\"kind\":\"#KIND#\",\"state\":\"#STATE#\",\"hr\":#HR#,\"time\":\"#TIME#\"}",
+    "verify_tls": true
+  }
+];
+const NOTIFY_TOKENS = [
+  {
+    "tag": "#TITLE#",
+    "label": "规则渲染后的标题"
+  },
+  {
+    "tag": "#MESSAGE#",
+    "label": "规则渲染后的正文"
+  },
+  {
+    "tag": "#BED_NAME#",
+    "label": "床位名称"
+  },
+  {
+    "tag": "#DEVICE_ID#",
+    "label": "设备 ID"
+  },
+  {
+    "tag": "#PATIENT_NOTE#",
+    "label": "患者备注"
+  },
+  {
+    "tag": "#RULE_NAME#",
+    "label": "规则名称"
+  },
+  {
+    "tag": "#SEVERITY#",
+    "label": "严重级别"
+  },
+  {
+    "tag": "#KIND#",
+    "label": "事件类型"
+  },
+  {
+    "tag": "#STATE#",
+    "label": "触发 或 恢复"
+  },
+  {
+    "tag": "#TIME#",
+    "label": "本地时间 YYYY-MM-DD HH:mm:ss"
+  },
+  {
+    "tag": "#TIMESTAMP#",
+    "label": "Unix 毫秒时间戳"
+  },
+  {
+    "tag": "#HR#",
+    "label": "当前心率 bpm"
+  },
+  {
+    "tag": "#RR#",
+    "label": "R-R 间期 ms"
+  },
+  {
+    "tag": "#SQI#",
+    "label": "信号质量 0~100"
+  },
+  {
+    "tag": "#POSTURE#",
+    "label": "当前体位中文标签"
+  },
+  {
+    "tag": "#MOTION#",
+    "label": "体动强度 0~100"
+  },
+  {
+    "tag": "#TEMP#",
+    "label": "环境温度 °C"
+  },
+  {
+    "tag": "#HUMI#",
+    "label": "环境湿度 %"
+  },
+  {
+    "tag": "#PRESSURE#",
+    "label": "气压 hPa"
+  }
 ];
 
 /** Synthetic P–QRS–T waveform; units are raw 12-bit ADC counts, not millivolts. */
@@ -84,6 +397,15 @@ export class DemoClient {
     let persisted;
     try { persisted = JSON.parse(globalThis.localStorage?.getItem(STORAGE_KEY) || 'null'); } catch { persisted = null; }
     this._data = persisted?.version === 1 && Array.isArray(persisted.devices) && Array.isArray(persisted.events) && persisted.rules ? persisted : seedData();
+    if (!this._data.notification_accounts || typeof this._data.notification_accounts !== 'object') this._data.notification_accounts = {};
+    if (!this._data.notification_schema) {
+      // Upgrade only untouched, seeded rules; never overwrite a user's edited rule.
+      for (const rules of Object.values(this._data.rules)) for (const rule of rules) {
+        const preset = PRESETS.find(item => item.preset_key === rule.preset_key);
+        if (preset && rule.id < 30 && rule.created_at_ms === rule.updated_at_ms) Object.assign(rule, clone(preset));
+      }
+      this._data.notification_schema = 1;
+    }
     this._sequence = Math.max(now(), ...Object.values(this._data.rules).flat().map(rule => Number(rule.id) || 0));
     for (const device of this._data.devices) {
       if (device.online && device.config_shadow?.sync_state === 'pending') {
@@ -101,6 +423,15 @@ export class DemoClient {
     this._persist();
   }
   _persist() { try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(this._data)); } catch { /* Private browsing and storage quota must not break the demo. */ } }
+  _notificationAccount() {
+    const key = `user:${this.user?.username || 'demo'}`;
+    return this._data.notification_accounts[key] ||= { channels: [], logs: [] };
+  }
+  _channel(id) {
+    const channel = this._notificationAccount().channels.find(item => item.id === Number(id));
+    if (!channel) throw new ApiError('通知渠道不存在或无权使用。', 404);
+    return channel;
+  }
   _device(id) {
     const device = this._data.devices.find(item => item.device_id === id);
     if (!device) throw new ApiError('设备不存在。', 404);
@@ -226,6 +557,23 @@ export class DemoClient {
     let existing = rule.id != null ? rules.find(item => item.id === Number(rule.id)) : null;
     if (rule.id != null && !existing) throw new ApiError('规则不存在。', 404);
     const result = { ...clone(baseRule), ...clone(rule), id: existing?.id || ++this._sequence, device_id: id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
+    const numeric = ['hr', 'rr_ms', 'sqi', 'motion_score', 'tilt_deg', 'temp_c', 'humi_pct', 'press_hpa', 'lux', 'offline_s'];
+    const enums = ['rhythm_code', 'posture', 'light_state', 'env_level', 'event_kind'];
+    const kinds = ['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'symptom', 'env_temp', 'env_humi', 'env_pressure', 'local_mute'];
+    if (!['AND', 'OR'].includes(result.logic) || !['info', 'warn', 'high', 'critical'].includes(result.severity)) throw new ApiError('规则满足方式或事件等级无效。', 422);
+    if (!Number.isInteger(result.duration_s) || result.duration_s < 0 || result.duration_s > 86400 || !Number.isInteger(result.cooldown_s) || result.cooldown_s < 0 || result.cooldown_s > 604800) throw new ApiError('持续时间或提醒间隔超出范围。', 422);
+    if (result.name.length > 128 || (result.title_template || '').length > 255 || (result.message_template || '').length > 4000) throw new ApiError('规则名称或通知内容超出长度限制。', 422);
+    result.conditions = result.conditions.map(condition => {
+      const { metric, op } = condition;
+      if (![...numeric, ...enums].includes(metric) || !(numeric.includes(metric) ? ['>', '>=', '<', '<=', '==', '!=', 'in'] : ['==', '!=', 'in']).includes(op)) throw new ApiError('规则包含不支持的指标或运算符。', 422);
+      const value = op === 'in' && typeof condition.value === 'string' ? condition.value.split(',').map(item => item.trim()).filter(Boolean) : condition.value;
+      if (value === undefined || (op === 'in' && (!Array.isArray(value) || !value.length))) throw new ApiError('请填写有效的条件值。', 422);
+      if (metric === 'event_kind' && (op === 'in' ? value : [value]).some(item => !kinds.includes(item))) throw new ApiError('不支持的端侧事件类型。', 422);
+      return { metric, op, value };
+    });
+    result.channel_ids = [...new Set((result.channel_ids || []).map(Number))];
+    const owned = new Set(this._notificationAccount().channels.map(channel => channel.id));
+    if (result.channel_ids.some(channelId => !owned.has(channelId))) throw new ApiError('通知渠道不存在或无权使用，已保留原有绑定，请由渠道拥有者调整。', 422);
     if (existing) rules.splice(rules.indexOf(existing), 1, result); else rules.push(result);
     this._persist(); return clone(result);
   }
@@ -235,6 +583,47 @@ export class DemoClient {
     const index = rules.findIndex(rule => rule.id === Number(ruleId));
     if (index < 0) throw new ApiError('规则不存在。', 404);
     rules.splice(index, 1); this._persist(); return { ok: true };
+  }
+  async getNotifyPresets() { return { presets: clone(NOTIFY_PRESETS), placeholders: clone(NOTIFY_TOKENS), tokens: clone(NOTIFY_TOKENS) }; }
+  async getChannels() { return clone(this._notificationAccount().channels); }
+  async saveChannel(channel) {
+    const account = this._notificationAccount();
+    const existing = channel.id != null ? this._channel(channel.id) : null;
+    const body = {
+      name: String(channel.name || '').trim(), preset_key: channel.preset_key || null, enabled: channel.enabled !== false,
+      url: String(channel.url || '').trim(), request_method: channel.request_method || 'POST', request_type: channel.request_type || 'json',
+      request_headers: clone(channel.request_headers || {}), request_body: String(channel.request_body || ''), verify_tls: channel.verify_tls !== false,
+    };
+    let url;
+    try { url = new URL(body.url); } catch { throw new ApiError('通知 URL 必须是 HTTP 或 HTTPS 地址。', 422); }
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || body.url.length > 1024) throw new ApiError('通知 URL 必须是 HTTP 或 HTTPS 地址，且不超过 1024 字。', 422);
+    if (!body.name || body.name.length > 128 || (body.preset_key || '').length > 64) throw new ApiError('请填写有效的渠道名称。', 422);
+    if (!['GET', 'POST', 'PUT'].includes(body.request_method) || !['json', 'form', 'text'].includes(body.request_type)) throw new ApiError('请求方法或格式无效。', 422);
+    if (!body.request_headers || Array.isArray(body.request_headers) || typeof body.request_headers !== 'object' || Object.values(body.request_headers).some(value => typeof value !== 'string')) throw new ApiError('请求头必须是字符串键值对象。', 422);
+    if (body.request_body.length > 20000) throw new ApiError('请求正文不能超过 20000 字。', 422);
+    const result = { ...body, id: existing?.id || ++this._sequence, owner_user_id: this.user.id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
+    if (existing) account.channels.splice(account.channels.indexOf(existing), 1, result); else account.channels.push(result);
+    this._persist(); return clone(result);
+  }
+  async deleteChannel(id) {
+    const channel = this._channel(id);
+    const account = this._notificationAccount();
+    account.channels.splice(account.channels.indexOf(channel), 1);
+    for (const rules of Object.values(this._data.rules)) for (const rule of rules) rule.channel_ids = (rule.channel_ids || []).filter(channelId => Number(channelId) !== channel.id);
+    this._persist(); return { ok: true };
+  }
+  async testChannel(id, { device_id } = {}) {
+    const channel = this._channel(id);
+    if (device_id) this._device(device_id);
+    // Local simulation only. Never fetch a channel URL, even when a real URL was entered.
+    const unconfigured = /YOUR_[A-Z_]+/.test(`${channel.url} ${channel.request_body}`);
+    const result = { ok: !unconfigured, status_code: unconfigured ? null : 200, latency_ms: 0, response_preview: unconfigured ? null : '演示模拟：请求已通过本地配置检查，未向任何外部服务发送通知。', error: unconfigured ? '演示校验失败：请先替换预设中的 YOUR_* 配置项。' : null, simulated: true };
+    this._notificationAccount().logs.unshift({ ...result, id: ++this._sequence, channel_id: channel.id, channel_name: channel.name, device_id: device_id || null, rule_name: '通道测试', title: '【ECG 监护】测试通知（演示）', created_at_ms: now() });
+    this._notificationAccount().logs = this._notificationAccount().logs.slice(0, 500);
+    this._persist(); return clone(result);
+  }
+  async getNotifyLogs({ channel_id, device_id, limit = 50 } = {}) {
+    return clone(this._notificationAccount().logs.filter(log => (channel_id == null || channel_id === '' || log.channel_id === Number(channel_id)) && (!device_id || log.device_id === device_id)).slice(0, Math.min(500, Math.max(1, Number(limit) || 50))));
   }
   async createDevice(body = {}) {
     const id = String(body.device_id || `ecg-${(++this._sequence).toString(36).slice(-6)}`).trim();

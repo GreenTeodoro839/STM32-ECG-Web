@@ -1,12 +1,13 @@
 {
   "name": "xinji-ecg-dashboard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "description": "心迹 · STM32 ECG 心电监测前端",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "check": "node --check dashboard/assets/app.js && node --check dashboard/assets/api.js && node --check dashboard/assets/demo.js && node --check dashboard/assets/charts.js",
-    "test": "node --test tests/data-layer.test.mjs"
+    "start": "node scripts/serve.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node --test tests/*.test.mjs"
   }
 }
