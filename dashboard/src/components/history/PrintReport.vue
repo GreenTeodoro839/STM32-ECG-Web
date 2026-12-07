@@ -4,7 +4,7 @@
 import { computed, ref } from 'vue'
 import { echarts } from '../../lib/echarts'
 import { LIGHT, buildHistoryOption } from '../../lib/historyChart'
-import { FALL_SENS, KIND_LABEL, NET_POLICY, RHYTHM, SEVERITY, fmtDateTime, fmtNum, isNum, sevRank } from '../../core/format'
+import { FALL_SENS, KIND_LABEL, RHYTHM, SEVERITY, fmtDateTime, fmtNum, isNum, sevRank } from '../../core/format'
 import { displayName } from '../../api/auth'
 import '../../styles/print.css'
 
@@ -63,7 +63,6 @@ const cfgRows = computed(() => {
     ['温度报警上限 temp_high', `${c.temp_high ?? '--'} °C`],
     ['温度报警下限 temp_low', `${c.temp_low ?? '--'} °C`],
     ['湿度报警上限 humi_high', `${c.humi_high ?? '--'} %RH`],
-    ['双网策略 net_policy', NET_POLICY[c.net_policy]?.label ?? c.net_policy ?? '--'],
     ['配置版本 cfg_ver', `v${c.cfg_ver ?? '--'}`],
   ]
   const rows = []

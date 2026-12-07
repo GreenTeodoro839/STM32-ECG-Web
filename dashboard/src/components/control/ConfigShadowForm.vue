@@ -15,7 +15,6 @@ const OP_LABEL = {
   beep: '蜂鸣寻呼',
   mute: '远程静音',
   set_dac: '切换自测波形',
-  set_net: '切换网络策略',
 }
 
 function set(key, v) {

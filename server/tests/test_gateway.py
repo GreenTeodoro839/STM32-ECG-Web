@@ -108,7 +108,7 @@ async def drain_queue(queue: asyncio.Queue) -> list[dict]:
 async def test_hello_authenticates_and_pong_echoes(gateway, manager):
     dev = await TcpDevice.connect("127.0.0.1", gateway.port)
     ack = await dev.hello(
-        "ecg-01", "token-1", boot_id="boot-hello", net="wifi", tick_ms=1000
+        "ecg-01", "token-1", boot_id="boot-hello", net="4g", tick_ms=1000
     )
     body = ack.json
     assert body["ok"] is True
@@ -119,7 +119,7 @@ async def test_hello_authenticates_and_pong_echoes(gateway, manager):
     session = manager.get("ecg-01")
     assert session.online is True
     assert session.boot_id == "boot-hello"
-    assert session.link["net"] == "wifi"
+    assert session.link["net"] == "4g"
     assert session.capabilities
 
     seq, tick = await dev.send(protocol.PING, b"", tick_ms=1500)
@@ -139,7 +139,7 @@ async def test_hello_rejects_bad_token_unknown_device_and_times_out(gateway, man
                 "id": "ecg-01",
                 "token": "wrong-token",
                 "boot_id": "boot-x",
-                "net": "wifi",
+                "net": "4g",
                 "fs": 250,
                 "n": 50,
                 "fw": "2.0.0",
@@ -161,7 +161,7 @@ async def test_hello_rejects_bad_token_unknown_device_and_times_out(gateway, man
                 "id": "ecg-99",
                 "token": "whatever",
                 "boot_id": "boot-y",
-                "net": "wifi",
+                "net": "4g",
                 "fs": 250,
                 "n": 50,
                 "fw": "2.0.0",
@@ -187,7 +187,7 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
     manager.set_clock(clock)
     tick = 10_000
     dev = await connect_device(
-        gateway, boot_id="boot-live", tick_ms=tick, net="wifi"
+        gateway, boot_id="boot-live", tick_ms=tick, net="4g"
     )
     queue = manager.broadcaster.subscribe_device("ecg-01")
     try:
@@ -202,7 +202,7 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
         assert message["hr"] == 74
         assert len(message["samples"]) == 50
         assert message["t0"] == 0.0
-        assert message["net"] == "wifi"
+        assert message["net"] == "4g"
 
         session = manager.get("ecg-01")
         await wait_until(lambda: session.last_block_seq == 4)
@@ -232,8 +232,7 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
             "light_state": "dim",
             "env_level": "warn",
             "heat_index_c": 27.1,
-            "net": "wifi",
-            "wifi_rssi": -61,
+            "net": "4g",
             "csq": 22,
             "sdram_used_kb": 512,
             "sdram_total_kb": 32768,
@@ -248,7 +247,6 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
         )
         assert session.imu["posture"] == "walking"
         assert session.env["press_trend"] == "falling"
-        assert session.link["wifi_rssi"] == -61
         assert session.link["csq"] == 22
         assert session.uptime_s == 123
         assert session.reported_config["cfg_ver"] == 2
@@ -270,7 +268,7 @@ async def test_fall_event_captures_ten_second_wave(gateway, manager, store):
     manager.set_clock(clock)
     tick = 10_000
     dev = await connect_device(
-        gateway, boot_id="boot-fall", tick_ms=tick, net="wifi"
+        gateway, boot_id="boot-fall", tick_ms=tick, net="4g"
     )
     queue = manager.broadcaster.subscribe_device("ecg-01")
     try:
@@ -533,14 +531,14 @@ async def test_ack_sos_sends_sos_ack_command(gateway, manager, store, client, au
 
 
 # ---------------------------------------------------------------------------
-# boot_id continuity: WiFi -> 4G takeover, then real reboot
+# boot_id continuity: reconnect on 4G, then reboot
 # ---------------------------------------------------------------------------
-async def test_same_boot_id_switches_link_without_resetting_timeline(gateway, manager, store):
+async def test_same_boot_id_reconnects_without_resetting_timeline(gateway, manager, store):
     clock = FakeClock()
     manager.set_clock(clock)
     tick = 10_000
     dev1 = await TcpDevice.connect("127.0.0.1", gateway.port)
-    await dev1.hello("ecg-01", "token-1", boot_id="boot-shared", net="wifi", tick_ms=tick)
+    await dev1.hello("ecg-01", "token-1", boot_id="boot-shared", tick_ms=tick)
     await send_live(dev1, tick + 200, 0, hr=70)
     clock.advance(200)
     await send_event(
@@ -553,55 +551,30 @@ async def test_same_boot_id_switches_link_without_resetting_timeline(gateway, ma
     )
     session = manager.get("ecg-01")
     await wait_until(lambda: len(session.ring) == 1 and session.active_events)
-    assert session.boot_id == "boot-shared"
     ring_before = [block.t0 for block in session.ring]
     event_ids = set(session.active_events)
 
-    # New connection (4G) with the same boot id must hot-take over the old one.
     dev2 = await TcpDevice.connect("127.0.0.1", gateway.port)
-    await dev2.hello(
-        "ecg-01", "token-1", boot_id="boot-shared", net="4g", tick_ms=tick + 400
-    )
+    await dev2.hello("ecg-01", "token-1", boot_id="boot-shared", tick_ms=tick + 400)
     assert await dev1.wait_closed(timeout=2.0)
     assert session.online is True
     assert session.boot_id == "boot-shared"
     assert [block.t0 for block in session.ring] == ring_before
     assert set(session.active_events) == event_ids
     assert session.link["net"] == "4g"
-    assert session.link["switch_count"] == 1
     assert session.sos_active is True
 
     await send_live(dev2, tick + 600, 1, hr=72)
     await wait_until(lambda: session.last_block_seq == 1)
     assert [block.t0 for block in session.ring] == [0.0, 0.2]
-
-    logs = store.list_link_logs("ecg-01")
-    switch_logs = [row for row in logs if row["event"] == "switch"]
-    assert switch_logs
-    assert switch_logs[0]["from_net"] == "wifi"
-    assert switch_logs[0]["to_net"] == "4g"
-
-    # ... and back from 4G to WiFi with the same boot id: still no reset.
-    dev_back = await TcpDevice.connect("127.0.0.1", gateway.port)
-    await dev_back.hello(
-        "ecg-01", "token-1", boot_id="boot-shared", net="wifi", tick_ms=tick + 800
-    )
-    assert await dev2.wait_closed(timeout=2.0)
-    assert session.boot_id == "boot-shared"
-    assert session.link["net"] == "wifi"
-    assert session.link["switch_count"] == 2
-    assert [block.t0 for block in session.ring] == [0.0, 0.2]
-    assert set(session.active_events) == event_ids
-    await send_live(dev_back, tick + 1000, 2, hr=73)
-    await wait_until(lambda: session.last_block_seq == 2)
-    assert [block.t0 for block in session.ring] == [0.0, 0.2, 0.4]
+    assert store.list_link_logs("ecg-01") == []
 
     # A different boot_id is a real reboot: timeline/alarms reset.
     dev3 = await TcpDevice.connect("127.0.0.1", gateway.port)
     await dev3.hello(
-        "ecg-01", "token-1", boot_id="boot-new", net="wifi", tick_ms=200
+        "ecg-01", "token-1", boot_id="boot-new", net="4g", tick_ms=200
     )
-    assert await dev_back.wait_closed(timeout=2.0)
+    assert await dev2.wait_closed(timeout=2.0)
     assert session.boot_id == "boot-new"
     assert len(session.ring) == 0
     assert session.active_events == {}

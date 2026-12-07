@@ -15,7 +15,7 @@ import { roleInfo, roleOf } from '../../core/rbac'
 import { setSoundEnabled, snoozeLeft, sound } from '../../stores/alarm'
 import { openAddDevice, openChangePassword, openDrawer, ui } from '../../stores/ui'
 import { logoutSession, switchMode } from '../../stores/boot'
-import { csqBars, fmtClock, fmtNum, rssiBars } from '../../core/format'
+import { csqBars, fmtClock, fmtCsq, fmtNum } from '../../core/format'
 
 const route = useRoute()
 const { id, snap, goto } = useCurrentDevice()
@@ -32,13 +32,11 @@ const snoozed = computed(() => sound.enabled && snoozeLeft() > 0)
 
 /* 链路：一行摘要，完整指标放进 title */
 const link = computed(() => snap.value?.link ?? null)
-const net = computed(() => link.value?.net ?? 'wifi')
-const bars = computed(() => (net.value === 'wifi' ? rssiBars(link.value?.wifi_rssi) : csqBars(link.value?.csq)))
+const bars = computed(() => csqBars(link.value?.csq))
 const linkTip = computed(() => {
   const l = link.value
-  if (!l) return ''
-  const sig = net.value === 'wifi' ? `${l.wifi_rssi ?? '--'} dBm` : `CSQ ${l.csq ?? '--'}`
-  return `${net.value === 'wifi' ? 'WiFi' : '4G'} ${sig} · 延迟 ${l.delay_ms ?? '--'} ms · 丢帧 ${fmtNum(l.loss_pct, 1)}% · 累计切换 ${l.switch_count ?? 0} 次`
+  if (!l) return '4G'
+  return `4G CSQ ${fmtCsq(l.csq)} · 延迟 ${l.delay_ms ?? '--'} ms · 丢帧 ${fmtNum(l.loss_pct, 1)}%`
 })
 /* SDRAM 补传：只在补传进行中出现 */
 const sync = computed(() => {
@@ -100,8 +98,8 @@ const doLogout = () => logoutSession({ reason: demo.value ? '' : '已退出账�
           <Icon name="chip" :size="14" />补传 {{ sync }}%
         </span>
         <span v-if="online" class="link tnum" :title="linkTip">
-          <Icon :name="net === 'wifi' ? 'wifi' : 'signal'" :size="15" />
-          {{ net === 'wifi' ? 'WiFi' : '4G' }}
+          <Icon name="signal" :size="15" />
+          4G
           <SignalBars :bars="bars" :height="11" />
           <span class="muted">{{ link?.delay_ms ?? '--' }} ms</span>
         </span>

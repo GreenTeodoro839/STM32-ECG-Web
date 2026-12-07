@@ -80,7 +80,6 @@ def test_context_aware_placeholder_rendering():
         "#TEMP#",
         "#HUMI#",
         "#PRESSURE#",
-        "#NET#",
     } == tags
 
 
@@ -93,7 +92,7 @@ async def test_notify_presets_and_channel_crud_permissions(empty_client, empty_a
     assert presets.status_code == 200
     body = presets.json()
     assert len(body["presets"]) == 7
-    assert len(body["placeholders"]) == 20
+    assert len(body["placeholders"]) == 19
     assert body["tokens"] == body["placeholders"]
     by_key = {item["preset_key"]: item for item in body["presets"]}
     assert by_key["bark"]["request_method"] == "GET"

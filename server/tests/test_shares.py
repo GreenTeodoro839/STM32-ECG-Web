@@ -90,7 +90,7 @@ async def test_share_link_lifecycle_vitals_events_and_replay(empty_client, empty
                 "press_hpa": 1013.0,
                 "lux": 300,
                 "env_level": "comfort",
-                "net": "wifi",
+                "net": "4g",
                 "source": "live",
             }
         ]
@@ -278,7 +278,7 @@ async def test_share_websocket_is_read_only_and_filtered(live_server):
                         "posture": "supine",
                         "motion_score": 3,
                         "temp_c": 25.0,
-                        "net": "wifi",
+                        "net": "4g",
                         "cfg_ver": 1,
                     },
                 )

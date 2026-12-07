@@ -48,7 +48,6 @@ export const RULE_METRICS = [
       { v: 'env_temp', l: '温度异常' },
       { v: 'env_humi', l: '湿度异常' },
       { v: 'env_pressure', l: '气压骤变' },
-      { v: 'net_switch', l: '双网切换' },
     ],
   },
   {
@@ -107,18 +106,6 @@ export const RULE_METRICS = [
       { v: 'danger', l: '异常 (danger)' },
     ],
   },
-  {
-    key: 'net',
-    label: '当前通信链路',
-    kind: 'enum',
-    group: '事件与状态',
-    defOp: '==',
-    defVal: '4g',
-    options: [
-      { v: 'wifi', l: 'WiFi' },
-      { v: '4g', l: '4G 蜂窝' },
-    ],
-  },
 ]
 
 export const METRIC_MAP = Object.fromEntries(RULE_METRICS.map((m) => [m.key, m]))
@@ -159,7 +146,6 @@ export const PLACEHOLDERS = [
   { tag: '#TEMP#', label: '环境温度', group: 'both' },
   { tag: '#HUMI#', label: '环境湿度', group: 'both' },
   { tag: '#PRESSURE#', label: '大气压', group: 'both' },
-  { tag: '#NET#', label: '当前链路', group: 'both' },
 ]
 
 export const RULE_PLACEHOLDERS = PLACEHOLDERS.filter((p) => p.group === 'both')
@@ -250,20 +236,17 @@ export const DEFAULT_ALARM_PRESETS = [
   },
   {
     preset_key: 'link_offline',
-    name: '链路切换 / 设备离线守卫',
-    description: '设备连续离线超过 60 秒或切换至 4G 备用链路时及时提醒检查网络与供电',
+    name: '设备离线守卫',
+    description: '设备连续离线满 60 秒时报警，恢复后发送通知',
     severity: 'warn',
     logic: 'OR',
-    conditions: [
-      { metric: 'offline_s', op: '>=', value: 60 },
-      { metric: 'net', op: '==', value: '4g' },
-    ],
-    duration_s: 15,
+    conditions: [{ metric: 'offline_s', op: '>=', value: 60 }],
+    duration_s: 0,
     cooldown_s: 300,
     ignore_motion_artifact: false,
     notify_on_recover: true,
-    title_template: '【#BED_NAME#】通信链路/离线提醒（#STATE#）',
-    message_template: '#TIME# 设备 #DEVICE_ID# 当前网络链路 #NET#，请确认设备供电与 WiFi 覆盖情况。',
+    title_template: '【#BED_NAME#】设备离线提醒（#STATE#）',
+    message_template: '#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，请检查设备供电与 4G 信号。',
   },
 ]
 

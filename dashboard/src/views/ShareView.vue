@@ -1,7 +1,7 @@
 <script setup>
 /* 免登临时只读分享访问页（/#/share/:shareToken · API_CONTRACT v2 §3.3）
    · 无需账号登录，通过 GET /api/share/{token} + WS /ws/share/{token} 实时查看单床数据
-   · 展示：心电波形、核心体征、端侧体位与微环境、双网/SDRAM 状态、实时事件流与双轨回放弹窗
+   · 展示：心电波形、核心体征、端侧体位与微环境、4G / SDRAM 状态、实时事件流与双轨回放弹窗
    · 严格只读：无任何控制按钮与确认按钮；链接失效/过期/吊销时展示友好提示页；PC 与手机均自适应 */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'

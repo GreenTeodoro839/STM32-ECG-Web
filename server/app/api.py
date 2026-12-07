@@ -37,7 +37,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .auth import (
     create_token,
@@ -170,6 +170,8 @@ class ChannelTestBody(BaseModel):
 
 
 class ConfigUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     thr_low: int | None = Field(default=None, ge=20, le=220)
     thr_high: int | None = Field(default=None, ge=30, le=250)
     notch_50hz: bool | None = None
@@ -178,7 +180,6 @@ class ConfigUpdateBody(BaseModel):
     temp_high: float | None = Field(default=None, ge=-20, le=60)
     temp_low: float | None = Field(default=None, ge=-20, le=60)
     humi_high: float | None = Field(default=None, ge=0, le=100)
-    net_policy: Literal["auto", "wifi_only", "4g_only"] | None = None
 
 
 class AckBody(BaseModel):
@@ -187,7 +188,7 @@ class AckBody(BaseModel):
 
 
 class CmdBody(BaseModel):
-    op: Literal["beep", "mute", "sos_ack", "set_dac", "set_net"]
+    op: Literal["beep", "mute", "sos_ack", "set_dac"]
     params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -1110,9 +1111,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 context["#TEMP#"] = str(snapshot["env"].get("temp_c") or "")
                 context["#HUMI#"] = str(snapshot["env"].get("humi_pct") or "")
                 context["#PRESSURE#"] = str(snapshot["env"].get("press_hpa") or "")
-                context["#NET#"] = (
-                    "WiFi" if snapshot["link"].get("net") == "wifi" else "4G"
-                )
         return await request.app.state.notifier.test_channel(
             channel, context, device_id=device_id
         )

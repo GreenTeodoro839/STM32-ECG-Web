@@ -220,7 +220,6 @@ def test_pong_echoes_sequence_and_tick():
     assert frame.tick_ms == 987654
     assert frame.flags == 0
     assert frame.payload == b""
-    assert frame.is_wifi is False
 
 
 def test_build_frame_rejects_oversized_payload():
@@ -237,9 +236,7 @@ def test_json_payload_rejects_non_finite_numbers():
         protocol.parse_json_payload(b"[1, 2, 3]")
 
 
-def test_ecg_flags_and_link_helpers():
-    assert protocol.link_flags("wifi") == protocol.FLAG_LINK_WIFI
-    assert protocol.link_flags("4g") == 0
+def test_ecg_flags():
     assert protocol.ECG_FLAG_MOTION == 0x10
     assert protocol.ECG_FLAG_SOS == 0x20
     assert protocol.ECG_FLAG_SDRAM_PENDING == 0x40

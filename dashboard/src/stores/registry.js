@@ -43,7 +43,6 @@ export function ensureLive(id) {
       beatCount: null,
       beatTick: 0, // 每次心搏 +1（驱动心搏图标律动）
       fs: 250,
-      net: 'wifi',
       blockAt: 0, // 最近一块的本地到达时间
       hrv: { sdnn: NaN, rmssd: NaN, meanRr: NaN, n: 0 },
       lost: 0, // 累计丢块

@@ -53,7 +53,7 @@ TYPE_NAMES: dict[int, str] = {
 VALID_TYPES = frozenset(TYPE_NAMES)
 
 # flag bits ----------------------------------------------------------------
-FLAG_LINK_WIFI = 0x01  # bit0: current tx link, 0 = 4G, 1 = WiFi
+CAPABILITIES = ("ecg", "imu", "env", "sos", "sdram", "4g", "cmd", "eeprom")
 
 # ecg_flags bits -----------------------------------------------------------
 ECG_FLAG_NO_HR = 0x01
@@ -119,10 +119,6 @@ class Frame:
     def json(self) -> dict[str, Any]:
         return parse_json_payload(self.payload)
 
-    @property
-    def is_wifi(self) -> bool:
-        return bool(self.flags & FLAG_LINK_WIFI)
-
 
 def build_frame(
     frame_type: int,
@@ -130,7 +126,7 @@ def build_frame(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     """Build a complete envelope (header + payload + CRC)."""
     if isinstance(payload, str):
@@ -165,7 +161,7 @@ def build_json_frame(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_frame(
         frame_type, build_json_payload(obj), seq=seq, tick_ms=tick_ms, flags=flags
@@ -418,7 +414,7 @@ def build_hello_ack(
     resume_block_seq: int = 0,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_json_frame(
         HELLO_ACK,
@@ -438,7 +434,7 @@ def build_pong(
     *,
     seq: int,
     tick_ms: int,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     # PONG echoes the PING seq and tick_ms exactly, with a zero-length payload.
     return build_frame(PONG, b"", seq=seq, tick_ms=tick_ms, flags=flags)
@@ -448,7 +444,7 @@ def build_ping(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_frame(PING, b"", seq=seq, tick_ms=tick_ms, flags=flags)
 
@@ -458,7 +454,7 @@ def build_telemetry(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_json_frame(
         TELEMETRY, obj, seq=seq, tick_ms=tick_ms, flags=flags
@@ -470,7 +466,7 @@ def build_event(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_json_frame(EVENT, obj, seq=seq, tick_ms=tick_ms, flags=flags)
 
@@ -481,7 +477,7 @@ def build_backfill_ack(
     ok: bool = True,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_json_frame(
         BACKFILL_ACK,
@@ -499,7 +495,7 @@ def build_cmd(
     *,
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     return build_json_frame(
         CMD,
@@ -519,7 +515,7 @@ def build_cmd_ack(
     message: str = "applied",
     seq: int = 0,
     tick_ms: int = 0,
-    flags: int = FLAG_LINK_WIFI,
+    flags: int = 0,
 ) -> bytes:
     body: dict[str, Any] = {"cmd_id": int(cmd_id), "ok": bool(ok)}
     if cfg_ver is not None:
@@ -535,7 +531,6 @@ def build_hello(
     device_id: str,
     token: str,
     boot_id: str,
-    net: str = "wifi",
     fs: int = 250,
     n: int = 50,
     fw: str = "2.0.0",
@@ -551,23 +546,17 @@ def build_hello(
             "id": device_id,
             "token": token,
             "boot_id": boot_id,
-            "net": net,
+            "net": "4g",
             "fs": fs,
             "n": n,
             "fw": fw,
             "cfg_ver": cfg_ver,
             "sdram_pending_blocks": sdram_pending_blocks,
-            "cap": capabilities
-            or ["ecg", "imu", "env", "sos", "sdram", "wifi", "4g", "cmd", "eeprom"],
+            "cap": list(CAPABILITIES) if capabilities is None else capabilities,
         },
         seq=seq,
         tick_ms=tick_ms,
-        flags=FLAG_LINK_WIFI if net == "wifi" else 0,
     )
-
-
-def link_flags(net: str | None) -> int:
-    return FLAG_LINK_WIFI if net == "wifi" else 0
 
 
 def parse_json_frame(

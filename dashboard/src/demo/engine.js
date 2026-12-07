@@ -8,7 +8,7 @@
    · api：虚拟 REST（/api/* 同名方法、同返回结构、同样的 401 鉴权语义）
    · 演练场景：心律（正常/过速/过缓/早搏/导联脱落/50 Hz 干扰）、
      安全（SOS 安抚闭环、跌倒双轨回放、体动伪影、症状打标、高温预警）、
-     通信与存储（WiFi→4G 切换、断网 20 s → SDRAM 补传 → 历史缺口填平）、
+     通信与存储（4G 断网 20 s → 重连 → SDRAM 补传 → 历史缺口填平）、
      远程下发闭环（≈80 ms RTT → 24C02 落盘 → synced）
    ========================================================================== */
 import { EcgSynth, genAccEnvelope, mulberry32, toAdc } from './synth'
@@ -27,11 +27,11 @@ const BEDS = {
   'ecg-04': ['04床 · 老年病房', '高龄 / 夜间谵妄风险'],
 }
 
-const CAPS = ['ecg', 'imu', 'env', 'sos', 'sdram', 'wifi', '4g', 'cmd', 'eeprom']
+const CAPS = ['ecg', 'imu', 'env', 'sos', 'sdram', '4g', 'cmd', 'eeprom']
 const SEV_BY_RANK = ['none', 'info', 'warn', 'high', 'critical']
 const SEV_RANK = { none: 0, info: 1, warn: 2, high: 3, critical: 4 }
 const WAVE_KINDS = new Set(['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'symptom'])
-const CFG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high', 'net_policy']
+const CFG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high']
 export const RHYTHM_MODES = {
   normal: '正常窦性心律',
   tachy: '心动过速',
@@ -56,7 +56,6 @@ function defaultCfg(over = {}) {
     temp_high: 32.0,
     temp_low: 14.0,
     humi_high: 80.0,
-    net_policy: 'auto',
     ...over,
   }
 }
@@ -172,7 +171,6 @@ export class DemoEngine {
             ? { thr_high: 130, cfg_ver: 2 }
             : { cfg_ver: 4 }
     const cfg = defaultCfg(cfgOver)
-    const net = id === 'ecg-03' ? '4g' : 'wifi'
     const posture = id === 'ecg-03' ? 'supine' : 'sitting'
     const hr = BASE_HR[id] ?? 72
     const now = Date.now()
@@ -217,14 +215,12 @@ export class DemoEngine {
       },
       luxDay: prof.luxDay,
       link: {
-        net,
-        wifi_rssi: net === 'wifi' ? -56 - i * 3 : -71,
-        csq: net === '4g' ? 22 : 24,
-        delay_ms: net === '4g' ? 186 : 84 + i * 6,
+        net: '4g',
+        csq: 25 - i * 2,
+        delay_ms: 156 + i * 10,
         loss_pct: 0,
         gaps: 0,
         last_frame_ms: Date.now(),
-        switch_count: net === '4g' ? 2 : i,
       },
       sdram: { pending_blocks: 0, syncing: false, sync_pct: 100.0, total: 0, synced: 0, startSec: 0 },
       sdramBlocks: [],
@@ -250,6 +246,7 @@ export class DemoEngine {
         },
       ],
       links: [],
+      nextBackfillBatchId: 40,
       hist: new HistStore(),
       secRing: new Map(),
       ring: [],
@@ -265,17 +262,6 @@ export class DemoEngine {
     for (const [id, d] of this.devices) {
       const res = genDay(d.hist, PROFILES[id], now)
       for (const e of res.episodes) pend.push({ t: e.startSec * 1000, fn: () => this._histEvent(d, e, res.outages) })
-      for (const o of res.outages) {
-        pend.push({
-          t: o.endSec * 1000 + 900,
-          fn: () =>
-            this._histEvent(
-              d,
-              { kind: 'net_switch', startSec: o.endSec, durSec: 1, outage: true },
-              res.outages,
-            ),
-        })
-      }
     }
     pend.sort((a, b) => a.t - b.t)
     for (const p of pend) p.fn()
@@ -322,7 +308,6 @@ export class DemoEngine {
       env_temp: ['warn', `环境温度 34.2 °C 超过上限 ${cfg.temp_high}，热应激体感 38.5 °C`],
       env_humi: ['warn', `环境湿度 86.0 %RH 超过上限 ${cfg.humi_high}`],
       env_pressure: ['warn', '1 小时气压下降 4.2 hPa，气压骤变'],
-      net_switch: ['info', 'WiFi → 4G：pong 超时自动切换（840 ms）'],
       local_mute: ['info', 'AP3216C 挥手本地静音'],
     }[kind] ?? ['info', '']
     const ev = this._mkEvent(d, kind, t0, {
@@ -350,7 +335,6 @@ export class DemoEngine {
     else if (kind === 'env_temp') ev.meta = { temp_c: 34.2, heat_index_c: 38.5 }
     else if (kind === 'env_humi') ev.meta = { humi_pct: 86.0 }
     else if (kind === 'env_pressure') ev.meta = { press_hpa: 1008.6, delta_1h_hpa: -4.2 }
-    else if (kind === 'net_switch') ev.meta = { from: 'wifi', to: '4g', reason: 'pong_timeout', switch_ms: 840 }
     else if (kind === 'local_mute') ev.meta = { source: 'ap3216c_wave' }
     if (hr != null) {
       ev.hr_trigger = Math.round(hr)
@@ -364,9 +348,6 @@ export class DemoEngine {
       ev.ack_note = kind === 'fall' ? '已到床旁查看，患者意识清楚' : kind === 'lead_off' ? '重新贴合电极片' : '已到床旁评估'
     }
     d.events.push(ev)
-    if (kind === 'net_switch') {
-      d.links.push({ t_ms: t0, type: 'net_switch', from: 'wifi', to: '4g', reason: 'pong_timeout', switch_ms: 840 })
-    }
   }
 
   _seedActive() {
@@ -743,14 +724,8 @@ export class DemoEngine {
     // 链路随机游走
     const L = d.link
     if (d.online) {
-      if (L.net === 'wifi') {
-        L.wifi_rssi = Math.round(clamp(L.wifi_rssi + (rand() - 0.5) * 1.6, -68, -44))
-        L.delay_ms = Math.round(clamp(L.delay_ms + (rand() - 0.5) * 6, 62, 118))
-        L.csq = Math.round(clamp(L.csq + (rand() - 0.5) * 1.2, 14, 30))
-      } else {
-        L.csq = Math.round(clamp(L.csq + (rand() - 0.5) * 1.4, 12, 30))
-        L.delay_ms = Math.round(clamp(L.delay_ms + (rand() - 0.5) * 24, 120, 330))
-      }
+      L.csq = Math.round(clamp(L.csq + (rand() - 0.5) * 1.4, 12, 30))
+      L.delay_ms = Math.round(clamp(L.delay_ms + (rand() - 0.5) * 24, 120, 330))
       L.loss_pct = r1(Math.max(0, L.loss_pct * 0.85 + (rand() < 0.012 ? 0.2 : 0)))
     }
     // 体位与运动
@@ -817,7 +792,6 @@ export class DemoEngine {
       press_hpa: r1(e.press_hpa),
       lux: Math.round(e.lux),
       env_level: e.env_level,
-      net: d.link.net,
       source: 'live',
     }
   }
@@ -1120,44 +1094,13 @@ export class DemoEngine {
     })
   }
 
-  _doSwitch(d, from, to, reason, ms) {
-    d.link.net = to
-    d.link.switch_count++
-    d.link.delay_ms = to === '4g' ? 150 + Math.round(Math.random() * 80) : 70 + Math.round(Math.random() * 30)
-    this._instant(
-      d,
-      'net_switch',
-      'info',
-      to === '4g' ? `WiFi 链路异常，已自动切换至 4G（${ms} ms）` : `WiFi 恢复稳定，已平滑回切（${ms} ms）`,
-      { from, to, reason, switch_ms: ms },
-      Date.now(),
-      800,
-    )
-    d.links.unshift({ t_ms: Date.now(), type: 'net_switch', from, to, reason, switch_ms: ms })
-  }
-
-  switchNet(id, to = null) {
-    const d = this.dev(id)
-    const policy = d.cfg.reported.net_policy
-    const from = d.link.net
-    const next = to ?? (from === 'wifi' ? '4g' : 'wifi')
-    if ((next === '4g' && policy === 'wifi_only') || (next === 'wifi' && policy === '4g_only')) {
-      throw new ApiError(`当前双网策略为 ${policy}，不允许切换到 ${next}`, { status: 400 })
-    }
-    if (next === from || !d.online) return null
-    const ms = Math.round(620 + Math.random() * 900)
-    this._doSwitch(d, from, next, next === '4g' ? 'pong_timeout' : 'wifi_recovered', ms)
-    this._log(id, `WiFi → 4G 自动切换（${ms} ms）：同 boot_id 热切换，会话时间轴与活跃告警保留`)
-    return next
-  }
-
   outage(id, sec = 20) {
     const d = this.dev(id)
     if (!d.online) return false
     d.online = false
     const now = Date.now()
     d.outage = { startMs: now, endMs: now + sec * 1000 }
-    this._log(id, `模拟断网 ${sec}s：实时流中断，ADC 250 Hz 持续写入 SDRAM 环形队列，L610 4G 建连中…`)
+    this._log(id, `模拟 4G 断网 ${sec}s：实时流中断，ADC 250 Hz 持续写入 SDRAM 环形队列`)
     this._later(3200, () => {
       if (d.online) return
       this._emitDev(d.id, { type: 'telemetry', device: this._buildSnap(d) })
@@ -1172,9 +1115,9 @@ export class DemoEngine {
     const total = d.sdramBlocks.length
     const startSec = Math.floor(d.outage.startMs / 1000)
     d.outage = null
-    if (d.cfg.reported.net_policy !== 'wifi_only' && d.link.net === 'wifi') this._doSwitch(d, 'wifi', '4g', 'pong_timeout', 840)
     d.snap = this._buildSnap(d)
     this._emitDev(d.id, { type: 'telemetry', device: d.snap })
+    this._log(d.id, '4G 已重连，会话继续')
     this._startBackfill(d, total, startSec)
     if (d.cfg.sync_state === 'offline') this._later(600, () => this._autoSync(d))
   }
@@ -1214,7 +1157,7 @@ export class DemoEngine {
         d.links.unshift({
           t_ms: Date.now(),
           type: 'sdram_backfill',
-          batch_id: 40 + d.link.switch_count,
+          batch_id: d.nextBackfillBatchId++,
           blocks: s.total,
           from_ms: s.startSec * 1000,
           to_ms: msg.filled_to_ms,
@@ -1240,7 +1183,7 @@ export class DemoEngine {
 
   /* ------------------------------------------------------------ 连环演练 */
 
-  /** 一键连环演练：症状打标 → 心动过速 → 体动伪影 → 跌倒 → WiFi→4G → 断网/补传（约 80 s） */
+  /** 一键连环演练：症状打标 → 心动过速 → 体动伪影 → 跌倒 → 4G 断网/补传（约 80 s） */
   tour(id) {
     const d = this.dev(id)
     if (d.tour) return false
@@ -1250,8 +1193,7 @@ export class DemoEngine {
       [15000, () => this.triggerArtifact(id, 8), '体动伪影干扰 8 s'],
       [25000, () => this.setRhythm(id, 'normal'), '心律恢复正常，高危报警解除'],
       [27500, () => this.triggerFall(id), '跌倒事件 → 在事件流中打开双轨回放'],
-      [41000, () => this.switchNet(id), 'WiFi → 4G 自动切换'],
-      [46000, () => this.outage(id, 20), '断网 20 s → SDRAM 缓存 → 重连补传'],
+      [46000, () => this.outage(id, 20), '4G 断网 20 s → SDRAM 缓存 → 重连补传'],
       [80000, () => this._log(id, '【演练】连环演练结束：可手动触发 SOS 体验「确认并安抚」闭环')],
     ]
     d.tour = steps.map(([ms, fn, text]) =>
@@ -1318,16 +1260,6 @@ export class DemoEngine {
         d.synth._dacInit = false
         message = p.enabled ? 'dac self-test on' : 'adc live'
         break
-      case 'set_net': {
-        const policy = NET_POLICIES.includes(p.policy) ? p.policy : 'auto'
-        d.cfg.reported.net_policy = policy
-        d.cfg.desired.net_policy = policy
-        message = `net_policy=${policy}`
-        if (d.online && ((policy === 'wifi_only' && d.link.net === '4g') || (policy === '4g_only' && d.link.net === 'wifi'))) {
-          this._doSwitch(d, d.link.net, policy === 'wifi_only' ? 'wifi' : '4g', 'policy', 920)
-        }
-        break
-      }
       case 'sos_ack':
         d.sos_active = false
         message = 'sos acked, buzzer off'
@@ -1395,7 +1327,6 @@ export class DemoEngine {
     if (!(desired.temp_low < desired.temp_high)) throw new ApiError('参数校验失败：温度下限必须小于上限', { status: 422 })
     if (![250, 500].includes(Number(desired.fs))) throw new ApiError('参数校验失败：fs 仅支持 250 / 500', { status: 422 })
     if (!['low', 'medium', 'high'].includes(desired.fall_sens)) throw new ApiError('参数校验失败：fall_sens 非法', { status: 422 })
-    if (!NET_POLICIES.includes(desired.net_policy)) throw new ApiError('参数校验失败：net_policy 非法', { status: 422 })
     desired.cfg_ver = (sh.desired.cfg_ver ?? 0) + 1
     sh.desired = desired
     let cmd = null
@@ -1550,7 +1481,6 @@ export class DemoEngine {
       sos: d.sos_active,
       fall: d.active.has('fall'),
       artifact: d.sig.artifact,
-      net: d.link.net,
       syncing: d.sdram.syncing,
       sync_pct: d.sdram.sync_pct,
       // 断网期间设备无法上报，此处给出仿真真值（已写入 SDRAM 的块数）供演练日志展示
@@ -1560,8 +1490,6 @@ export class DemoEngine {
     }
   }
 }
-
-const NET_POLICIES = ['auto', 'wifi_only', '4g_only']
 
 /* ------------------------------------------------------------------ 虚拟 REST */
 

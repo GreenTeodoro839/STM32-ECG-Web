@@ -71,13 +71,8 @@ export function fmtKb(kb, empty = '--') {
   return kb >= 1024 ? `${(kb / 1024).toFixed(kb >= 10240 ? 0 : 1)} MB` : `${Math.round(kb)} KB`
 }
 
-/** WiFi RSSI(dBm, 负值) → 0..4 格 */
-export function rssiBars(rssi) {
-  if (!isNum(rssi) || rssi >= 0) return 0
-  if (rssi >= -57) return 4
-  if (rssi >= -67) return 3
-  if (rssi >= -77) return 2
-  return 1
+export function fmtCsq(csq) {
+  return isNum(csq) && csq >= 0 && csq <= 31 ? String(csq) : '--'
 }
 
 /** 4G CSQ(0..31) → 0..4 格 */
@@ -130,7 +125,6 @@ export const KIND_LABEL = {
   env_temp: '环境温度异常',
   env_humi: '环境湿度异常',
   env_pressure: '气压骤变预警',
-  net_switch: '双网链路切换',
   local_mute: '本地静音操作',
   rule: '自定义规则告警',
 }
@@ -152,11 +146,6 @@ export const SOURCE_TONE = { edge: 'muted', cloud: 'info', backfill: 'cyan', rul
 export const SYNC_LABEL = { synced: '已落盘同步', pending: '下发待确认', offline: '设备离线待同步' }
 export const SYNC_TONE = { synced: 'good', pending: 'warn', offline: 'muted' }
 
-export const NET_POLICY = {
-  auto: { label: '自动切换', hint: 'WiFi 优先，断链自动切 4G' },
-  wifi_only: { label: '仅 WiFi', hint: '不启用 4G 备份链路' },
-  '4g_only': { label: '仅 4G', hint: '关闭 WiFi，使用蜂窝链路' },
-}
 export const FALL_SENS = { low: '低灵敏', medium: '中等', high: '高灵敏' }
 export const LIGHT_STATE = { day: '白天', dim: '昏暗', night: '夜间' }
 export const PRESS_TREND = { rising: '上升', stable: '平稳', falling: '下降' }
@@ -174,7 +163,6 @@ const GROUP_OF = {
   env_temp: ['env'],
   env_humi: ['env'],
   env_pressure: ['env'],
-  net_switch: ['system'],
   local_mute: ['system'],
 }
 export const eventGroups = (kind) => GROUP_OF[kind] ?? ['system']

@@ -25,13 +25,12 @@ export class HistStore {
     this.press = new Float32Array(cap)
     this.lux = new Float32Array(cap)
     this.env = new Uint8Array(cap)
-    this.net = new Uint8Array(cap)
     this.src = new Uint8Array(cap)
     this.count = 0
   }
 
   /**
-   * @param r {hr, rr_ms, sqi, rhythm_code, posture, motion_score, temp_c, humi_pct, press_hpa, lux, env_level, net, source}
+   * @param r {hr, rr_ms, sqi, rhythm_code, posture, motion_score, temp_c, humi_pct, press_hpa, lux, env_level, source}
    */
   put(sec, r) {
     const i = ((sec % this.cap) + this.cap) % this.cap
@@ -48,7 +47,6 @@ export class HistStore {
     this.press[i] = r.press_hpa ?? 0
     this.lux[i] = r.lux ?? 0
     this.env[i] = ENV_IDX[r.env_level] ?? 0
-    this.net[i] = r.net === '4g' ? 1 : 0
     this.src[i] = r.source === 'backfill' ? 1 : 0
   }
 
@@ -73,7 +71,7 @@ export class HistStore {
       press_hpa: Math.round(this.press[i] * 10) / 10,
       lux: Math.round(this.lux[i]),
       env_level: ENVS[this.env[i]],
-      net: this.net[i] ? '4g' : 'wifi',
+      net: '4g',
       source: this.src[i] ? 'backfill' : 'live',
     }
   }
@@ -107,7 +105,6 @@ export const PROFILES = {
     humiBase: 52.3,
     pressBase: 1013.2,
     luxDay: 320,
-    g4gSinceMin: 0,
     episodes: [
       { kind: 'tachy', agoMin: 186, durSec: 240, hr: 134, ackLat: 21, ackBy: '值班护士' },
       { kind: 'symptom', agoMin: 312, durSec: 2, ackLat: 48, ackBy: '值班护士' },
@@ -127,7 +124,6 @@ export const PROFILES = {
     humiBase: 55.1,
     pressBase: 1011.8,
     luxDay: 180,
-    g4gSinceMin: 0,
     episodes: [
       { kind: 'brady', agoMin: 538, durSec: 620, ackLat: 36, ackBy: '值班护士' },
       { kind: 'brady', agoMin: 261, durSec: 380, ackLat: 52, ackBy: '值班护士' },
@@ -143,7 +139,6 @@ export const PROFILES = {
     humiBase: 49.6,
     pressBase: 1014.6,
     luxDay: 410,
-    g4gSinceMin: 52,
     episodes: [
       { kind: 'fall', agoMin: 126, durSec: 190, ackLat: 38, ackBy: '值班护士' },
       { kind: 'env_temp', agoMin: 305, durSec: 1500, ackLat: 84, ackBy: '护工张敏' },
@@ -159,12 +154,10 @@ export const PROFILES = {
     humiBase: 53.4,
     pressBase: 1012.4,
     luxDay: 60,
-    g4gSinceMin: 0,
     episodes: [
       { kind: 'lead_off', agoMin: 78, durSec: 720, ackLat: 110, ackBy: '夜班护士' },
       { kind: 'lead_off', agoMin: 604, durSec: 540, ackLat: 63, ackBy: '夜班护士' },
       { kind: 'local_mute', agoMin: 40, durSec: 1 },
-      { kind: 'net_switch', agoMin: 333, durSec: 1 },
     ],
     outages: [{ agoMin: 205, durSec: 22 }],
   },
@@ -245,7 +238,6 @@ export function genDay(store, prof, nowMs) {
     if (rhythm === 5) hr = 0
 
     const src = outs.some((o) => s >= o.startSec && s < o.endSec) ? 'backfill' : 'live'
-    const net = prof.g4gSinceMin > 0 && nowSec - s < prof.g4gSinceMin * 60 ? '4g' : 'wifi'
     store.put(s, {
       hr,
       rr_ms: hr > 0 ? 60000 / hr : 0,
@@ -258,7 +250,6 @@ export function genDay(store, prof, nowMs) {
       press_hpa: press,
       lux,
       env_level: env,
-      net,
       source: src,
     })
   }

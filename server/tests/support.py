@@ -127,7 +127,7 @@ class TcpDevice:
         self.skipped: list[protocol.Frame] = []
         self.seq = 0
         self.tick_ms = 0
-        self.flags = protocol.FLAG_LINK_WIFI
+        self.flags = 0
 
     @classmethod
     async def connect(cls, host: str, port: int, timeout: float = 3.0) -> "TcpDevice":
@@ -169,7 +169,7 @@ class TcpDevice:
         token: str = "token-1",
         *,
         boot_id: str = "boot-A",
-        net: str = "wifi",
+        net: str = "4g",
         cfg_ver: int = 1,
         tick_ms: int = 1000,
         fs: int = 250,
@@ -177,7 +177,6 @@ class TcpDevice:
         pending: int = 0,
         capabilities: list[str] | None = None,
     ) -> protocol.Frame:
-        self.flags = protocol.FLAG_LINK_WIFI if net == "wifi" else 0
         self.tick_ms = int(tick_ms)
         await self.send_json(
             protocol.HELLO,
@@ -191,8 +190,7 @@ class TcpDevice:
                 "fw": "2.0.0",
                 "cfg_ver": cfg_ver,
                 "sdram_pending_blocks": pending,
-                "cap": capabilities
-                or ["ecg", "imu", "env", "sos", "sdram", "wifi", "4g", "cmd", "eeprom"],
+                "cap": list(protocol.CAPABILITIES) if capabilities is None else capabilities,
             },
             tick_ms=tick_ms,
         )

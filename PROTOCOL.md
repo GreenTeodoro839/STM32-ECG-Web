@@ -1,7 +1,7 @@
 # ECG-IoT 设备端与云端通信协议规范（PROTOCOL v1）
 
 > 适用对象：STM32F429IGT6 固件开发、云端 TCP 网关、模拟设备联调。  
-> 核心架构：**端侧边缘智能 + 双链路自动容灾（HC-25 WiFi / L610 4G）+ 32 MB SDRAM 断网续传 + 24C02 配置影子**。
+> 核心架构：**端侧边缘智能 + L610 4G 蜂窝链路 + 32 MB SDRAM 断网续传 + 24C02 配置影子**。
 
 ---
 
@@ -9,9 +9,8 @@
 
 | 模块 | 接口 / 引脚 | 作用 |
 |---|---|---|
-| 主控 | STM32F429IGT6（180 MHz, FPU, DSP） | 本地滤波、R 波/心律初筛、姿态/跌倒解算、环境评估、链路切换 |
-| 主链路 WiFi | 板载 **HC-25**（`UART7`: `PF7` TX / `PF6` RX + `WIFI_EN`） | TCP 串口透传模式，低延迟优先通道 |
-| 备链路 4G | 广和通 **L610**（`USART1`: `PA9` TX / `PA10` RX） | `AT+MIPOPEN` + `AT+MIPSEND` 原始二进制发送，`AT+GTSET="IPRFMT",0` 接收下行 |
+| 主控 | STM32F429IGT6（180 MHz, FPU, DSP） | 本地滤波、R 波/心律初筛、姿态/跌倒解算、环境评估、4G 连接管理 |
+| 4G 链路 | 广和通 **L610**（`USART1`: `PA9` TX / `PA10` RX） | `AT+MIPOPEN` + `AT+MIPSEND` 原始二进制发送，`AT+GTSET="IPRFMT",0` 接收下行 |
 | 断网缓存 | 板载 **W9825G6KH-6 32 MB SDRAM**（FMC） | 环形块缓存，250 Hz × 2 B = 500 B/s 可存约 18 小时波形 |
 | 参数落盘 | 板载 **24C02 EEPROM**（`I2C2`） | 掉电持久化服务端下发的配置及 `cfg_ver`（带 CRC 校验） |
 | 传感器（端侧处理） | `MPU6050`（6轴IMU）、`AHT10`（温湿度）、`BMP280`（气压）、`AP3216C`（光照/接近） | **严禁上传原始寄存器 Raw Data**，全部在 STM32 本地解算后上报物理量与语义结论 |
@@ -19,7 +18,7 @@
 
 ### 传输规则
 - 云端 TCP 网关监听 `0.0.0.0:9000`（公网地址见部署配置）。
-- **HC-25 与 L610 使用完全相同的二进制帧协议**，STM32 上层无需区分底层通道。
+- L610 使用 TCP 传输本协议的二进制帧。
 - 所有多字节数值字段一律使用 **小端序（Little-Endian）**。
 - UTF-8 编码用于所有 JSON 负载。
 
@@ -45,7 +44,7 @@ typedef struct {
     uint8_t  magic[2];   // 固定 0xAA, 0x55
     uint8_t  ver;        // 固定 1
     uint8_t  type;       // 帧类型，见第 3 节
-    uint8_t  flags;      // 封装标志位：bit0: 当前发送链路 (0=4G, 1=WiFi)；其余保留置 0
+    uint8_t  flags;      // 保留标志位，固定为 0
     uint16_t len;        // payload 字节长度（0..4096）
     uint32_t seq;        // 传输层帧序号（每次开机从 0 单调递增）
     uint32_t tick_ms;    // 组帧时刻的 HAL_GetTick()（ms）
@@ -68,16 +67,16 @@ typedef struct {
 
 | Type | 名称 | 方向 | 负载格式 | 频率 | 说明 |
 |---|---|---|---|---|---|
-| `0x01` | `HELLO` | 设备 → 云 | UTF-8 JSON | 每次建连/切网 | 设备鉴权、能力声明、上报 `boot_id` 与当前 `cfg_ver` |
+| `0x01` | `HELLO` | 设备 → 云 | UTF-8 JSON | 每次建连或重连 | 设备鉴权、能力声明、上报 `boot_id` 与当前 `cfg_ver` |
 | `0x81` | `HELLO_ACK` | 云 → 设备 | UTF-8 JSON | 响应 HELLO | 鉴权结果、服务器校时时间戳、云端最新 `cfg_ver` |
-| `0x02` | `PING` | 设备 → 云 | 0 字节 | 每 2 s（空闲或周期） | 应用层保活与链路健康检测（HC-25 切网核心依据） |
+| `0x02` | `PING` | 设备 → 云 | 0 字节 | 每 2 s（空闲或周期） | 应用层保活与链路健康检测 |
 | `0x82` | `PONG` | 云 → 设备 | 0 字节 | 立即回复 PING | 回显同 `seq` 与 `tick_ms`，设备据此计算 RTT 与断网超时 |
 | `0x10` | `ECG_LIVE` | 设备 → 云 | 二进制 | 每 200 ms（5 帧/s） | 实时心电波形 + 端侧 HR/RR/SQI/心律码/标志位 |
 | `0x11` | `ECG_BACKFILL` | 设备 → 云 | 二进制 | 断网恢复后空闲穿插 | SDRAM 缓存的历史心电块，含原始 `orig_tick_ms` 与剩余块数 |
 | `0x91` | `BACKFILL_ACK` | 云 → 设备 | UTF-8 JSON | 响应 BACKFILL | 确认 `batch_id` 已持久化入库，设备收到后推进 SDRAM 读指针 |
 | `0x12` | `TELEMETRY` | 设备 → 云 | UTF-8 JSON | 每 1 s | 端侧解算后的姿态、体动、温湿度、气压、光照、链路与 SDRAM 水位 |
-| `0x13` | `EVENT` | 设备 → 云 | UTF-8 JSON | 边沿/状态变化触发 | 端侧识别的告警与事件（SOS/跌倒/心律/症状/环境/切网/挥手静音） |
-| `0x83` | `CMD` | 云 → 设备 | UTF-8 JSON | 按需下发 | 远程配置下发、SOS 确认安抚、远程蜂鸣/静音、切网策略、DAC 自测 |
+| `0x13` | `EVENT` | 设备 → 云 | UTF-8 JSON | 边沿/状态变化触发 | 端侧识别的告警与事件（SOS/跌倒/心律/症状/环境/挥手静音） |
+| `0x83` | `CMD` | 云 → 设备 | UTF-8 JSON | 按需下发 | 远程配置下发、SOS 确认安抚、远程蜂鸣/静音、DAC 自测 |
 | `0x03` | `CMD_ACK` | 设备 → 云 | UTF-8 JSON | 响应 CMD | 执行结果、最新 `cfg_ver`、是否已写入 24C02 EEPROM |
 
 ---
@@ -94,17 +93,18 @@ typedef struct {
   "id": "ecg-01",
   "token": "device-secret-token",
   "boot_id": "boot-a3f19c02",
-  "net": "wifi",
+  "net": "4g",
   "fs": 250,
   "n": 50,
   "fw": "2.0.0",
   "cfg_ver": 1,
   "sdram_pending_blocks": 0,
-  "cap": ["ecg", "imu", "env", "sos", "sdram", "wifi", "4g", "cmd", "eeprom"]
+  "cap": ["ecg", "imu", "env", "sos", "sdram", "4g", "cmd", "eeprom"]
 }
 ```
-- `boot_id`：STM32 每次上电生成一次（如基于芯片 UID + 硬件 RNG/启动计数），只要未重启，WiFi/4G 切换或断网重连均保持不变。
-- 云端发现 `boot_id` 未变时，**保留原有会话时间轴与活跃告警状态，实现无感切网**；若 `boot_id` 改变则按新开机重置会话。
+- `net` 可省略，提供时必须为 `"4g"`。
+- `boot_id`：STM32 每次上电生成一次（如基于芯片 UID + 硬件 RNG/启动计数），只要未重启，4G 断网重连均保持不变。
+- 云端发现 `boot_id` 未变时，**保留原有会话时间轴与活跃告警状态，接续监护**；若 `boot_id` 改变则按新开机重置会话。
 
 **HELLO_ACK JSON：**
 ```json
@@ -205,8 +205,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
   "light_state": "day",
   "env_level": "comfort",
   "heat_index_c": 24.8,
-  "net": "wifi",
-  "wifi_rssi": -56,
+  "net": "4g",
   "csq": 24,
   "sdram_used_kb": 128,
   "sdram_total_kb": 32768,
@@ -221,7 +220,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 - `press_trend`: `"stable" | "falling" | "rising"`（基于端侧 1 小时滑动窗口变化率）
 - `light_state`: `"day" | "dim" | "night"`
 - `env_level`: `"comfort" | "warn" | "danger"`
-- `net`: `"wifi" | "4g"`
+- `csq`: 4G 信号质量，0–31，未知时上报 99 或省略。
 
 ---
 
@@ -261,11 +260,10 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 | `env_temp` | `warn` / `high` | 温度超限或热应激预警 | `{"temp_c": 34.2, "heat_index_c": 38.5}` |
 | `env_humi` | `warn` | 湿度超限 | `{"humi_pct": 86.0}` |
 | `env_pressure` | `info` / `warn` | 气压骤变预警 | `{"press_hpa": 996.5, "delta_1h_hpa": -4.2}` |
-| `net_switch` | `info` | WiFi/4G 自动切换完成 | `{"from": "wifi", "to": "4g", "reason": "pong_timeout", "switch_ms": 840}` |
 | `local_mute` | `info` | AP3216C 挥手或按键本地静音 | `{"source": "ap3216c_wave"}` |
 
 - `state`: `"on"`（事件开始 / 瞬时事件）、`"off"`（持续性事件解除）。
-- 云端对瞬时事件（如 `symptom`, `net_switch`, `local_mute`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。
+- 云端对瞬时事件（如 `symptom`, `local_mute`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。
 
 ---
 
@@ -285,8 +283,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
     "fall_sens": "medium",
     "temp_high": 32.0,
     "temp_low": 14.0,
-    "humi_high": 80.0,
-    "net_policy": "auto"
+    "humi_high": 80.0
   }
 }
 ```
@@ -294,12 +291,10 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 支持的所有 `op`：
 1. `set_cfg`：下发全量设备配置，STM32 校验后立即生效并写入 **24C02 EEPROM**。
    - `fall_sens`: `"low" | "medium" | "high"`
-   - `net_policy`: `"auto" | "wifi_only" | "4g_only"`
 2. `sos_ack`：`{"ack_by": "值班护士", "note": "医护已响应"}` → 设备停止 SOS 蜂鸣长鸣，LED 切换安抚态，LCD 显示确认提示。
 3. `beep`：`{"pattern": "page" | "alert" | "short", "duration_ms": 1000, "tts": "请按时服药"}` → 触发板载蜂鸣器（及可选 L610 `AT+GTTS` 语音）。
 4. `mute`：`{"duration_s": 60}` → 远程静音设备本地报警。
 5. `set_dac`：`{"enabled": true | false}` → 切换 DAC 自测心电 / 真实 ADC 采集。
-6. `set_net`：`{"policy": "auto" | "wifi_only" | "4g_only"}` → 立即调整双网切换策略。
 
 **CMD_ACK JSON（设备 → 云）：**
 ```json
@@ -314,23 +309,18 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 
 ---
 
-## 5. 双链路切换与 SDRAM 续传推荐时序
+## 5. 4G 重连与 SDRAM 续传
 
 ```text
-[正常态 WiFi]  --每2s发PING--> 云端 <--回PONG(RTT<100ms)--
+[4G 在线]  --每 2 s 发送 PING--> 云端 <--回复 PONG--
      │
-     ├─ 连续 3 s 未收到 PONG（或 HC-25 断连）
+     ├─ TCP 断开或 PONG 持续超时
      ▼
-[断网缓冲态]   ADC 250 Hz 持续写入 SDRAM 环形队列（block_seq 连续递增，一帧不丢）
-     │         同时触发 L610 4G 建连（若 net_policy != wifi_only）
+[断网缓存]  ADC 持续写入 SDRAM 环形队列，block_seq 连续递增
+     │      L610 重新建立 4G TCP 连接
      ▼
-[4G 建连成功]  发送 HELLO(同 boot_id, net="4g", sdram_pending_blocks=N)
-     │         收到 HELLO_ACK(server_ts_ms, cfg_ver)
-     ├─ 上报 EVENT(net_switch: wifi -> 4g, switch_ms)
-     ├─ 立即恢复 ECG_LIVE 实时流（高优先级，5 帧/s）
-     └─ 利用空闲发送窗穿插 ECG_BACKFILL（低优先级，2~4 块/s，等 BACKFILL_ACK 再出队）
-     │
-     ├─ 后台检测 HC-25 WiFi 恢复且连续稳定 ≥ 10 s（防乒乓）
-     ▼
-[平滑回切 WiFi] HC-25 建连发送 HELLO(同 boot_id, net="wifi") → 云端热切换主连接 → 断开 4G TCP
+[重连成功]  发送 HELLO（同 boot_id，sdram_pending_blocks=N）
+     │      收到 HELLO_ACK
+     ├─ 优先恢复 ECG_LIVE
+     └─ 在空闲发送窗穿插 ECG_BACKFILL，收到 BACKFILL_ACK 后出队
 ```

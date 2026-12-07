@@ -54,7 +54,6 @@ NOTIFY_TOKENS: list[dict[str, str]] = [
     {"tag": "#TEMP#", "label": "环境温度 °C"},
     {"tag": "#HUMI#", "label": "环境湿度 %"},
     {"tag": "#PRESSURE#", "label": "气压 hPa"},
-    {"tag": "#NET#", "label": "当前链路 WiFi / 4G"},
 ]
 
 #: 7 channel presets returned by ``GET /api/notify-presets``.
@@ -235,7 +234,6 @@ def build_test_context(
         "#TEMP#": "24.6",
         "#HUMI#": "52.0",
         "#PRESSURE#": "1013.2",
-        "#NET#": "WiFi",
     }
     return values
 

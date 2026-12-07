@@ -232,7 +232,6 @@ class Store:
                 desired_json TEXT,
                 reported_json TEXT,
                 last_seen_ms BIGINT NOT NULL DEFAULT 0,
-                last_net VARCHAR(8),
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
             ){self._suffix}
@@ -318,10 +317,6 @@ class Store:
                 device_id VARCHAR(64) NOT NULL,
                 ts_ms BIGINT NOT NULL,
                 event_type VARCHAR(24) NOT NULL,
-                net VARCHAR(8),
-                from_net VARCHAR(8),
-                to_net VARCHAR(8),
-                reason VARCHAR(64),
                 batch_id BIGINT,
                 blocks INTEGER,
                 pending_blocks INTEGER,
@@ -598,7 +593,6 @@ class Store:
             "desired_json",
             "reported_json",
             "last_seen_ms",
-            "last_net",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if "capabilities" in fields:
@@ -621,7 +615,6 @@ class Store:
         fs: int | None,
         n: int | None,
         capabilities: list[str] | None,
-        net: str | None,
         last_seen_ms: int,
     ) -> None:
         fields: dict[str, Any] = {
@@ -629,18 +622,14 @@ class Store:
             "fw": fw,
             "fs": fs,
             "n": n,
-            "last_net": net,
             "last_seen_ms": last_seen_ms,
         }
         if capabilities is not None:
             fields["capabilities"] = capabilities
         self.update_device_fields(device_id, **fields)
 
-    def touch_device(self, device_id: str, last_seen_ms: int, net: str | None = None) -> None:
-        fields: dict[str, Any] = {"last_seen_ms": last_seen_ms}
-        if net is not None:
-            fields["last_net"] = net
-        self.update_device_fields(device_id, **fields)
+    def touch_device(self, device_id: str, last_seen_ms: int) -> None:
+        self.update_device_fields(device_id, last_seen_ms=last_seen_ms)
 
     def set_device_names(
         self, device_id: str, bed_name: str | None, patient_note: str | None
@@ -976,10 +965,6 @@ class Store:
         *,
         ts_ms: int,
         event: str,
-        net: str | None = None,
-        from_net: str | None = None,
-        to_net: str | None = None,
-        reason: str | None = None,
         batch_id: int | None = None,
         blocks: int | None = None,
         pending_blocks: int | None = None,
@@ -988,18 +973,14 @@ class Store:
         return self._execute(
             """
             INSERT INTO link_logs
-                (device_id, ts_ms, event_type, net, from_net, to_net, reason,
-                 batch_id, blocks, pending_blocks, detail_json, created_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (device_id, ts_ms, event_type, batch_id, blocks, pending_blocks,
+                 detail_json, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 device_id,
                 int(ts_ms),
                 event,
-                net,
-                from_net,
-                to_net,
-                reason,
                 batch_id,
                 blocks,
                 pending_blocks,
@@ -1008,20 +989,11 @@ class Store:
             ),
         )
 
-    def update_link_log(self, log_id: int, **fields: Any) -> None:
-        allowed = {"reason", "from_net", "to_net", "net", "detail_json", "blocks", "pending_blocks"}
-        updates = {k: v for k, v in fields.items() if k in allowed}
-        if not updates:
-            return
-        assignments = ", ".join(f"{key} = ?" for key in updates)
-        params = list(updates.values()) + [int(log_id)]
-        self._execute(f"UPDATE link_logs SET {assignments} WHERE id = ?", params)
-
     def list_link_logs(self, device_id: str, limit: int = 50) -> list[dict[str, Any]]:
         return self._query(
             """
-            SELECT id, device_id, ts_ms, event_type AS event, net, from_net, to_net,
-                   reason, batch_id, blocks, pending_blocks, detail_json
+            SELECT id, device_id, ts_ms, event_type AS event, batch_id, blocks,
+                   pending_blocks, detail_json
             FROM link_logs
             WHERE device_id = ?
             ORDER BY id DESC

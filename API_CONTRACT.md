@@ -1,7 +1,7 @@
 # ECG-IoT 前后端接口与系统契约（API_CONTRACT v2）
 
 > 本文档是 **后端（`Web/server`）** 与 **前端（`Web/dashboard`）** 的唯一对齐契约。  
-> 设备端二进制协议见同目录 [PROTOCOL.md](./PROTOCOL.md)（保持不变）。
+> L610 4G 接入和设备端二进制协议见 [PROTOCOL.md](./PROTOCOL.md)。
 
 ---
 
@@ -173,7 +173,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 - `logic`: `"AND"`（全部满足） | `"OR"`（任一满足）
 - 支持的 `metric`：
   - 数值型：`hr`, `rr_ms`, `sqi`, `motion_score`, `tilt_deg`, `temp_c`, `humi_pct`, `press_hpa`, `lux`, `offline_s`（运算符 `>`, `>=`, `<`, `<=`, `==`, `!=`）
-  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `net`（`wifi`/`4g`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`/`net_switch`；运算符 `==`, `!=`, `in`）
+  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`/`local_mute`），运算符为 `==`、`!=`、`in`。
 - **评估机制**：
   - 实时流与 1 Hz tick 持续评估所有已启用规则；
   - `conditions` 持续满足 `duration_s` 秒（事件型 `event_kind` 当次即匹配）且距上次触发超过 `cooldown_s` 秒时，触发规则：
@@ -230,8 +230,8 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 | `#RULE_NAME#` | 规则名称 | `#TEMP#` | 环境温度 °C |
 | `#SEVERITY#` | 严重级别 | `#HUMI#` | 环境湿度 % |
 | `#KIND#` | 事件类型 | `#PRESSURE#` | 气压 hPa |
-| `#STATE#` | `触发` 或 `恢复` | `#NET#` | 当前链路 `WiFi` / `4G` |
-| `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` | `#TIMESTAMP#` | Unix 毫秒时间戳 |
+| `#STATE#` | `触发` 或 `恢复` | `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` |
+| `#TIMESTAMP#` | Unix 毫秒时间戳 | | |
 
 ### 5.3 通知通道接口
 | 方法 | 路径 | 权限 | 说明 |
@@ -246,7 +246,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 ---
 
-## 6. 原有监护核心接口（延续 v1 结构，仅补充权限要求）
+## 6. 监护核心接口
 
 - `GET /api/health`（公开）：`{"ok": true, "ts_ms": ..., "devices_online": n, "devices_total": m}`
 - `GET /api/devices/{id}/vitals`（`viewer+`）
@@ -263,6 +263,35 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 - `WS /ws/devices/{id}?token=<jwt>`（`viewer+`；消息体延续 `snapshot/ecg/telemetry/event/backfill_progress/cmd_update/config_shadow`）
 - `WS /ws/ward?token=<jwt>`（登录，仅推送当前用户有权限的床位；消息体延续 `ward_snapshot/ward_ecg/ward_telemetry/ward_event`）
 
-> `DeviceSnapshot` 在原有字段基础上新增两个字段：
-> - `"my_role": "owner" | "manager" | "viewer" | "share"`
-> - `"owner_username": "alice"`
+### 6.1 4G 快照与历史时序
+
+`DeviceSnapshot` 包含 `my_role`（`owner`、`manager`、`viewer` 或 `share`）和 `owner_username`。
+设备离线时，已连接的浏览器仍可通过 WebSocket 收到 `online: false` 的设备快照。单床和分享流使用 `telemetry.device`，中央站使用 `ward_telemetry.devices`。
+
+| `DeviceSnapshot.link` 字段 | 类型 | 说明 |
+|---|---|---|
+| `net` | 字符串 | 固定为 `"4g"` |
+| `csq` | 整数或 `null` | 4G 信号质量，范围 0–31。未知时为 `null` |
+| `delay_ms` | 整数 | 链路延迟估计，单位毫秒 |
+| `loss_pct` | 数值 | 传输帧丢失百分比 |
+| `gaps` | 整数 | 传输序号出现间断的次数 |
+| `last_frame_ms` | 整数 | 网关最后一次收到设备帧的 Unix 毫秒时间，初始值为 0 |
+
+历史时序中，已记录链路的 `net` 为 `"4g"`，链路信息已清除或缺失时为 `null`，CSV 对应单元格为空。`source` 为 `live` 或 `backfill`。
+
+### 6.2 设备配置与指令
+
+- `GET /api/devices/{id}/config` 返回配置影子 `{desired, reported, sync_state}`。`reported` 可为 `null`，`sync_state` 为 `synced`、`pending` 或 `offline`。
+- `PUT /api/devices/{id}/config` 按字段更新期望配置，返回 `{config_shadow, cmd}`。可提交字段为 `thr_low`、`thr_high`、`notch_50hz`、`fs`、`fall_sens`、`temp_high`、`temp_low` 和 `humi_high`。服务端分配 `cfg_ver`，未知字段返回 `422`。在线时 `cmd` 为下发的 `set_cfg` 指令，离线时为 `null`，期望配置会在重连后同步。
+- `POST /api/devices/{id}/cmd` 接收 `{op, params}`，支持 `beep`、`mute`、`sos_ack` 和 `set_dac`。操作参数见 [设备协议](./PROTOCOL.md)第 4.6 节。
+
+### 6.3 SDRAM 补传记录
+
+`GET /api/devices/{id}/links?limit=50` 返回补传记录数组，最新记录在前。取值字段为 `id`、`device_id`、`ts_ms`、`event`、`batch_id`、`blocks`、`pending_blocks` 和 `detail`。查询参数 `limit` 范围为 1–500。
+
+| `event` | `blocks` | `pending_blocks` | `detail` |
+|---|---|---|---|
+| `backfill_start` | `null` | 开始时待补传块数 | `boot_id`、`first_wall_ms` |
+| `backfill_complete` | 已补传块数 | `0` | `boot_id`、`filled_from_ms`、`filled_to_ms`、`sync_pct` |
+
+WebSocket 的 `backfill_progress` 提供实时补传进度。前端使用 `syncing` 表示正在补传，`done` 表示本次补传结束。

@@ -3,7 +3,7 @@
 
 Implements the PROTOCOL.md v1 binary framing independently and simulates the
 STM32F429 edge behaviour: P-QRS-T synthesis, 50 Hz notch, motion artefacts,
-falls with a 25 Hz acceleration envelope, SOS, WiFi/4G switching and SDRAM
+falls with a 25 Hz acceleration envelope, SOS, 4G reconnection and SDRAM
 backfill after ``offline_sdram``.
 
 Examples
@@ -63,7 +63,7 @@ HEADER_STRUCT = struct.Struct("<2sBBBHII")
 LIVE_STRUCT = struct.Struct("<I4B3H")
 BACKFILL_STRUCT = struct.Struct("<IIII4B3H")
 
-CAPABILITIES = ["ecg", "imu", "env", "sos", "sdram", "wifi", "4g", "cmd", "eeprom"]
+CAPABILITIES = ["ecg", "imu", "env", "sos", "sdram", "4g", "cmd", "eeprom"]
 
 DEFAULT_CONFIG = {
     "cfg_ver": 1,
@@ -75,7 +75,6 @@ DEFAULT_CONFIG = {
     "temp_high": 32.0,
     "temp_low": 14.0,
     "humi_high": 80.0,
-    "net_policy": "auto",
 }
 
 
@@ -345,7 +344,6 @@ class MockDevice:
         n: int = 50,
         fw: str = "2.0.0",
         profile: str = "normal",
-        net: str = "wifi",
         env_temp: float = 24.6,
         env_humi: float = 52.3,
         seed: int | None = None,
@@ -357,7 +355,6 @@ class MockDevice:
         self.fs = fs
         self.n = n
         self.fw = fw
-        self.net = net
         self.boot_id = f"boot-{random.SystemRandom().getrandbits(32):08x}"
         self.boot_mono = time.monotonic()
         self.seq = 0
@@ -370,7 +367,6 @@ class MockDevice:
             self.synth.set_mode("normal")
         self.config = dict(DEFAULT_CONFIG)
         self.cfg_ver = int(self.config["cfg_ver"])
-        self.net_policy = self.config["net_policy"]
 
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
@@ -389,7 +385,6 @@ class MockDevice:
         self.stop_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._reconnect_lock = asyncio.Lock()
-        self._switching = False
         self.simulated_offline = False
         self._manual_connecting = False
 
@@ -417,7 +412,6 @@ class MockDevice:
         self.env_event_active = False
         self.event_counter = 0
         self.active_event_uids: dict[str, str] = {}
-        self.pending_link_event: dict[str, Any] | None = None
         self._status_last = 0.0
         self._interactive = False
         self._input_queue: asyncio.Queue[str] = asyncio.Queue()
@@ -431,9 +425,6 @@ class MockDevice:
 
     def uptime(self) -> int:
         return int(time.monotonic() - self.boot_mono)
-
-    def _flags(self) -> int:
-        return 1 if self.net == "wifi" else 0
 
     async def _send_bytes(self, data: bytes) -> None:
         if not self.connected or self.writer is None or self.writer.is_closing():
@@ -451,7 +442,6 @@ class MockDevice:
             payload,
             seq=seq,
             tick_ms=self.tick_ms(),
-            flags=self._flags(),
         )
         await self._send_bytes(frame)
 
@@ -466,7 +456,7 @@ class MockDevice:
             "id": self.device_id,
             "token": self.token,
             "boot_id": self.boot_id,
-            "net": self.net,
+            "net": "4g",
             "fs": self.fs,
             "n": self.n,
             "fw": self.fw,
@@ -540,13 +530,12 @@ class MockDevice:
                 if (
                     not self.stop_event.is_set()
                     and not self.simulated_offline
-                    and not self._switching
                     and not self._manual_connecting
                 ):
                     self._schedule_reconnect()
 
     def _schedule_reconnect(self) -> None:
-        if self.stop_event.is_set() or self.simulated_offline or self._switching:
+        if self.stop_event.is_set() or self.simulated_offline:
             return
         if self.reconnect_task is not None and not self.reconnect_task.done():
             return
@@ -554,7 +543,7 @@ class MockDevice:
 
     async def _auto_reconnect(self) -> None:
         while not self.stop_event.is_set() and not self.connected:
-            if self.simulated_offline or self._switching:
+            if self.simulated_offline:
                 return
             try:
                 await self._open_and_hello()
@@ -570,7 +559,7 @@ class MockDevice:
             while not self.stop_event.is_set():
                 try:
                     await self._open_and_hello()
-                    print(f"[{self.device_id}] connected net={self.net} boot={self.boot_id}")
+                    print(f"[{self.device_id}] connected net=4g boot={self.boot_id}")
                     return
                 except Exception as exc:
                     print(f"[{self.device_id}] connect failed: {exc}; retrying in 2s")
@@ -598,8 +587,6 @@ class MockDevice:
             self.server_cfg_ver = data.get("cfg_ver")
             self.ready = True
             self.hello_ack.set()
-            if self.pending_link_event is not None:
-                await self._send_pending_link_event()
             # SDRAM backfill is kicked off by the live loop only after the first
             # real-time frame, so live traffic always gets priority (PROTOCOL §4.3).
             return
@@ -632,7 +619,6 @@ class MockDevice:
                 pass
             self.config["cfg_ver"] = self.cfg_ver
             self.synth.set_notch(bool(self.config.get("notch_50hz", True)))
-            self.net_policy = str(self.config.get("net_policy") or self.net_policy)
             saved = True
             message = "applied"
             print(f"[{self.device_id}] CMD set_cfg cfg_ver={self.cfg_ver} eeprom=ok")
@@ -653,9 +639,6 @@ class MockDevice:
         elif op == "set_dac":
             self.synth.set_dac(bool(params.get("enabled")))
             message = f"dac={'on' if self.synth.dac else 'off'}"
-        elif op == "set_net":
-            self.net_policy = str(params.get("policy") or "auto")
-            message = f"net_policy={self.net_policy}"
         else:
             ok = False
             message = "unsupported op"
@@ -668,23 +651,6 @@ class MockDevice:
         }
         with contextlib.suppress(ConnectionError, OSError):
             await self._send_json(CMD_ACK, ack)
-
-    async def _send_pending_link_event(self) -> None:
-        pending = self.pending_link_event
-        if pending is None:
-            return
-        self.pending_link_event = None
-        switch_ms = int((time.monotonic() - pending.get("start_mono", time.monotonic())) * 1000)
-        meta = {
-            "from": pending.get("from"),
-            "to": pending.get("to"),
-            "reason": pending.get("reason", "manual"),
-            "switch_ms": switch_ms,
-        }
-        with contextlib.suppress(ConnectionError, OSError):
-            await self.send_instant_event(
-                "net_switch", "info", "双网链路切换完成", meta
-            )
 
     # ------------------------------------------------------------------ #
     # periodic outbound loops
@@ -736,7 +702,7 @@ class MockDevice:
                 if now - self._status_last >= 5.0:
                     self._status_last = now
                     print(
-                        f"[{self.device_id}] net={self.net} hr={self.synth.hr} "
+                        f"[{self.device_id}] net=4g hr={self.synth.hr} "
                         f"rhythm={self.synth.mode} pending={len(self.sdram_buffer)} "
                         f"rtt={self.last_rtt_ms}ms"
                     )
@@ -770,7 +736,6 @@ class MockDevice:
             env_level = "comfort"
         motion = self.synth.motion_active()
         motion_score = 78 if motion else (6 if self.posture in ("supine", "sitting") else 24)
-        rssi = -56 + int(2 * math.sin(t / 17.0)) if self.net == "wifi" else -71
         used_kb = 128 + len(self.sdram_buffer) * 2
         return {
             "posture": self.posture,
@@ -785,8 +750,7 @@ class MockDevice:
             "light_state": "day" if lux > 260 else ("dim" if lux > 90 else "night"),
             "env_level": env_level,
             "heat_index_c": heat_index,
-            "net": self.net,
-            "wifi_rssi": rssi,
+            "net": "4g",
             "csq": 24,
             "sdram_used_kb": used_kb,
             "sdram_total_kb": 32768,
@@ -1031,28 +995,6 @@ class MockDevice:
         )
         print(f"[{self.device_id}] environment heated to ~34C")
 
-    async def switch_net(self, target: str) -> None:
-        if target not in ("wifi", "4g"):
-            raise ValueError(target)
-        if target == self.net:
-            print(f"[{self.device_id}] already on {target}")
-            return
-        from_net = self.net
-        print(f"[{self.device_id}] switching {from_net} -> {target}")
-        self._switching = True
-        self.pending_link_event = {
-            "from": from_net,
-            "to": target,
-            "reason": "manual_switch",
-            "start_mono": time.monotonic(),
-        }
-        await self._drop_connection()
-        self.net = target
-        try:
-            await self.reconnect()
-        finally:
-            self._switching = False
-
     # ------------------------------------------------------------------ #
     # command loop
     # ------------------------------------------------------------------ #
@@ -1071,7 +1013,7 @@ class MockDevice:
 
         threading.Thread(target=reader, daemon=True).start()
         print("interactive commands: normal tachy brady arrhythmia leadoff motion "
-              "fall sos symptom env_hot wifi_to_4g 4g_to_wifi offline_sdram <s> q")
+              "fall sos symptom env_hot offline_sdram <s> q")
 
     async def _command_loop(self) -> None:
         self._start_stdin_thread()
@@ -1105,16 +1047,12 @@ class MockDevice:
                     await self.do_symptom()
                 elif command == "env_hot":
                     await self.do_env_hot()
-                elif command == "wifi_to_4g":
-                    await self.switch_net("4g")
-                elif command == "4g_to_wifi":
-                    await self.switch_net("wifi")
                 elif command == "offline_sdram":
                     seconds = float(parts[1]) if len(parts) > 1 else 5.0
                     await self.offline_sdram(seconds)
                 elif command in ("help", "?"):
                     print("normal tachy brady arrhythmia leadoff motion fall sos "
-                          "symptom env_hot wifi_to_4g 4g_to_wifi offline_sdram <s> q")
+                          "symptom env_hot offline_sdram <s> q")
                 elif command == "status":
                     print(json.dumps(self.telemetry_payload(), ensure_ascii=False))
                 else:
@@ -1133,10 +1071,6 @@ class MockDevice:
             await self.do_sos()
             await asyncio.sleep(1.2)
             await self.offline_sdram(3.0)
-            await asyncio.sleep(2.0)
-            await self.switch_net("4g")
-            await asyncio.sleep(1.5)
-            await self.switch_net("wifi")
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - demo resilience
@@ -1281,7 +1215,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("-i", "--interactive", action="store_true", help="stdin commands")
     parser.add_argument(
         "--demo", action="store_true",
-        help="run an automated demo: symptom, fall, sos, offline backfill, net switches",
+        help="run an automated demo: symptom, fall, sos, 4G outage and SDRAM backfill",
     )
     parser.add_argument(
         "--duration", type=float, default=None,

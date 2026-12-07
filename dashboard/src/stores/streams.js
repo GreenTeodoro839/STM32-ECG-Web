@@ -144,7 +144,6 @@ function handleDeviceMsg(rt, msg, shareToken = null) {
       L.rhythmCode = msg.rhythm_code
       L.ecgFlags = msg.ecg_flags ?? 0
       if (fs > 0) L.fs = fs
-      L.net = msg.net ?? L.net
       L.blockAt = Date.now()
       L.snaps = tl.snapCount
       break
@@ -179,8 +178,10 @@ function handleDeviceMsg(rt, msg, shareToken = null) {
       break
     }
     case 'cmd_update': {
-      const list = (state.cmds[id] ?? []).filter((c) => c.cmd_id !== msg.cmd?.cmd_id)
-      state.cmds[id] = [msg.cmd, ...list].slice(0, 50)
+      const cmd = msg.cmd
+      if (!cmd) break
+      const list = (state.cmds[id] ?? []).filter((c) => c.cmd_id !== cmd.cmd_id)
+      state.cmds[id] = [cmd, ...list].slice(0, 50)
       break
     }
     case 'config_shadow': {
@@ -233,7 +234,6 @@ function pushTrend(rt, s) {
     press_hpa: s?.env?.press_hpa,
     lux: s?.env?.lux,
     env_level: s?.env?.env_level,
-    net: s?.link?.net,
     source: 'live',
   })
 }

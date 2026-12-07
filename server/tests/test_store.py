@@ -38,14 +38,12 @@ def test_device_hello_and_config_shadow(db: Store):
         fs=250,
         n=50,
         capabilities=["ecg", "sos"],
-        net="wifi",
         last_seen_ms=123456,
     )
     db.update_desired_config("ecg-01", {**default_config(), "cfg_ver": 3})
     db.update_reported_config("ecg-01", {**default_config(), "cfg_ver": 2})
     row = db.get_device("ecg-01")
     assert row["boot_id"] == "boot-a"
-    assert row["last_net"] == "wifi"
     assert row["last_seen_ms"] == 123456
     assert '"cfg_ver":3' in row["desired_json"].replace(" ", "")
     assert '"cfg_ver":2' in row["reported_json"].replace(" ", "")
@@ -67,7 +65,7 @@ def test_vitals_insert_dedupe_and_query(db: Store):
         "press_hpa": 1013.0,
         "lux": 300,
         "env_level": "comfort",
-        "net": "wifi",
+        "net": "4g",
         "source": "live",
     }
     assert db.insert_vitals([base]) == 1
@@ -198,20 +196,15 @@ def test_command_audit_roundtrip(db: Store):
     assert db.list_cmds("ecg-02") == []
 
 
-def test_link_logs_update_and_alias(db: Store):
+def test_backfill_logs(db: Store):
     db.ensure_device("ecg-01", "01床", default_config())
-    log_id = db.insert_link_log(
+    db.insert_link_log(
         "ecg-01",
         ts_ms=1000,
-        event="switch",
-        net="4g",
-        from_net="wifi",
-        to_net="4g",
-        reason="reconnect",
-        detail={"switch_ms": 840},
+        event="backfill_start",
+        batch_id=12,
+        pending_blocks=50,
     )
-    assert log_id is not None
-    db.update_link_log(log_id, reason="pong_timeout", detail_json='{"x":1}')
     db.insert_link_log(
         "ecg-01",
         ts_ms=2000,
@@ -221,11 +214,9 @@ def test_link_logs_update_and_alias(db: Store):
         pending_blocks=0,
     )
     rows = db.list_link_logs("ecg-01")
-    assert [row["event"] for row in rows] == ["backfill_complete", "switch"]
-    assert rows[1]["reason"] == "pong_timeout"
-    assert rows[1]["from_net"] == "wifi"
-    assert rows[1]["to_net"] == "4g"
-    assert rows[1]["blocks"] is None
+    assert [row["event"] for row in rows] == ["backfill_complete", "backfill_start"]
+    assert rows[0]["blocks"] == rows[1]["pending_blocks"] == 50
+    assert rows[0]["batch_id"] == rows[1]["batch_id"] == 12
 
 
 def test_schema_is_idempotent(tmp_path):

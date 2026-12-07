@@ -53,7 +53,7 @@ function act(fn, ok) {
 }
 
 function outage() {
-  act(() => eng.outage(target.value, 20), '断网开始：观察波形缺口、顶栏 SDRAM 胶囊与历史曲线缺口填平')
+  act(() => eng.outage(target.value, 20), '4G 断网开始：观察波形缺口与重连后的 SDRAM 补传')
 }
 
 function demoConfig() {
@@ -135,14 +135,9 @@ const bedName = computed(() => state.devices[target.value]?.bed_name ?? target.v
         <!-- 通信与存储 -->
         <section class="sec">
           <h4><span class="n">3</span>通信与存储</h4>
-          <div class="grid2">
-            <button type="button" class="sc" :disabled="st && !st.online" @click="act(() => eng.switchNet(target), '已切换链路：查看顶栏胶囊与事件流 net_switch')">
-              <Icon name="swap" :size="16" />{{ st?.net === 'wifi' ? 'WiFi → 4G 切换' : '4G → WiFi 回切' }}
-            </button>
-            <button type="button" class="sc cyan" :disabled="st && (!st.online || st.syncing)" @click="outage">
-              <Icon name="chip" :size="16" />断网 20 s → SDRAM 补传
-            </button>
-          </div>
+          <button type="button" class="sc cyan wide" :disabled="st && (!st.online || st.syncing)" @click="outage">
+            <Icon name="chip" :size="16" />4G 断网 20 s → SDRAM 补传
+          </button>
           <div v-if="st && (st.outageLeft > 0 || st.syncing)" class="state tnum" :class="{ sync: st.syncing }">
             <Icon :name="st.syncing ? 'chip' : 'cloud-off'" :size="15" :class="{ spin: st.syncing }" />
             <template v-if="st.outageLeft > 0">断网中 · 距重连 {{ st.outageLeft }} s · 数据持续写入 SDRAM（{{ st.pending }} 块）</template>
@@ -169,7 +164,7 @@ const bedName = computed(() => state.devices[target.value]?.bed_name ?? target.v
         <!-- 连环演练 -->
         <section class="sec">
           <h4><span class="n">5</span>连环演练</h4>
-          <p class="dim">按剧本依次演练：症状打标 → 心动过速 → 体动伪影 → 跌倒 → WiFi→4G → 断网补传（约 80 s）。</p>
+          <p class="dim">按剧本依次演练：症状打标 → 心动过速 → 体动伪影 → 跌倒 → 4G 断网补传（约 80 s）。</p>
           <button v-if="!st?.tour" type="button" class="btn btn--ecg wide-btn" @click="act(() => eng.tour(target))"><Icon name="play" :size="15" />开始连环演练</button>
           <button v-else type="button" class="btn wide-btn" @click="act(() => eng.stopTour(target))"><Icon name="pause" :size="15" />停止演练</button>
         </section>

@@ -1,43 +1,38 @@
 <script setup>
-/* WiFi / 4G 双网链路胶囊：当前链路图标、信号格、延迟、丢帧率、切换次数 */
+/* 4G 链路状态：信号格、延迟与丢帧率 */
 import { computed } from 'vue'
 import Icon from '../ui/Icon.vue'
 import SignalBars from '../ui/SignalBars.vue'
-import { csqBars, csqToRssi, fmtNum, rssiBars } from '../../core/format'
+import { csqBars, csqToRssi, fmtCsq, fmtNum } from '../../core/format'
 
 const props = defineProps({
   link: { type: Object, default: null },
   offline: { type: Boolean, default: false },
 })
 
-const net = computed(() => props.link?.net ?? 'wifi')
-const bars = computed(() => (net.value === 'wifi' ? rssiBars(props.link?.wifi_rssi) : csqBars(props.link?.csq)))
-const label = computed(() => {
-  const l = props.link
-  if (!l) return '--'
-  return net.value === 'wifi' ? `${l.wifi_rssi ?? '--'} dBm` : `CSQ ${l.csq ?? '--'}`
-})
+const status = computed(() => props.offline ? null : props.link)
+const bars = computed(() => csqBars(status.value?.csq))
 const tip = computed(() => {
-  const l = props.link
-  if (!l) return ''
-  const extra = net.value === 'wifi' ? '' : ` · 估算 ${csqToRssi(l.csq)} dBm`
-  return `${net.value === 'wifi' ? 'WiFi (HC-25)' : '4G (L610)'}${extra} · 延迟 ${l.delay_ms ?? '--'} ms · 丢帧率 ${fmtNum(l.loss_pct, 1)}% · 累计切换 ${l.switch_count ?? 0} 次`
+  if (props.offline) return '4G 设备离线'
+  const l = status.value
+  if (!l) return '4G (L610)'
+  const rssi = csqToRssi(l.csq)
+  const signal = Number.isFinite(rssi) ? ` · 估算 ${rssi} dBm` : ''
+  return `4G (L610)${signal} · 延迟 ${l.delay_ms ?? '--'} ms · 丢帧率 ${fmtNum(l.loss_pct, 1)}%`
 })
 </script>
 
 <template>
-  <div class="capsule link" :class="[`net-${net}`, { off: offline }]" :title="tip">
-    <Icon :name="net === 'wifi' ? 'wifi' : 'signal'" :size="15" />
-    <span class="net">{{ net === 'wifi' ? 'WiFi' : '4G' }}</span>
+  <div class="capsule link" :class="{ off: offline }" :title="tip">
+    <Icon name="signal" :size="15" />
+    <span class="net">4G</span>
     <SignalBars :bars="bars" :height="12" />
     <span class="sep" />
-    <span class="val tnum">{{ label }}</span>
+    <span class="val tnum">CSQ {{ fmtCsq(status?.csq) }}</span>
     <span class="sep" />
-    <span class="val tnum">{{ link?.delay_ms ?? '--' }}<i>ms</i></span>
+    <span class="val tnum">{{ status?.delay_ms ?? '--' }}<i>ms</i></span>
     <span class="sep opt" />
-    <span class="val opt tnum">丢帧 <b>{{ fmtNum(link?.loss_pct, 1) }}</b><i>%</i></span>
-    <span class="sep opt" />
-    <span class="val opt tnum">切换 <b>×{{ link?.switch_count ?? 0 }}</b></span>
+    <span class="val opt tnum">丢帧 <b>{{ fmtNum(status?.loss_pct, 1) }}</b><i>%</i></span>
   </div>
 </template>
 
@@ -55,11 +50,7 @@ const tip = computed(() => {
   color: var(--ink-2);
 }
 
-.link.wifi {
-  color: var(--ecg);
-}
-
-.link.net-4g {
+.link {
   color: var(--blue);
 }
 

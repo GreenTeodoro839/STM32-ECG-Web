@@ -42,11 +42,6 @@ class DeviceConnection:
     def _server_tick_ms(self) -> int:
         return int((time.monotonic() - self._started) * 1000) & 0xFFFFFFFF
 
-    def _link_flags(self) -> int:
-        if self.session is not None:
-            return protocol.link_flags(self.session.link.get("net"))
-        return protocol.FLAG_LINK_WIFI
-
     def _next_seq(self) -> int:
         value = self._seq
         self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -69,7 +64,6 @@ class DeviceConnection:
         *,
         seq: int | None = None,
         tick_ms: int | None = None,
-        flags: int | None = None,
     ) -> None:
         # Allocate the transport sequence number while holding the write lock,
         # so cloud -> device sequence numbers stay in wire order under
@@ -80,21 +74,14 @@ class DeviceConnection:
                 payload,
                 seq=self._next_seq() if seq is None else seq,
                 tick_ms=self._server_tick_ms() if tick_ms is None else tick_ms,
-                flags=self._link_flags() if flags is None else flags,
             )
             await self._write(data)
 
     async def send_json(self, frame_type: int, obj: dict[str, Any]) -> None:
         await self.send_frame(frame_type, protocol.build_json_payload(obj))
 
-    async def send_pong(self, seq: int, tick_ms: int, flags: int | None = None) -> None:
-        await self.send_bytes(
-            protocol.build_pong(
-                seq=seq,
-                tick_ms=tick_ms,
-                flags=self._link_flags() if flags is None else flags,
-            )
-        )
+    async def send_pong(self, seq: int, tick_ms: int) -> None:
+        await self.send_bytes(protocol.build_pong(seq=seq, tick_ms=tick_ms))
 
     async def close(self, reason: str = "closed") -> None:
         if self.closed:
@@ -195,6 +182,10 @@ class GatewayServer:
                 frames = conn.parser.feed(data)
                 stop_connection = False
                 for frame in frames:
+                    if frame.flags != 0:
+                        logger.warning("unsupported transport flags from %s", conn.peer)
+                        stop_connection = True
+                        break
                     if not conn.authed:
                         if frame.type != protocol.HELLO:
                             continue
@@ -257,10 +248,9 @@ class GatewayServer:
         except (ConnectionError, OSError):
             return False
         logger.info(
-            "device %s authenticated boot_id=%s net=%s",
+            "device %s authenticated boot_id=%s",
             device_id,
             hello.get("boot_id"),
-            hello.get("net"),
         )
         if session is not None:
             await self.manager.post_hello(session)
@@ -314,7 +304,7 @@ class GatewayServer:
                 await self.manager.handle_cmd_ack(session, frame.json)
                 return
             if frame.type == protocol.HELLO:
-                # Re-HELLO on the same connection: refresh identity/link.
+                # Re-HELLO on the same connection: refresh session state.
                 hello = frame.json
                 if hello.get("id") != session.device_id:
                     await conn.close(reason="HELLO device changed")

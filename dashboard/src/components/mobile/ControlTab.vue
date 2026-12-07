@@ -1,7 +1,7 @@
 <script setup>
 /* 手机端「控制」页：按当前设备 my_role 权限分级（owner / manager 可写，viewer 只读）
    · 心率阈值步进器 / 50 Hz 陷波开关 → 下发期望配置（CMD(set_cfg) → 24C02 → Reported → 已落盘同步）
-   · 远程蜂鸣寻呼（可带语音播报）/ 远程静音 60 s / DAC 自测 ↔ 实采 / 双网链路策略
+   · 远程蜂鸣寻呼（可带语音播报）/ 远程静音 60 s / DAC 自测 ↔ 实采
    · 复用 useControl：与桌面控制抽屉同一套表单、校验与指令回执逻辑 */
 import { computed, reactive } from 'vue'
 import Icon from '../ui/Icon.vue'
@@ -9,7 +9,7 @@ import { useControl } from '../../composables/useControl'
 import { roleInfo } from '../../core/rbac'
 import { state } from '../../stores/registry'
 import { toast } from '../../stores/toast'
-import { NET_POLICY, SYNC_LABEL, SYNC_TONE, fmtClock } from '../../core/format'
+import { SYNC_LABEL, SYNC_TONE, fmtClock } from '../../core/format'
 
 const props = defineProps({ deviceId: { type: String, required: true } })
 
@@ -57,11 +57,9 @@ const PATTERNS = [
   { v: 'short', l: '短鸣' },
 ]
 const TTS = ['请按时服药', '请卧床休息', '请注意休息', '护士马上到']
-const policies = Object.entries(NET_POLICY)
 
 const flags = computed(() => snap.value?.vitals?.ecg_flags ?? 0)
 const dacOn = computed(() => (flags.value & 0x08) !== 0)
-const policy = computed(() => shadow.value?.reported?.net_policy ?? 'auto')
 const offline = computed(() => snap.value?.online === false)
 const recent = computed(() => (state.cmds[props.deviceId] ?? []).slice(0, 4))
 const syncIcon = { synced: 'shield-check', pending: 'refresh', offline: 'cloud-off' }
@@ -76,7 +74,6 @@ const sendBeep = () =>
   )
 const mute = () => gate('远程静音为远程控制操作，需要医护口令解锁', () => ctl.run('mute', { duration_s: 60 }, '远程静音'))
 const dac = () => gate('切换 DAC 自测为远程控制操作，需要医护口令解锁', () => ctl.run('set_dac', { enabled: !dacOn.value }, dacOn.value ? '切回实采' : 'DAC 自测'))
-const setPolicy = (k) => gate('切换双网策略为远程控制操作，需要医护口令解锁', () => ctl.run('set_net', { policy: k }, `切换策略「${NET_POLICY[k]?.label ?? k}」`))
 </script>
 
 <template>
@@ -190,27 +187,6 @@ const setPolicy = (k) => gate('切换双网策略为远程控制操作，需要�
         <Icon name="chip" :size="19" />
         {{ dacOn ? '切回真实采集' : '切换 DAC 自测波形' }}
       </button>
-    </section>
-
-    <!-- 双网策略 -->
-    <section class="m-card sec">
-      <h4 class="m-h4">双网链路策略<span class="sub">当前链路 {{ snap?.link?.net === '4g' ? '4G' : 'WiFi' }}</span></h4>
-      <div class="pols" role="group" aria-label="双网策略">
-        <button
-          v-for="[k, p] in policies"
-          :key="k"
-          type="button"
-          class="pol"
-          :class="{ 'is-on': policy === k }"
-          :aria-pressed="policy === k"
-          :disabled="!!busy"
-          @click="setPolicy(k)"
-        >
-          <i class="rd" />
-          <span class="grow"><b>{{ p.label }}</b><small>{{ p.hint }}</small></span>
-          <Icon v-if="policy === k" name="check" :size="18" class="ok" />
-        </button>
-      </div>
     </section>
 
     <!-- 最近指令回执 -->
@@ -591,64 +567,6 @@ const setPolicy = (k) => gate('切换双网策略为远程控制操作，需要�
   color: var(--cyan);
   border-color: var(--cyan-a32);
   background: var(--cyan-a10);
-}
-
-/* ---- 双网策略 ---- */
-.pols {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.pol {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 60px;
-  padding: 8px 12px;
-  border-radius: var(--r-md);
-  border: 1px solid var(--line-2);
-  background: var(--bg-2);
-  color: var(--ink-2);
-  text-align: left;
-}
-
-.pol b {
-  display: block;
-  font-size: 15px;
-  font-weight: 600;
-  color: var(--ink-1);
-}
-
-.pol small {
-  font-size: 12px;
-  color: var(--ink-3);
-}
-
-.rd {
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  border: 2px solid var(--line-3);
-  flex: 0 0 auto;
-}
-
-.pol.is-on {
-  border-color: var(--ecg-a28);
-  background: var(--ecg-a08);
-}
-
-.pol.is-on .rd {
-  border-color: var(--ecg);
-  background: radial-gradient(circle, var(--ecg) 0 5px, transparent 6px);
-}
-
-.pol.is-on b {
-  color: var(--ecg);
-}
-
-.ok {
-  color: var(--ecg);
 }
 
 /* ---- 指令回执 ---- */

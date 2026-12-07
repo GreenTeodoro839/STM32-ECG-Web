@@ -48,7 +48,6 @@ KIND_LABELS: dict[str, str] = {
     "env_temp": "环境温度异常",
     "env_humi": "环境湿度异常",
     "env_pressure": "气压骤变预警",
-    "net_switch": "双网链路切换",
     "local_mute": "本地静音操作",
     "rule": "自定义规则报警",
 }
@@ -64,13 +63,14 @@ KIND_DEFAULT_SEVERITY: dict[str, str] = {
     "env_temp": "warn",
     "env_humi": "warn",
     "env_pressure": "info",
-    "net_switch": "info",
     "local_mute": "info",
     "rule": "warn",
 }
 
+EDGE_EVENT_KINDS = frozenset(KIND_LABELS) - {"rule"}
+
 #: Events that represent a moment in time; stored as completed immediately.
-INSTANT_KINDS = frozenset({"symptom", "net_switch", "local_mute"})
+INSTANT_KINDS = frozenset({"symptom", "local_mute"})
 
 #: Events for which the cloud cuts ±5 s of ECG (and the 25 Hz fall envelope).
 WAVE_KINDS = frozenset(
@@ -87,7 +87,6 @@ CONFIG_KEYS: tuple[str, ...] = (
     "temp_high",
     "temp_low",
     "humi_high",
-    "net_policy",
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -100,7 +99,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "temp_high": 32.0,
     "temp_low": 14.0,
     "humi_high": 80.0,
-    "net_policy": "auto",
 }
 
 
@@ -259,10 +257,6 @@ def link_to_item(row: dict[str, Any]) -> dict[str, Any]:
         "device_id": row.get("device_id"),
         "ts_ms": int(row.get("ts_ms") or 0),
         "event": row.get("event"),
-        "net": row.get("net"),
-        "from_net": row.get("from_net"),
-        "to_net": row.get("to_net"),
-        "reason": row.get("reason"),
         "batch_id": row.get("batch_id"),
         "blocks": row.get("blocks"),
         "pending_blocks": row.get("pending_blocks"),

@@ -1,21 +1,18 @@
 <script setup>
-/* 常用控制（极简一屏）：快捷动作 + 心率报警范围 + 网络偏好
+/* 常用控制（极简一屏）：快捷动作 + 心率报警范围
    不展示底层 JSON 指令包、操作码英文名或冗长协议说明 */
 import { computed, ref } from 'vue'
 import Icon from '../ui/Icon.vue'
-import { NET_POLICY } from '../../core/format'
 
 const props = defineProps({ ctl: { type: Object, required: true } })
 const c = props.ctl
 
 const tts = ref('')
 const showTts = ref(false)
-const policies = Object.entries(NET_POLICY)
 
 const flags = computed(() => c.snap.value?.vitals?.ecg_flags ?? 0)
 const dacOn = computed(() => (flags.value & 0x08) !== 0)
 const disabled = computed(() => !c.authed.value || !!c.busy.value)
-const policy = computed(() => c.shadow.value?.reported?.net_policy ?? 'auto')
 const offline = computed(() => c.snap.value?.online === false)
 
 const hrChanged = computed(() => c.changed.value.includes('thr_low') || c.changed.value.includes('thr_high'))
@@ -118,27 +115,6 @@ function sendBeep() {
         </button>
       </div>
       <p v-if="hrErr" class="err">{{ hrErr }}</p>
-    </section>
-
-    <!-- 网络偏好 -->
-    <section class="group">
-      <div class="g-hd">
-        <h4 class="g-title">网络切换策略</h4>
-        <span class="unit">当前 {{ c.snap.value?.link?.net === '4g' ? '4G' : 'WiFi' }}</span>
-      </div>
-      <div class="seg full-seg" role="group" aria-label="网络策略">
-        <button
-          v-for="[k, p] in policies"
-          :key="k"
-          type="button"
-          :class="{ 'is-on': policy === k }"
-          :disabled="disabled || policy === k"
-          :title="p.hint"
-          @click="c.run('set_net', { policy: k }, `切换为${p.label}`)"
-        >
-          {{ p.label }}
-        </button>
-      </div>
     </section>
   </div>
 </template>
@@ -287,14 +263,5 @@ function sendBeep() {
 .err {
   font-size: 12px;
   color: var(--red);
-}
-
-.full-seg {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-}
-
-.full-seg > button {
-  height: 30px;
 }
 </style>

@@ -117,7 +117,7 @@ async def test_ws_device_stream_all_message_types(live_server):
             assert ecg["fs"] == 250
             assert ecg["hr"] == 76
             assert len(ecg["samples"]) == 50
-            assert ecg["net"] == "wifi"
+            assert ecg["net"] == "4g"
 
             await dev.send_json(
                 protocol.TELEMETRY,
@@ -134,8 +134,7 @@ async def test_ws_device_stream_all_message_types(live_server):
                     "light_state": "dim",
                     "env_level": "comfort",
                     "heat_index_c": 25.9,
-                    "net": "wifi",
-                    "wifi_rssi": -58,
+                    "net": "4g",
                     "csq": 23,
                     "sdram_used_kb": 100,
                     "sdram_total_kb": 32768,

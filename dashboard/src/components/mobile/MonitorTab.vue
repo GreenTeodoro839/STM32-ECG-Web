@@ -1,6 +1,6 @@
 <script setup>
 /* 手机端「监护」页：SOS / 危急置顶安抚卡片 → 醒目心率 → 4 秒滚动心电条 →
-   在线 / WiFi-4G / SDRAM 状态条 → 紧凑姿态 / 温湿度卡片
+   在线 / 4G / SDRAM 状态条 → 紧凑姿态 / 温湿度卡片
    · 正常态与报警态共用同一条状态带的位置：报警只改变配色与内容，不横向挤压
    · 高频 ECG 采样始终留在非响应式 EcgTimeline，画布按 60 fps 共享循环绘制 */
 import { computed, ref, watch } from 'vue'

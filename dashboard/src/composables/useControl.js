@@ -3,7 +3,7 @@
    · 权限控制：按当前设备 my_role（owner / manager 可写，viewer 只读）
    · 配置影子：desired（可编辑）vs reported（只读），提交后由 WS cmd_update /
      config_shadow 推送反馈（约 80 ms RTT → 设备写入 24C02 → synced）
-   · 快捷指令：beep / mute / set_dac / set_net
+   · 快捷指令：beep / mute / set_dac
    ========================================================================== */
 import { computed, reactive, ref, watch } from 'vue'
 import { api } from '../api/index'
@@ -22,7 +22,6 @@ export const CONFIG_KEYS = [
   'temp_high',
   'temp_low',
   'humi_high',
-  'net_policy',
 ]
 
 export const CONFIG_FIELDS = [
@@ -54,17 +53,6 @@ export const CONFIG_FIELDS = [
   { key: 'temp_high', type: 'number', label: '温度上限', unit: '°C', min: 26, max: 45, step: 0.5, hint: '环境温度超限 / 热应激预警' },
   { key: 'temp_low', type: 'number', label: '温度下限', unit: '°C', min: 0, max: 22, step: 0.5 },
   { key: 'humi_high', type: 'number', label: '湿度上限', unit: '%RH', min: 50, max: 100, step: 1 },
-  {
-    key: 'net_policy',
-    type: 'enum',
-    label: '双网策略',
-    options: [
-      { v: 'auto', l: '自动' },
-      { v: 'wifi_only', l: '仅 WiFi' },
-      { v: '4g_only', l: '仅 4G' },
-    ],
-    hint: '自动：WiFi 优先，断链自动切 4G',
-  },
 ]
 
 const pick = (obj, keys) => Object.fromEntries(keys.map((k) => [k, obj[k]]))

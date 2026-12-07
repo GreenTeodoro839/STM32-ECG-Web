@@ -114,10 +114,17 @@ async def test_config_shadow_put_and_validation(client, auth_headers):
     )
     assert bad_enum.status_code == 422
 
+    retired = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"net_policy": "wifi_only"},
+        headers=auth_headers,
+    )
+    assert retired.status_code == 422
+
     # cfg_ver is server-authoritative and keeps increasing.
     again = await client.put(
         "/api/devices/ecg-01/config",
-        json={"net_policy": "wifi_only"},
+        json={"notch_50hz": False},
         headers=auth_headers,
     )
     assert again.json()["config_shadow"]["desired"]["cfg_ver"] == 3
@@ -125,6 +132,13 @@ async def test_config_shadow_put_and_validation(client, auth_headers):
 
 
 async def test_command_offline_and_audit(client, auth_headers):
+    retired = await client.post(
+        "/api/devices/ecg-01/cmd",
+        json={"op": "set_net", "params": {"policy": "wifi_only"}},
+        headers=auth_headers,
+    )
+    assert retired.status_code == 422
+
     response = await client.post(
         "/api/devices/ecg-01/cmd",
         json={"op": "beep", "params": {"pattern": "alert", "duration_ms": 500}},
@@ -182,7 +196,7 @@ async def test_vitals_events_replay_and_ack(client, auth_headers, store):
             "press_hpa": 1013.0,
             "lux": 300,
             "env_level": "comfort",
-            "net": "wifi",
+            "net": "4g",
             "source": "live" if index < 2 else "backfill",
         }
         for index in range(3)
@@ -346,7 +360,7 @@ async def test_csv_export_bom_and_fields(client, store, auth_headers):
                 "press_hpa": 1013.2,
                 "lux": 320,
                 "env_level": "comfort",
-                "net": "wifi",
+                "net": "4g",
                 "source": "live",
             }
         ]
@@ -370,18 +384,15 @@ async def test_csv_export_bom_and_fields(client, store, auth_headers):
     assert "attachment" in response.headers["content-disposition"]
 
 
-async def test_links_endpoint_returns_switch_and_backfill_records(
+async def test_links_endpoint_returns_backfill_records(
     client, store, auth_headers
 ):
     store.insert_link_log(
         "ecg-01",
         ts_ms=1000,
-        event="switch",
-        net="4g",
-        from_net="wifi",
-        to_net="4g",
-        reason="pong_timeout",
-        detail={"switch_ms": 840},
+        event="backfill_start",
+        batch_id=7,
+        pending_blocks=50,
     )
     store.insert_link_log(
         "ecg-01",
@@ -397,21 +408,15 @@ async def test_links_endpoint_returns_switch_and_backfill_records(
     )
     assert response.status_code == 200
     rows = response.json()
-    assert [row["event"] for row in rows] == ["backfill_complete", "switch"]
+    assert [row["event"] for row in rows] == ["backfill_complete", "backfill_start"]
     assert rows[0]["blocks"] == 50
     assert rows[0]["detail"]["sync_pct"] == 100.0
-    assert rows[1]["from_net"] == "wifi"
-    assert rows[1]["to_net"] == "4g"
-    assert rows[1]["reason"] == "pong_timeout"
+    assert rows[1]["pending_blocks"] == 50
     for key in (
         "id",
         "device_id",
         "ts_ms",
         "event",
-        "net",
-        "from_net",
-        "to_net",
-        "reason",
         "batch_id",
         "blocks",
         "pending_blocks",

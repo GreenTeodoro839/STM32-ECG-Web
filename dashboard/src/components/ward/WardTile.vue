@@ -1,5 +1,5 @@
 <script setup>
-/* 床位卡片：实时缩略心电 + 大号心率 + SQI + 姿态 + 温湿度 + 双网链路 + SDRAM 补传徽章
+/* 床位卡片：实时缩略心电 + 大号心率 + SQI + 姿态 + 温湿度 + 4G 链路 + SDRAM 补传徽章
    存在 critical / high 报警时红框脉冲高亮（由父级置顶） */
 import { computed, ref, watch } from 'vue'
 import Icon from '../ui/Icon.vue'
@@ -7,7 +7,7 @@ import SignalBars from '../ui/SignalBars.vue'
 import SeverityTag from '../ui/SeverityTag.vue'
 import EcgStrip from '../monitor/EcgStrip.vue'
 import { state } from '../../stores/registry'
-import { csqBars, fmtNum, hasFlag, postureLabel, rhythmInfo, rssiBars, sevRank } from '../../core/format'
+import { csqBars, fmtCsq, fmtNum, hasFlag, postureLabel, rhythmInfo, sevRank } from '../../core/format'
 import { NO_DATA_MS } from '../../composables/useNoData'
 import { openReplay } from '../../stores/ui'
 
@@ -64,7 +64,7 @@ const hrTone = computed(() => {
 })
 const syncActive = computed(() => !!state.backfill[props.deviceId]?.syncing || (snap.value?.sdram?.pending_blocks ?? 0) > 0)
 const syncPct = computed(() => (state.backfill[props.deviceId]?.syncing ? state.backfill[props.deviceId]?.sync_pct ?? 0 : snap.value?.sdram?.sync_pct ?? 100))
-const bars = computed(() => (link.value.net === 'wifi' ? rssiBars(link.value.wifi_rssi) : csqBars(link.value.csq)))
+const bars = computed(() => csqBars(link.value.csq))
 
 /* 心搏律动（1 Hz 快照中的 beat_count 变化） */
 const heartEl = ref(null)
@@ -152,10 +152,11 @@ function openTop(e) {
       <span class="mini tnum"><Icon name="droplet" :size="13" />{{ fmtNum(env.humi_pct, 0) }}<i>%</i></span>
       <span class="grow" />
       <span v-if="syncActive" class="tag tag--cyan tnum"><Icon name="chip" :size="12" class="spin" />SDRAM 补传 {{ Math.round(syncPct) }}%</span>
-      <span class="mini link" :class="link.net === 'wifi' ? 'wifi' : 'four'">
-        <Icon :name="link.net === 'wifi' ? 'wifi' : 'signal'" :size="13" />
+      <span v-if="online" class="mini link">
+        <Icon name="signal" :size="13" />
+        <span>4G</span>
         <SignalBars :bars="bars" :height="11" />
-        <span class="tnum">{{ link.net === 'wifi' ? `${link.wifi_rssi ?? '--'} dBm` : `CSQ ${link.csq ?? '--'}` }} · {{ link.delay_ms ?? '--' }} ms</span>
+        <span class="tnum">CSQ {{ fmtCsq(link.csq) }} · {{ link.delay_ms ?? '--' }} ms</span>
       </span>
     </footer>
   </article>
@@ -432,10 +433,6 @@ function openTop(e) {
 }
 
 .mini.link {
-  color: var(--ecg);
-}
-
-.mini.link.four {
   color: var(--blue);
 }
 

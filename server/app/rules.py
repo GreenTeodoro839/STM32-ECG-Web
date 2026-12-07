@@ -9,7 +9,7 @@ Supported condition metrics (API_CONTRACT §4):
 * numeric: ``hr``, ``rr_ms``, ``sqi``, ``motion_score``, ``tilt_deg``,
   ``temp_c``, ``humi_pct``, ``press_hpa``, ``lux``, ``offline_s``
 * enum / event: ``rhythm_code``, ``posture``, ``light_state``, ``env_level``,
-  ``net``, ``event_kind``
+  ``event_kind``
 
 ``event_kind`` rules are one-shot: they match only when the corresponding edge
 event arrives (duration debounce does not apply).  Threshold rules require the
@@ -25,7 +25,7 @@ import logging
 import time
 from typing import Any, Iterable
 
-from .models import posture_label, rule_to_item
+from .models import EDGE_EVENT_KINDS, posture_label, rule_to_item
 from .notifier import render_template
 
 logger = logging.getLogger(__name__)
@@ -50,29 +50,12 @@ ENUM_METRICS = frozenset(
         "posture",
         "light_state",
         "env_level",
-        "net",
         "event_kind",
     }
 )
 SUPPORTED_METRICS = NUMERIC_METRICS | ENUM_METRICS
 NUMERIC_OPS = frozenset({">", ">=", "<", "<=", "==", "!=", "in"})
 ENUM_OPS = frozenset({"==", "!=", "in"})
-EVENT_KINDS = frozenset(
-    {
-        "sos",
-        "fall",
-        "tachy",
-        "brady",
-        "arrhythmia",
-        "lead_off",
-        "symptom",
-        "env_temp",
-        "env_humi",
-        "env_pressure",
-        "net_switch",
-    }
-)
-
 #: 6 built-in presets returned by ``GET /api/alarm-presets``.
 ALARM_PRESETS: list[dict[str, Any]] = [
     {
@@ -184,7 +167,7 @@ ALARM_PRESETS: list[dict[str, Any]] = [
     },
     {
         "preset_key": "link_offline",
-        "name": "链路 / 离线守卫",
+        "name": "设备离线守卫",
         "description": "设备离线超过 60 秒时报警，恢复后自动推送恢复通知。",
         "enabled": True,
         "severity": "warn",
@@ -196,8 +179,7 @@ ALARM_PRESETS: list[dict[str, Any]] = [
         "notify_on_recover": True,
         "title_template": "【#BED_NAME#】#RULE_NAME#",
         "message_template": (
-            "#TIME# 设备 #DEVICE_ID# 已离线 #OFFLINE_S# 秒（当前链路 #NET#），"
-            "请检查电源与网络。"
+            "#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，请检查设备供电与 4G 信号。"
         ),
         "channel_ids": [],
     },
@@ -240,6 +222,10 @@ def validate_rule(
             if not isinstance(value, (list, tuple, set)) or not value:
                 raise ValueError("in 运算符的 value 必须是非空数组")
             value = list(value)
+        if metric == "event_kind":
+            kinds = value if op == "in" else [value]
+            if any(not isinstance(kind, str) or kind not in EDGE_EVENT_KINDS for kind in kinds):
+                raise ValueError("不支持的端侧事件类型")
         cleaned.append({"metric": metric, "op": op, "value": value})
     if not cleaned:
         raise ValueError("至少需要一个条件")
@@ -354,7 +340,6 @@ def build_metric_context(session: Any, now_ms: int, event_kind: str | None) -> d
     vitals = session.vitals or {}
     imu = session.imu or {}
     env = session.env or {}
-    link = session.link or {}
     last_frame = int(session.last_frame_ms or 0)
     if session.online:
         offline_s = 0.0
@@ -383,7 +368,6 @@ def build_metric_context(session: Any, now_ms: int, event_kind: str | None) -> d
         "lux": env.get("lux"),
         "light_state": env.get("light_state") if has_telemetry else None,
         "env_level": env.get("env_level") if has_telemetry else None,
-        "net": link.get("net"),
         "offline_s": round(offline_s, 1),
         "event_kind": event_kind,
         "motion_artifact": bool(imu.get("motion_artifact")),
@@ -400,7 +384,6 @@ def template_values(
     now_ms: int,
 ) -> dict[str, str]:
     """Build the ``#TAG# -> text`` mapping used by rule and channel templates."""
-    net_raw = str(context.get("net") or "wifi")
     rhythm_code = context.get("rhythm_code")
     values: dict[str, str] = {
         "#BED_NAME#": str(session.bed_name or session.device_id),
@@ -420,7 +403,6 @@ def template_values(
         "#TEMP#": _text(context.get("temp_c")),
         "#HUMI#": _text(context.get("humi_pct")),
         "#PRESSURE#": _text(context.get("press_hpa")),
-        "#NET#": "WiFi" if net_raw == "wifi" else "4G",
         "#LUX#": _text(context.get("lux")),
         "#ENV_LEVEL#": str(context.get("env_level") or ""),
         "#LIGHT_STATE#": str(context.get("light_state") or ""),
@@ -705,7 +687,6 @@ class RuleEvaluator:
                                 "posture",
                                 "light_state",
                                 "env_level",
-                                "net",
                             )
                         },
                     },

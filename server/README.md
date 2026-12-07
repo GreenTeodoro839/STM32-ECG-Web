@@ -18,7 +18,8 @@ server/
 │   ├── gateway.py    # asyncio TCP :9000（实时 DB 鉴权、PING/PONG、CMD/ACK、热接管）
 │   ├── api.py        # REST + WebSocket + CORS + CSV + 1 Hz 心跳/离线判定
 │   └── main.py       # `uvicorn app.main:app`
-├── tools/mock_device.py  # 纯标准库全能模拟设备（单床交互 / 多床 / 自动演示）
+├── tools/mock_device.py  # 4G 模拟设备（单床交互 / 多床 / 自动演示）
+├── tools/remove_wifi.py  # 已有数据库升级到 4G 接口时的清理迁移
 ├── tests/                # pytest 单元 + 网关 + REST + WebSocket 集成测试
 ├── deploy/ecg.service    # systemd（/srv/apps/ecg/backend, www-data, 127.0.0.1:8010）
 ├── requirements.txt
@@ -56,6 +57,12 @@ SQLite 数据目录会自动创建；MariaDB 仅需先建库与账号，表结�
 ECG_DB_URL=mysql://ecg:CHANGE_ME@127.0.0.1:3306/ecg
 ```
 
+## 已有数据库升级
+
+升级已有数据库时，先用 `python -m tools.remove_wifi` 查看迁移影响范围。备份数据库并停止后端服务后，用 `python -m tools.remove_wifi --apply` 执行迁移，再运行一次不带 `--apply` 的命令核对结果。迁移读取当前 `ECG_DB_URL`，可重复运行。
+
+迁移清理停用的链路配置和审计记录，清除过时的历史链路标签，保留监护数值及 SDRAM 补传记录。
+
 ## 测试
 
 ```bash
@@ -67,7 +74,7 @@ pytest -v
 动态设备创建与 TCP 即时接入、家人共享、临时只读分享链接（含公开 WS）、
 报警规则预设/AND/OR/持续防抖/冷却/体动抑制/恢复通知、哪吒风格 Webhook
 （URL 与 JSON 上下文转义、本地 HTTP 实测、`/test` 与通知日志）、全部 REST、
-CSV、TCP 网关 HELLO/PING/CMD/ACK、同 `boot_id` WiFi↔4G 热切换、新 `boot_id`
+CSV、TCP 网关 HELLO/PING/CMD/ACK、同 `boot_id` 4G 重连接续、新 `boot_id`
 复位、SDRAM 补发与事件截波、SOS 自动下行 `sos_ack`、`/ws/devices/{id}` 与
 `/ws/ward`（仅推送当前账号有权限的床位）。
 
@@ -80,7 +87,7 @@ python tools/mock_device.py -i
 # 4 张不同特征的床位（正常 / 心动过速 / 心动过缓 / 心律不齐）
 python tools/mock_device.py --multi 4
 
-# 自动演示：症状 → 跌倒 → SOS → 断网 3 s 补发 → WiFi/4G 往返切换
+# 自动演示：症状 → 跌倒 → SOS → 4G 断网 3 s → 重连补传
 python tools/mock_device.py --demo --duration 20
 ```
 
@@ -88,7 +95,7 @@ python tools/mock_device.py --demo --duration 20
 
 ```text
 normal  tachy  brady  arrhythmia  leadoff  motion  fall  sos  symptom
-env_hot  wifi_to_4g  4g_to_wifi  offline_sdram <sec>  status  q
+env_hot  offline_sdram <sec>  status  q
 ```
 
 可用 `--id ecg-02 --token <device_token>` 指定设备（`device_token` 来自

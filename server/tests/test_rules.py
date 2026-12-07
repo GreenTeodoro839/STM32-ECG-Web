@@ -68,7 +68,7 @@ async def _telemetry(
             "lux": 320,
             "light_state": "day",
             "env_level": "comfort",
-            "net": "wifi",
+            "net": "4g",
             "cfg_ver": 1,
             "uptime_s": 10,
         },

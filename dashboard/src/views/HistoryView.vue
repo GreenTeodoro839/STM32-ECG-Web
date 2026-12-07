@@ -627,7 +627,7 @@ onBeforeUnmount(() => {
               <td class="num nw">{{ fmtInt(r.humi_pct) }}</td>
               <td class="num nw">{{ fmtNum(r.press_hpa, 1) }}</td>
               <td class="num nw">{{ fmtInt(r.lux) }}</td>
-              <td class="nw">{{ r.net === '4g' ? '4G' : 'WiFi' }}</td>
+              <td class="nw">{{ r.net === '4g' ? '4G' : '—' }}</td>
               <td class="nw">
                 <span v-if="r.source === 'backfill'" class="tag tag--cyan">补传</span>
                 <span v-else class="tag tag--muted">实时</span>

@@ -2,7 +2,7 @@
 
 A :class:`DeviceSession` is deliberately decoupled from any single TCP
 connection: it is keyed by ``device_id`` and recognises a device reboot by
-``boot_id``.  Reconnects (including WiFi <-> 4G switches) with the same boot id
+``boot_id``.  4G reconnects with the same boot id
 keep the 60-second wave ring, the timeline anchor and active alarms; only the
 transport and link statistics change.
 """
@@ -24,6 +24,7 @@ from . import protocol
 from .auth import ROLE_RANK
 from .config import Settings, default_bed_name
 from .models import (
+    EDGE_EVENT_KINDS,
     INSTANT_KINDS,
     SEVERITY_RANK,
     WAVE_KINDS,
@@ -286,14 +287,12 @@ class DeviceSession:
             "sync_pct": 100.0,
         }
         self.link: dict[str, Any] = {
-            "net": "wifi",
-            "wifi_rssi": None,
+            "net": "4g",
             "csq": None,
             "delay_ms": 0,
             "loss_pct": 0.0,
             "gaps": 0,
             "last_frame_ms": 0,
-            "switch_count": 0,
         }
 
         # timeline / buffers
@@ -329,8 +328,6 @@ class DeviceSession:
         self.pending_cmds: dict[int, dict[str, Any]] = {}
         self.seen_backfill_batches: set[int] = set()
         self.backfill_batch_order: deque[int] = deque()
-        self.last_switch_log_id: int | None = None
-        self.last_switch_log_ts: int = 0
 
     # ------------------------------------------------------------------ #
     # lifecycle helpers
@@ -375,10 +372,8 @@ class DeviceSession:
         self.seen_backfill_batches.clear()
         self.backfill_batch_order.clear()
         self.link.update(
-            delay_ms=0, loss_pct=0.0, gaps=0, switch_count=0, last_frame_ms=0
+            delay_ms=0, loss_pct=0.0, gaps=0, last_frame_ms=0
         )
-        self.last_switch_log_id = None
-        self.last_switch_log_ts = 0
 
     # ------------------------------------------------------------------ #
     # clock + link statistics
@@ -958,9 +953,8 @@ class SessionManager:
         boot_id = str(hello.get("boot_id") or "")
         if not boot_id:
             raise ValueError("HELLO missing boot_id")
-        net = str(hello.get("net") or "wifi")
-        if net not in ("wifi", "4g"):
-            net = "wifi"
+        if hello.get("net") not in (None, "4g"):
+            raise ValueError("HELLO declares an unsupported link")
         try:
             fs = int(hello.get("fs") or 250)
             n = int(hello.get("n") or 50)
@@ -969,7 +963,7 @@ class SessionManager:
         capabilities = hello.get("cap")
         if not isinstance(capabilities, list):
             capabilities = []
-        capabilities = [str(item) for item in capabilities]
+        capabilities = [item for item in capabilities if item in protocol.CAPABILITIES]
         try:
             device_cfg_ver = int(hello.get("cfg_ver") or 0)
         except (TypeError, ValueError):
@@ -982,7 +976,6 @@ class SessionManager:
         first_boot = session.boot_id is None
         boot_changed = (not first_boot) and session.boot_id != boot_id
         prev_conn = session.conn
-        prev_net = str(session.link.get("net") or "wifi")
 
         if boot_changed:
             await session.finalize_ready_captures(force=True)
@@ -999,7 +992,6 @@ class SessionManager:
         session.fs = fs if fs > 0 else 250
         session.n = n if n > 0 else 50
         session.capabilities = capabilities
-        session.link["net"] = net
         session.link["last_frame_ms"] = now
         session.last_frame_ms = now
         session.add_clock_sample(now, hello_tick_ms)
@@ -1021,26 +1013,6 @@ class SessionManager:
         reported["cfg_ver"] = device_cfg_ver
         session.reported_config = reported
 
-        switch_log_id: int | None = None
-        if not first_boot and not boot_changed and prev_net != net:
-            session.link["switch_count"] = int(session.link.get("switch_count") or 0) + 1
-            try:
-                switch_log_id = await asyncio.to_thread(
-                    self.store.insert_link_log,
-                    device_id,
-                    ts_ms=now,
-                    event="switch",
-                    net=net,
-                    from_net=prev_net,
-                    to_net=net,
-                    reason="reconnect",
-                    detail={"boot_id": boot_id, "switch_count": session.link["switch_count"]},
-                )
-            except Exception:  # pragma: no cover
-                logger.exception("failed to record link switch")
-            session.last_switch_log_id = switch_log_id
-            session.last_switch_log_ts = now
-
         try:
             await asyncio.to_thread(
                 self.store.update_device_hello,
@@ -1050,7 +1022,6 @@ class SessionManager:
                 fs=session.fs,
                 n=session.n,
                 capabilities=session.capabilities,
-                net=net,
                 last_seen_ms=now,
             )
             await asyncio.to_thread(
@@ -1278,34 +1249,9 @@ class SessionManager:
             if isinstance(value, str) and value in allowed:
                 session.env[key] = value
 
-        net = payload.get("net")
-        if isinstance(net, str) and net in ("wifi", "4g"):
-            previous = str(session.link.get("net") or "wifi")
-            if previous != net:
-                session.link["switch_count"] = int(
-                    session.link.get("switch_count") or 0
-                ) + 1
-                session.link["net"] = net
-                try:
-                    await asyncio.to_thread(
-                        self.store.insert_link_log,
-                        session.device_id,
-                        ts_ms=now,
-                        event="switch",
-                        net=net,
-                        from_net=previous,
-                        to_net=net,
-                        reason="telemetry",
-                        detail={"boot_id": session.boot_id},
-                    )
-                except Exception:  # pragma: no cover
-                    logger.exception("failed to log telemetry link switch")
-            else:
-                session.link["net"] = net
-        for key in ("wifi_rssi", "csq"):
-            value = _safe_number(payload.get(key), int)
-            if value is not None:
-                session.link[key] = value
+        csq = _safe_number(payload.get("csq"), int)
+        if csq is not None:
+            session.link["csq"] = csq if 0 <= csq <= 31 else None
 
         for key in ("sdram_used_kb", "sdram_total_kb", "sdram_pending_blocks"):
             value = _safe_number(payload.get(key), int)
@@ -1347,7 +1293,6 @@ class SessionManager:
                     self.store.touch_device,
                     session.device_id,
                     now,
-                    session.link.get("net"),
                 )
         self._broadcast_telemetry(session)
 
@@ -1359,7 +1304,9 @@ class SessionManager:
     ) -> None:
         now = self.now_ms()
         session.add_clock_sample(now, frame.tick_ms)
-        kind = str(payload.get("kind") or "unknown")[:32]
+        kind = payload.get("kind")
+        if not isinstance(kind, str) or kind not in EDGE_EVENT_KINDS:
+            return
         state = "off" if str(payload.get("state") or "on") == "off" else "on"
         try:
             orig_tick = int(payload.get("orig_tick_ms") or frame.tick_ms)
@@ -1382,9 +1329,6 @@ class SessionManager:
             payload.get("event_uid")
             or f"{session.boot_id or session.device_id}-{kind}-{int(t_start)}"
         )[:120]
-
-        if kind == "net_switch":
-            await self._handle_net_switch_event(session, meta, now)
 
         if state == "off":
             await self._handle_event_off(
@@ -1502,44 +1446,6 @@ class SessionManager:
         session.recompute_alarms()
         self._broadcast_event(session, "off", row)
         self._broadcast_telemetry(session)
-
-    async def _handle_net_switch_event(
-        self, session: DeviceSession, meta: dict[str, Any], now: int
-    ) -> None:
-        from_net = meta.get("from")
-        to_net = meta.get("to")
-        reason = str(meta.get("reason") or "device_event")[:64]
-        if isinstance(to_net, str) and to_net in ("wifi", "4g"):
-            session.link["net"] = to_net
-        try:
-            if (
-                session.last_switch_log_id is not None
-                and now - int(session.last_switch_log_ts or 0) < 120_000
-            ):
-                await asyncio.to_thread(
-                    self.store.update_link_log,
-                    session.last_switch_log_id,
-                    reason=reason,
-                    from_net=str(from_net) if from_net else None,
-                    to_net=str(to_net) if to_net else None,
-                    detail_json=json.dumps(meta, ensure_ascii=False),
-                )
-                session.last_switch_log_ts = now
-            else:
-                session.last_switch_log_id = await asyncio.to_thread(
-                    self.store.insert_link_log,
-                    session.device_id,
-                    ts_ms=now,
-                    event="switch",
-                    net=str(to_net) if to_net else session.link.get("net"),
-                    from_net=str(from_net) if from_net else None,
-                    to_net=str(to_net) if to_net else None,
-                    reason=reason,
-                    detail=meta,
-                )
-                session.last_switch_log_ts = now
-        except Exception:  # pragma: no cover
-            logger.exception("failed to record device net_switch event")
 
     # ------------------------------------------------------------------ #
     # cloud-side alarm re-check
@@ -1742,7 +1648,6 @@ class SessionManager:
                     session.device_id,
                     ts_ms=now,
                     event="backfill_start",
-                    net=session.link.get("net"),
                     batch_id=batch_id,
                     pending_blocks=state.synced + remain + 1,
                     detail={"boot_id": session.boot_id, "first_wall_ms": orig_wall},
@@ -1813,7 +1718,6 @@ class SessionManager:
                     session.device_id,
                     ts_ms=now,
                     event="backfill_complete",
-                    net=session.link.get("net"),
                     batch_id=batch_id,
                     blocks=state.synced,
                     pending_blocks=0,
@@ -2089,7 +1993,6 @@ class SessionManager:
                             self.store.touch_device,
                             session.device_id,
                             now,
-                            session.link.get("net"),
                         )
         self.broadcaster.publish_ward(
             {"type": "ward_telemetry", "devices": self.snapshots()}
