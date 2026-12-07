@@ -129,8 +129,8 @@ function openTop(e) {
         :pad-top="0"
         :pad-bottom="0"
       />
-      <div v-if="!online" class="off"><Icon name="cloud-off" :size="18" /> 设备离线</div>
-      <div v-else-if="stale" class="off nodata"><Icon name="cloud-off" :size="18" /> 无数据</div>
+      <div v-if="!online" class="ecg-overlay"><Icon name="cloud-off" :size="18" /> 设备离线</div>
+      <div v-else-if="stale" class="ecg-overlay nodata"><Icon name="cloud-off" :size="18" /> 无数据</div>
       <span v-if="hasFlag(flags, 0x10)" class="art tag tag--warn"><Icon name="alert" :size="12" />体动伪影</span>
     </div>
 
@@ -260,6 +260,7 @@ function openTop(e) {
 .ecg {
   grid-area: ecg;
   position: relative;
+  isolation: isolate;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -269,9 +270,10 @@ function openTop(e) {
   border: 1px solid var(--line-1);
 }
 
-.off {
+.ecg-overlay {
   position: absolute;
   inset: 0;
+  z-index: 1;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -282,7 +284,7 @@ function openTop(e) {
   font-weight: 600;
 }
 
-.off.nodata {
+.ecg-overlay.nodata {
   color: var(--amber);
 }
 

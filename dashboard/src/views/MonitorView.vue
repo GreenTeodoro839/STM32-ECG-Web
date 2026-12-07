@@ -116,19 +116,19 @@ const ageSec = computed(() => nd.ageMs.value / 1000)
 
         <div class="wave-body">
           <EcgStrip ref="strip" :device-id="id" :mm-per-sec="speed" :lead-off="leadOff" @freeze-change="frozen = $event" />
+          <div v-if="offline" class="wave-overlay">
+            <Icon name="cloud-off" :size="22" />
+            <b>设备离线</b>
+            <span>最后在线 {{ fmtClock(snap?.link?.last_frame_ms) }} · 断网期间数据持续缓存，重连后自动补传</span>
+          </div>
+          <div v-else-if="noData" class="wave-overlay" role="status">
+            <Icon name="cloud-off" :size="22" />
+            <b>{{ NO_DATA_TEXT[noData].title }}</b>
+            <span class="tnum">{{ NO_DATA_TEXT[noData].sub }} · 已中断 {{ fmtElapsed(ageSec) }}</span>
+          </div>
         </div>
 
-        <div v-if="offline" class="offline">
-          <Icon name="cloud-off" :size="22" />
-          <b>设备离线</b>
-          <span>最后在线 {{ fmtClock(snap?.link?.last_frame_ms) }} · 断网期间数据持续缓存，重连后自动补传</span>
-        </div>
-        <div v-if="noData" class="offline nodata" role="status">
-          <Icon name="cloud-off" :size="22" />
-          <b>{{ NO_DATA_TEXT[noData].title }}</b>
-          <span class="tnum">{{ NO_DATA_TEXT[noData].sub }} · 已中断 {{ fmtElapsed(ageSec) }}</span>
-        </div>
-        <div v-if="unknown" class="offline unknown">
+        <div v-if="unknown" class="wave-overlay unknown">
           <Icon name="alert" :size="22" />
           <b>未知床位 {{ id }}</b>
           <span>未在系统中注册，请从顶栏切换床位</span>
@@ -201,6 +201,7 @@ const ageSec = computed(() => nd.ageMs.value / 1000)
 
 .wave-card {
   grid-area: wave;
+  isolation: isolate;
   overflow: hidden;
 }
 
@@ -245,6 +246,8 @@ const ageSec = computed(() => nd.ageMs.value / 1000)
 }
 
 .wave-body {
+  position: relative;
+  z-index: 0;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
@@ -253,9 +256,10 @@ const ageSec = computed(() => nd.ageMs.value / 1000)
   overflow: hidden;
 }
 
-.offline {
+.wave-overlay {
   position: absolute;
-  inset: 40px 0 0;
+  inset: 0;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -269,17 +273,16 @@ const ageSec = computed(() => nd.ageMs.value / 1000)
   padding: 16px;
 }
 
-.offline b {
+.wave-overlay b {
   font-size: 15px;
   color: var(--amber);
 }
 
-.offline.unknown b {
+.wave-overlay.unknown b {
   color: var(--red);
 }
 
-.offline.unknown {
-  inset: 0;
+.wave-overlay.unknown {
   border-radius: var(--r-md);
 }
 
