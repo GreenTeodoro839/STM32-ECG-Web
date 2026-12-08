@@ -24,3 +24,12 @@
 @media(max-width:719px){.stat-foot .sparkline,.stat-card:last-child .stat-foot .badge{display:none}.pagination-meta{width:100%;justify-content:space-between;gap:12px}.page-controls{gap:4px;flex-wrap:wrap}.page-controls button{min-width:27px;padding:0 5px}.page-controls .page-gap{width:12px}.stat-value{margin-top:8px}.stat-foot{margin-top:9px}.stat-card{min-height:126px}}
 
 .rule-notification-summary{margin:0 0 18px;color:var(--muted);font-size:.8125rem;line-height:1.6}
+
+/* 静音状态：仅静音时出现在设备选择器左侧，点击直接下发取消静音。 */
+.mute-chip{display:inline-flex;align-items:center;align-self:stretch;gap:6px;padding:0 13px;border:1px solid #ecd9b6;background:var(--amber-light);color:var(--amber);border-radius:8px;font-size:.8125rem;font-weight:500;white-space:nowrap;flex:none;transition:background .15s,border-color .15s}
+.mute-chip:hover{background:#f8e9cd;border-color:#e3c89c}
+.mute-chip:focus-visible{outline:3px solid #e5cd9f;outline-offset:2px}
+.mute-chip[aria-busy="true"]{opacity:.65;pointer-events:none}
+.mute-chip[aria-disabled="true"]{cursor:default}
+.mute-chip[aria-disabled="true"]:hover{background:var(--amber-light);border-color:#ecd9b6}
+@media(max-width:719px){.mute-chip{padding:0 11px;font-size:.75rem}}

@@ -22,6 +22,7 @@ const relative = ms => !ms ? '尚未连接' : Date.now()-ms < 5000 ? '刚刚更�
 const kindNames = {sos:'紧急呼叫',fall:'跌倒告警',tachy:'心动过速',brady:'心动过缓',arrhythmia:'心律不齐',lead_off:'导联脱落',symptom:'症状标记',env_temp:'环境温度异常',env_humi:'环境湿度异常',env_pressure:'气压变化',rule:'规则告警'};
 const severityNames = {info:'提示',warn:'关注',high:'高',critical:'紧急'};
 const roleNames = {owner:'拥有者',manager:'管理员',viewer:'只读查看'};
+const muteSourceNames = {remote_cmd:'云端指令',ap3216c_wave:'挥手',key:'按键',device:'设备上报'};
 const postureNames = {unknown:'未知',supine:'平躺',sitting:'静坐',standing:'站立',walking:'活动',fallen:'疑似跌倒'};
 const metricNames = {hr:'心率',rr_ms:'R-R 间期',sqi:'信号质量',motion_score:'体动强度',tilt_deg:'倾斜角度',temp_c:'环境温度',humi_pct:'环境湿度',press_hpa:'气压',lux:'光照',offline_s:'离线时长',rhythm_code:'心律编码',posture:'体位',light_state:'光照状态',env_level:'环境状态',event_kind:'事件类型'};
 const routes = {monitor:{title:'实时监测',icon:'pulse'},history:{title:'历史数据',icon:'history'},events:{title:'事件中心',icon:'bell'},devices:{title:'设备管理',icon:'device'},settings:{title:'系统设置',icon:'settings'}};
@@ -92,6 +93,27 @@ function devicePicker() {
   if (!state.devices.length) return '';
   return `<div class="device-picker">${icon('device',18)}<select data-action="device-select" aria-label="选择监测设备">${state.devices.map(d=>`<option value="${esc(d.device_id)}" ${state.device?.device_id===d.device_id?'selected':''}>${esc(d.bed_name||d.device_id)} · ${d.online?'在线':'离线'}</option>`).join('')}</select></div>`;
 }
+function muteDetail(device) {
+  const parts = [];
+  if (device?.mute_since_ms) parts.push(`自 ${fmt(device.mute_since_ms, true)} 起`);
+  if (device?.mute_source) parts.push(muteSourceNames[device.mute_source] || device.mute_source);
+  return parts.length ? parts.join(' · ') : '以设备最近一次上报为准';
+}
+function muteChip(device) {
+  return `<button type="button" class="mute-chip${device?.mute_active?'':' hidden'}" id="mute-chip" data-action="unmute-device">${icon('volumeOff',15)}<span>已静音</span></button>`;
+}
+function syncMuteChip() {
+  const chip=$('#mute-chip'),announcer=$('#mute-status-live');if(!chip)return;
+  const device=state.device,active=Boolean(device?.mute_active),wasHidden=chip.classList.contains('hidden');
+  chip.classList.toggle('hidden',!active);
+  if(announcer&&wasHidden===active)announcer.textContent=active?'当前设备已静音。':'当前设备已解除静音。';
+  if(!active)return;
+  const detail=muteDetail(device),allowed=manage(device),canAct=Boolean(device?.online&&allowed);
+  const action=!device?.online?'设备离线，无法取消静音':!allowed?'当前权限仅可查看':'点击取消静音';
+  chip.title=`已静音 · ${detail} · ${action}`;
+  chip.setAttribute('aria-label',`当前设备已静音，${detail}。${action}`);
+  chip.setAttribute('aria-disabled',String(!canAct));
+}
 function syncDevicePickers() {
   for(const select of $$('[data-action="device-select"]')) {
     const options=[...select.options];
@@ -128,13 +150,13 @@ function noDevices() {
 }
 function panelError(message, action='reload-page') { return `<div class="alert-banner error"><div class="alert-copy">${icon('alert',18)}<span>${esc(message)}</span></div><button data-action="${action}">重新加载</button></div>`; }
 function monitorPage() {
-  let content = heading('实时监测','每一次心跳，都清晰可见。');
+  let content = heading('实时监测','每一次心跳，都清晰可见。',muteChip(state.device)+devicePicker());
   if (state.loading) return content+`<div class="panel">${empty('正在载入监测设备','请稍候…','','pulse')}</div>`;
   if (!hasDevice()) return content+noDevices()+footer();
   const d=state.device, v=d.vitals||{}, env=d.env||{}, link=d.link||{};
   const hrData=state.recent.filter(x=>x.hr!=null).slice(-60).map(x=>x.hr);
   const qs = Array.from({length:10},(_,i)=>`<i class="${i<Math.round((v.sqi||0)/10)?'filled':''}"></i>`).join('');
-  content += `<div id="stream-notice"></div><div class="stats-grid">
+  content += `<span class="screen-reader-only" id="mute-status-live" role="status" aria-live="polite"></span><div id="stream-notice"></div><div class="stats-grid">
     <section class="stat-card"><div class="stat-head">当前心率${icon('heart')}</div><div class="stat-value"><span class="stat-number" data-live="hr">${val(positive(v.hr))}</span><span class="stat-unit">bpm</span></div><div class="stat-foot"><span data-live="rhythm" class="positive">${esc(v.rhythm_label||'等待设备上报')}</span>${sparkline(hrData,{width:90,height:26})}</div></section>
     <section class="stat-card"><div class="stat-head">R-R 间期${icon('clock')}</div><div class="stat-value"><span class="stat-number" data-live="rr_ms">${val(positive(v.rr_ms))}</span><span class="stat-unit">ms</span></div><div class="stat-foot"><span>相邻两次心搏间隔</span></div></section>
     <section class="stat-card"><div class="stat-head">信号质量${icon('signal')}</div><div class="stat-value"><span class="stat-number" data-live="sqi">${val(v.sqi)}</span><span class="stat-unit">/ 100</span></div><div class="stat-foot"><span data-live="quality-text">${v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极'}</span><span class="quality-track" id="quality-track" aria-hidden="true">${qs}</span></div></section>
@@ -244,6 +266,7 @@ function updateLive() {
   const pending=state.events.filter(e=>!e.ack_at_ms).length;
   const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
   if(state.route!=='monitor'||!state.device)return;
+  syncMuteChip();
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{};
   const stale=!streamIsActive();
   const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:d.imu?.posture_label||postureNames[d.imu?.posture]||'未知',temp:val(env.temp_c,1),humi:val(env.humi_pct),lux:val(env.lux),'render-fps':val(state.chart?.getStats().fps)};
@@ -463,7 +486,7 @@ async function openDeviceManager(id, tab='basic') {
 }
 function syncBadge(value) {return badge(({synced:'已同步',pending:'等待设备确认',offline:'离线待同步'})[value]||'等待同步',value==='synced'?'':'warn');}
 function updateConfigSync() {if($('#config-sync')){const shadow=state.managedId===state.device?.device_id?state.device.config_shadow:state.managedConfig;$('#config-sync').innerHTML=syncBadge(shadow?.sync_state);}}
-function muteStateHtml(device) {const detail=device.mute_active&&device.mute_since_ms?`自 ${fmt(device.mute_since_ms,true)} 起${device.mute_source?` · ${esc(({remote_cmd:'云端指令',ap3216c_wave:'挥手',key:'按键',device:'设备上报'})[device.mute_source]||device.mute_source)}`:''}`:'静音状态以设备最近一次上报为准';return `${badge(device.mute_active?'已静音':'未静音',device.mute_active?'warn':'neutral')}${device.sos_active?badge('SOS 激活中','critical'):''}<span class="muted" style="font-size:.8125rem">${detail}</span>`;}
+function muteStateHtml(device) {const detail=device.mute_active&&device.mute_since_ms?muteDetail(device):'静音状态以设备最近一次上报为准';return `${badge(device.mute_active?'已静音':'未静音',device.mute_active?'warn':'neutral')}${device.sos_active?badge('SOS 激活中','critical'):''}<span class="muted" style="font-size:.8125rem">${esc(detail)}</span>`;}
 function updateManagedMuteStatus(device) {if(!device||state.managedId!==device.device_id||!$('#managed-mute-state'))return;$('#managed-mute-state').innerHTML=muteStateHtml(device);}
 const commandNames={beep:'提示音',mute:'静音',unmute:'取消静音',sos_ack:'SOS 响应',set_dac:'DAC 输出',set_cfg:'配置同步'};
 const commandStates={pending:'等待应答',sent:'已下发',acked:'设备已确认',timeout:'应答超时',offline:'设备离线',failed:'下发失败'};
@@ -498,6 +521,20 @@ async function sendCommand(button) {
     toast(message,['failed','offline','timeout'].includes(cmd.status));
     if(state.device?.device_id!==id){setTimeout(async()=>{if(!$('#commands-list')||state.managedId!==id)return;try{state.managedCommands=await state.client.getCommands(id,{limit:20});$('#commands-list').innerHTML=commandsHtml(state.managedCommands);}catch{}},2000);}
   }catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
+}
+async function unmuteDevice(button) {
+  const device=state.device;
+  if(!device?.mute_active)return;
+  if(!manage(device)){toast('当前设备仅有查看权限，无法取消静音。',true);return;}
+  if(!device.online){toast('设备离线，无法取消静音。请在设备重新连接后再试。',true);return;}
+  if(button.getAttribute('aria-busy')==='true')return;
+  button.setAttribute('aria-busy','true');
+  try{
+    const cmd=await state.client.command(device.device_id,'unmute',{});
+    const failed=['failed','offline','timeout'].includes(cmd.status);
+    toast(failed?`取消静音失败：${commandStates[cmd.status]||'指令未下发'}。`:'取消静音指令已下发，状态以设备上报为准。',failed);
+  }catch(e){toast(errorText(e),true);}
+  finally{if(button.isConnected)button.removeAttribute('aria-busy');}
 }
 function openConnect(tab='login',saved=null) {
   const data=saved||{username:''};
@@ -568,6 +605,7 @@ async function handleAction(event) {
     else if(action==='credentials')await openCredentials(target.dataset.id);
     else if(action==='delete-device'){const id=target.dataset.id;confirmAction('删除设备',`删除 ${id} 后，将断开设备连接并移除设备归属、成员及分享链接。确定继续？`,'删除设备',async()=>{const formElement=$('#confirm-form');await state.client.deleteDevice(id);if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('设备已删除。');});}
     else if(action==='send-command')await sendCommand(target);
+    else if(action==='unmute-device')await unmuteDevice(target);
     else if(action==='settings-tab'){state.settingsTab=target.dataset.tab;renderPage();}
     else if(action==='account'){state.settingsTab='account';if(state.route==='settings')renderPage();else location.hash='#/settings';}
     else if(action==='preference-seconds'){prefs.seconds=Number(target.value);savePrefs();toast('波形窗口偏好已保存。');}

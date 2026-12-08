@@ -331,3 +331,18 @@ test('duplicate, invalid and wrong-device messages cannot establish false freshn
   assert.equal(h.state.blocks.length, 1);
   assert.equal(h.state.chart.streaming, false);
 });
+
+test('mute telemetry exposes the header mute control and clears it after unmute', () => {
+  const h = monitor();
+  const chip = h.id('mute-chip');
+  assert.ok(chip, 'monitor page renders the mute control');
+  assert.equal(chip.classList.contains('hidden'), true);
+  h.message({ type: 'telemetry', device: device({ mute_active: true, mute_since_ms: 90000, mute_source: 'remote_cmd' }) });
+  assert.equal(chip.classList.contains('hidden'), false);
+  assert.match(chip.title, /点击取消静音/);
+  assert.match(chip.attributes.get('aria-label'), /当前设备已静音/);
+  assert.equal(chip.attributes.get('aria-disabled'), 'false');
+  h.message({ type: 'telemetry', device: device({ mute_active: false, mute_since_ms: null, mute_source: null }) });
+  assert.equal(chip.classList.contains('hidden'), true);
+  assert.match(h.id('mute-status-live').textContent, /解除静音/);
+});
