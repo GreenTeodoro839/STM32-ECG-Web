@@ -3004,6 +3004,48 @@ class SessionManager:
     # ------------------------------------------------------------------ #
     # ACK flow / command dispatch
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _wire_cmd_params(op: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Encode non-ASCII ``beep.tts`` text as ``GBKHEX:<HEX>`` on the wire.
+
+        Fibocom L610 ``AT+GTTS`` only accepts GBK bytes; the database / UI still
+        store readable UTF-8 in ``cmd_logs``, while the wire payload sent to
+        STM32 carries ASCII or ``GBKHEX:`` (capped at 96 GBK bytes = firmware
+        ``PAGE_TEXT_MAX``, without splitting multi-byte GBK characters).
+        """
+        if op != "beep":
+            return params
+        raw_tts = params.get("tts")
+        if not isinstance(raw_tts, str):
+            return params
+        text = raw_tts.strip()
+        if not text:
+            wire = dict(params)
+            wire.pop("tts", None)
+            return wire
+        if text.startswith("GBKHEX:"):
+            return params
+        if len(text) <= 96 and all(
+            0x20 <= ord(ch) <= 0x7E and ch != '"' for ch in text
+        ):
+            return params
+        cleaned = text.replace("\r", " ").replace("\n", " ").replace('"', "")
+        gbk_chunks: list[bytes] = []
+        used = 0
+        for ch in cleaned:
+            try:
+                encoded = ch.encode("gbk")
+            except UnicodeEncodeError:
+                continue
+            if used + len(encoded) > 96:
+                break
+            gbk_chunks.append(encoded)
+            used += len(encoded)
+        wire = dict(params)
+        if gbk_chunks:
+            wire["tts"] = "GBKHEX:" + b"".join(gbk_chunks).hex().upper()
+        return wire
+
     async def send_command(
         self,
         device_id: str,
@@ -3049,9 +3091,10 @@ class SessionManager:
             "sent_mono": time.monotonic(),
             "row": row,
         }
+        wire_params = self._wire_cmd_params(op, params)
         try:
             await session.conn.send_json(
-                protocol.CMD, {"cmd_id": cmd_id, "op": op, "params": params}
+                protocol.CMD, {"cmd_id": cmd_id, "op": op, "params": wire_params}
             )
         except Exception as exc:
             session.pending_cmds.pop(cmd_id, None)

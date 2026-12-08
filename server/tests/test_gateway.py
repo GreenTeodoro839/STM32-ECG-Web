@@ -2032,3 +2032,52 @@ async def test_heartbeat_marks_silent_device_offline(tmp_path):
         )
         assert manager.online_count() == 0
         assert await dev.wait_closed(timeout=2.0)
+
+
+async def test_beep_tts_encodes_chinese_as_gbkhex_on_wire(
+    client, gateway, store, auth_headers
+):
+    """Non-ASCII beep.tts must go on the wire as GBKHEX while logs stay UTF-8."""
+    dev = await connect_device(gateway, boot_id="boot-tts", tick_ms=10_000)
+    try:
+        # 1. Chinese text -> GBKHEX on wire, UTF-8 in HTTP response & cmd_logs
+        resp = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "beep", "params": {"pattern": "page", "tts": "测试信息"}},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200
+        cmd = resp.json()
+        assert cmd["params"]["tts"] == "测试信息"
+        frame = await dev.recv_type(protocol.CMD)
+        expected_hex = "测试信息".encode("gbk").hex().upper()
+        assert frame.json["params"]["tts"] == f"GBKHEX:{expected_hex}"
+        logged = store.get_cmd(cmd["cmd_id"])
+        assert json.loads(logged["params_json"])["tts"] == "测试信息"
+
+        # 2. Pure ASCII passes through untouched
+        resp2 = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "beep", "params": {"pattern": "short", "tts": "Room 302 OK"}},
+            headers=auth_headers,
+        )
+        assert resp2.status_code == 200
+        frame2 = await dev.recv_type(protocol.CMD)
+        assert frame2.json["params"]["tts"] == "Room 302 OK"
+
+        # 3. Overlong Chinese (>48 chars = 96 GBK bytes) truncates cleanly on char boundary
+        long_text = "请立即测量血压" * 10  # 70 chars = 140 GBK bytes
+        resp3 = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "beep", "params": {"pattern": "page", "tts": long_text}},
+            headers=auth_headers,
+        )
+        assert resp3.status_code == 200
+        frame3 = await dev.recv_type(protocol.CMD)
+        wire_tts = frame3.json["params"]["tts"]
+        assert wire_tts.startswith("GBKHEX:")
+        raw_gbk = bytes.fromhex(wire_tts[len("GBKHEX:") :])
+        assert len(raw_gbk) <= 96
+        assert raw_gbk.decode("gbk") == long_text[:48]
+    finally:
+        await dev.close()
