@@ -141,8 +141,8 @@ export class ApiClient {
   }
   async getNotifyLogs(query = {}) { return (await this.request(`/api/notify-logs${queryString(query)}`)).logs || []; }
   createDevice(body) { return this.request('/api/devices', { method: 'POST', body }); }
-  bindDevice(body) { return this.request('/api/devices/bind', { method: 'POST', body }); }
-  updateDevice(id, body) { return this.request(`/api/devices/${segment(id)}`, { method: 'PATCH', body: pick(body, ['bed_name', 'patient_note']) }); }
+  pairDevice(id, body) { return this.request(`/api/devices/${segment(id)}/pair`, { method: 'POST', body }); }
+  updateDevice(id, body) { return this.request(`/api/devices/${segment(id)}`, { method: 'PATCH', body: pick(body, ['bed_name', 'patient_note', 'iotda_host', 'iotda_port', 'iotda_device_id', 'iotda_secret']) }); }
   deleteDevice(id) { return this.request(`/api/devices/${segment(id)}`, { method: 'DELETE' }); }
   getCredentials(id) { return this.request(`/api/devices/${segment(id)}/credentials`); }
   exportCsv(id, query = {}) { return this.request(`/api/devices/${segment(id)}/export.csv${queryString(query)}`, { blob: true, timeout: 45000 }); }

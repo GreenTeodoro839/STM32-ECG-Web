@@ -14,6 +14,7 @@ able to survive sticky packets, split packets, garbage bytes and CRC errors.
 from __future__ import annotations
 
 import json
+import re
 import struct
 from dataclasses import dataclass
 from typing import Any, Iterable
@@ -36,6 +37,10 @@ TELEMETRY = 0x12
 EVENT = 0x13
 CMD = 0x83
 CMD_ACK = 0x03
+PAIR_REQ = 0x04
+PAIR_ACK = 0x05
+PAIR_CODE = 0x84
+PAIR_CFG = 0x85
 
 TYPE_NAMES: dict[int, str] = {
     HELLO: "HELLO",
@@ -49,8 +54,22 @@ TYPE_NAMES: dict[int, str] = {
     EVENT: "EVENT",
     CMD: "CMD",
     CMD_ACK: "CMD_ACK",
+    PAIR_REQ: "PAIR_REQ",
+    PAIR_ACK: "PAIR_ACK",
+    PAIR_CODE: "PAIR_CODE",
+    PAIR_CFG: "PAIR_CFG",
 }
 VALID_TYPES = frozenset(TYPE_NAMES)
+
+# pairing fields are constrained by the STM32 ``'P4'`` EEPROM record (192 B)
+PAIR_CODE_TTL_S = 300
+PAIR_DEVICE_ID_MAX = 32
+PAIR_TOKEN_MAX = 64
+PAIR_IOTDA_HOST_MAX = 120
+PAIR_IOTDA_DEVICE_ID_MAX = 64
+PAIR_IOTDA_SECRET_MAX = 32
+PAIR_TOTAL_BYTES_MAX = 181
+PAIR_CODE_RE = re.compile(r"^[0-9]{6}$")
 
 # flag bits ----------------------------------------------------------------
 CAPABILITIES = ("ecg", "imu", "env", "sos", "sdram", "4g", "cmd", "eeprom")
@@ -404,6 +423,126 @@ def decode_ecg_backfill(payload: bytes | bytearray) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Pairing payload validation ('P4' EEPROM layout)
+# ---------------------------------------------------------------------------
+def _pair_string(value: Any, field: str, max_bytes: int, *, required: bool) -> str:
+    if value is None:
+        value = ""
+    if not isinstance(value, str):
+        raise ProtocolError(f"{field} 必须是字符串")
+    if required and not value:
+        raise ProtocolError(f"{field} 不能为空")
+    if len(value.encode("utf-8")) > max_bytes:
+        raise ProtocolError(f"{field} 超过 {max_bytes} 字节")
+    for char in value:
+        code = ord(char)
+        if code < 0x20 or code > 0x7E or char in ('"', "\\"):
+            raise ProtocolError(
+                f"{field} 只允许可见 ASCII 字符（0x20..0x7E），"
+                "且不能包含双引号或反斜杠"
+            )
+    return value
+
+
+def normalize_iotda_config(
+    *,
+    host: Any = "",
+    port: Any = 0,
+    device_id: Any = "",
+    secret: Any = "",
+) -> dict[str, Any]:
+    """Validate and normalise the optional Huawei IoTDA fields.
+
+    All four fields empty (or the UI's default port 1883) means IoTDA is
+    disabled: the device receives ``""``/``0`` and clears its EEPROM section.
+    Any other combination requires host/device_id/secret together and a port
+    in ``1..65535`` (default 1883).
+    """
+    host = _pair_string(host, "iotda_host", PAIR_IOTDA_HOST_MAX, required=False)
+    device_id = _pair_string(
+        device_id, "iotda_device_id", PAIR_IOTDA_DEVICE_ID_MAX, required=False
+    )
+    secret = _pair_string(
+        secret, "iotda_secret", PAIR_IOTDA_SECRET_MAX, required=False
+    )
+    if port is None or port == "":
+        port = 0
+    if isinstance(port, bool):
+        raise ProtocolError("iotda_port 必须为 1..65535 的整数")
+    if isinstance(port, float) and not port.is_integer():
+        raise ProtocolError("iotda_port 必须为 1..65535 的整数")
+    try:
+        port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("iotda_port 必须为 1..65535 的整数") from exc
+    enabled = bool(host or device_id or secret) or port not in (0, 1883)
+    if not enabled:
+        return {
+            "iotda_host": "",
+            "iotda_port": 0,
+            "iotda_device_id": "",
+            "iotda_secret": "",
+        }
+    if not host or not device_id or not secret:
+        raise ProtocolError(
+            "启用华为云时 iotda_host、iotda_device_id、iotda_secret 必须全部填写"
+        )
+    if not 1 <= port <= 65535:
+        raise ProtocolError("iotda_port 必须为 1..65535 的整数")
+    return {
+        "iotda_host": host,
+        "iotda_port": 1883 if port == 0 else port,
+        "iotda_device_id": device_id,
+        "iotda_secret": secret,
+    }
+
+
+def validate_pair_config(
+    *,
+    device_id: Any,
+    token: Any,
+    iotda_host: Any = "",
+    iotda_port: Any = 0,
+    iotda_device_id: Any = "",
+    iotda_secret: Any = "",
+) -> dict[str, Any]:
+    """Validate a PAIR_CFG payload against the STM32 ``'P4'`` record."""
+    device_id = _pair_string(
+        device_id, "device_id", PAIR_DEVICE_ID_MAX, required=True
+    )
+    token = _pair_string(token, "token", PAIR_TOKEN_MAX, required=True)
+    iotda = normalize_iotda_config(
+        host=iotda_host,
+        port=iotda_port,
+        device_id=iotda_device_id,
+        secret=iotda_secret,
+    )
+    strings = (
+        device_id,
+        token,
+        iotda["iotda_host"],
+        iotda["iotda_device_id"],
+        iotda["iotda_secret"],
+    )
+    total = sum(len(value.encode("utf-8")) for value in strings)
+    if total > PAIR_TOTAL_BYTES_MAX:
+        raise ProtocolError(
+            f"配对配置总长度 {total} B 超过 {PAIR_TOTAL_BYTES_MAX} B，"
+            "无法写入设备 EEPROM"
+        )
+    return {"device_id": device_id, "token": token, **iotda}
+
+
+def validate_pair_code(code: Any) -> str:
+    if not isinstance(code, str):
+        code = "" if code is None else str(code)
+    code = code.strip()
+    if not PAIR_CODE_RE.match(code):
+        raise ProtocolError("配对码必须为 6 位数字")
+    return code
+
+
+# ---------------------------------------------------------------------------
 # Small cloud-side frame builders
 # ---------------------------------------------------------------------------
 def build_hello_ack(
@@ -524,6 +663,85 @@ def build_cmd_ack(
         body["saved_eeprom"] = bool(saved_eeprom)
     body["message"] = message
     return build_json_frame(CMD_ACK, body, seq=seq, tick_ms=tick_ms, flags=flags)
+
+
+def build_pair_req(
+    hw_uid: str,
+    fw: str = "2.0.0",
+    *,
+    seq: int = 0,
+    tick_ms: int = 0,
+    flags: int = 0,
+) -> bytes:
+    return build_json_frame(
+        PAIR_REQ,
+        {"hw_uid": str(hw_uid)[:64], "fw": str(fw)[:32]},
+        seq=seq,
+        tick_ms=tick_ms,
+        flags=flags,
+    )
+
+
+def build_pair_ack(
+    *,
+    ok: bool = True,
+    message: str = "saved",
+    seq: int = 0,
+    tick_ms: int = 0,
+    flags: int = 0,
+) -> bytes:
+    return build_json_frame(
+        PAIR_ACK,
+        {"ok": bool(ok), "message": str(message)[:255]},
+        seq=seq,
+        tick_ms=tick_ms,
+        flags=flags,
+    )
+
+
+def build_pair_code(
+    code: str,
+    *,
+    ok: bool = True,
+    expires_s: int = PAIR_CODE_TTL_S,
+    seq: int = 0,
+    tick_ms: int = 0,
+    flags: int = 0,
+) -> bytes:
+    return build_json_frame(
+        PAIR_CODE,
+        {
+            "ok": bool(ok),
+            "code": validate_pair_code(code) if ok else str(code)[:6],
+            "expires_s": int(expires_s),
+        },
+        seq=seq,
+        tick_ms=tick_ms,
+        flags=flags,
+    )
+
+
+def build_pair_cfg(
+    *,
+    device_id: str,
+    token: str,
+    iotda_host: str = "",
+    iotda_port: int = 0,
+    iotda_device_id: str = "",
+    iotda_secret: str = "",
+    seq: int = 0,
+    tick_ms: int = 0,
+    flags: int = 0,
+) -> bytes:
+    body = validate_pair_config(
+        device_id=device_id,
+        token=token,
+        iotda_host=iotda_host,
+        iotda_port=iotda_port,
+        iotda_device_id=iotda_device_id,
+        iotda_secret=iotda_secret,
+    )
+    return build_json_frame(PAIR_CFG, body, seq=seq, tick_ms=tick_ms, flags=flags)
 
 
 def build_hello(

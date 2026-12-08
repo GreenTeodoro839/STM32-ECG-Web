@@ -116,6 +116,11 @@ async def test_zero_provisioned_devices_then_dynamic_tcp_connection(
             "device_id": device_id,
             "device_token": device_token,
             "tcp_port": empty_gateway.port,
+            "iotda_host": "",
+            "iotda_port": 1883,
+            "iotda_device_id": "",
+            "iotda_secret": "",
+            "iotda_configured": False,
         }
 
         # Rotate the device token: the old one is rejected, the new one works.
@@ -218,71 +223,3 @@ async def test_optional_request_bodies(empty_client, empty_app):
     )
     assert ack.status_code == 200, ack.text
     assert ack.json()["event"]["ack_by"] == "alice"
-
-
-async def test_bind_flow_for_unclaimed_whitelist_device(client, app_env):
-    settings = app_env.state.settings
-    assert settings.devices == {"ecg-01": "token-1", "ecg-02": "token-2"}
-    alice = await register_user(client, "alice")
-    bob = await register_user(client, "bob")
-
-    unknown = await client.post(
-        "/api/devices/bind",
-        json={"device_id": "ecg-99", "device_token": "x"},
-        headers=alice["headers"],
-    )
-    assert unknown.status_code == 404
-
-    wrong = await client.post(
-        "/api/devices/bind",
-        json={"device_id": "ecg-02", "device_token": "wrong"},
-        headers=bob["headers"],
-    )
-    assert wrong.status_code == 403
-
-    bound = await client.post(
-        "/api/devices/bind",
-        json={
-            "device_id": "ecg-01",
-            "device_token": "token-1",
-            "bed_name": "主卧监护",
-            "patient_note": "母亲",
-        },
-        headers=alice["headers"],
-    )
-    assert bound.status_code == 200, bound.text
-    assert bound.json()["device"]["my_role"] == "owner"
-    assert bound.json()["device"]["owner_username"] == "alice"
-    assert bound.json()["device"]["bed_name"] == "主卧监护"
-    assert bound.json()["device"]["patient_note"] == "母亲"
-
-    conflict = await client.post(
-        "/api/devices/bind",
-        json={"device_id": "ecg-01", "device_token": "token-1"},
-        headers=bob["headers"],
-    )
-    assert conflict.status_code == 409
-
-    bob_bound = await client.post(
-        "/api/devices/bind",
-        json={"device_id": "ecg-02", "device_token": "token-2"},
-        headers=bob["headers"],
-    )
-    assert bob_bound.status_code == 200
-    assert bob_bound.json()["device"]["device_id"] == "ecg-02"
-
-    # Each account only lists its own claimed device.
-    alice_devices = await client.get("/api/devices", headers=alice["headers"])
-    bob_devices = await client.get("/api/devices", headers=bob["headers"])
-    assert [item["device_id"] for item in alice_devices.json()["devices"]] == [
-        "ecg-01"
-    ]
-    assert [item["device_id"] for item in bob_devices.json()["devices"]] == ["ecg-02"]
-
-    # Claimed devices can immediately connect over TCP with the stored token.
-    dev = await TcpDevice.connect("127.0.0.1", app_env.state.gateway.port)
-    try:
-        await dev.hello("ecg-01", "token-1", boot_id="boot-bind", tick_ms=100)
-        assert app_env.state.manager.get("ecg-01").online is True
-    finally:
-        await dev.close()

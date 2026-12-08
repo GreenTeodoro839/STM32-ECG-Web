@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 
 from .models import WAVE_KINDS
 
-__all__ = ["Store", "DatabaseError", "DuplicateError"]
+__all__ = ["Store", "DatabaseError", "DuplicateError", "iotda_configured"]
 
 
 class DatabaseError(RuntimeError):
@@ -35,6 +35,15 @@ def _now_ms() -> int:
 
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def iotda_configured(row: dict[str, Any]) -> bool:
+    """A device only counts as IoTDA-enabled when the whole triple is stored."""
+    return bool(
+        row.get("iotda_host")
+        and row.get("iotda_device_id")
+        and row.get("iotda_secret")
+    )
 
 
 EVENT_COLUMNS = (
@@ -231,6 +240,10 @@ class Store:
                 capabilities_json TEXT,
                 desired_json TEXT,
                 reported_json TEXT,
+                iotda_host VARCHAR(128) NOT NULL DEFAULT '',
+                iotda_port INTEGER NOT NULL DEFAULT 1883,
+                iotda_device_id VARCHAR(128) NOT NULL DEFAULT '',
+                iotda_secret VARCHAR(128) NOT NULL DEFAULT '',
                 last_seen_ms BIGINT NOT NULL DEFAULT 0,
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
@@ -451,6 +464,10 @@ class Store:
             additions = {
                 "device_token": "VARCHAR(64) NULL",
                 "owner_user_id": "BIGINT NULL",
+                "iotda_host": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "iotda_port": "INTEGER NOT NULL DEFAULT 1883",
+                "iotda_device_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "iotda_secret": "VARCHAR(128) NOT NULL DEFAULT ''",
             }
             for name, ddl in additions.items():
                 if name in existing:
@@ -469,6 +486,10 @@ class Store:
         for name, ddl in (
             ("device_token", "VARCHAR(64)"),
             ("owner_user_id", "BIGINT"),
+            ("iotda_host", "VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("iotda_port", "INTEGER NOT NULL DEFAULT 1883"),
+            ("iotda_device_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("iotda_secret", "VARCHAR(128) NOT NULL DEFAULT ''"),
         ):
             if name not in existing:
                 self._execute(f"ALTER TABLE devices ADD COLUMN {name} {ddl}")
@@ -540,6 +561,10 @@ class Store:
         default_config: dict[str, Any],
         device_token: str | None = None,
         owner_user_id: int | None = None,
+        iotda_host: str = "",
+        iotda_port: int = 1883,
+        iotda_device_id: str = "",
+        iotda_secret: str = "",
     ) -> dict[str, Any]:
         """Insert a brand-new device; raises :class:`DatabaseError` on duplicate."""
         now = _now_ms()
@@ -549,8 +574,9 @@ class Store:
                 INSERT INTO devices
                     (device_id, bed_name, patient_note, device_token,
                      owner_user_id, capabilities_json, desired_json,
-                     reported_json, created_at_ms, updated_at_ms)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     reported_json, iotda_host, iotda_port, iotda_device_id,
+                     iotda_secret, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     device_id,
@@ -561,6 +587,10 @@ class Store:
                     "[]",
                     _dumps(default_config),
                     None,
+                    iotda_host,
+                    int(iotda_port or 1883),
+                    iotda_device_id,
+                    iotda_secret,
                     now,
                     now,
                 ),
@@ -593,6 +623,10 @@ class Store:
             "desired_json",
             "reported_json",
             "last_seen_ms",
+            "iotda_host",
+            "iotda_port",
+            "iotda_device_id",
+            "iotda_secret",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if "capabilities" in fields:

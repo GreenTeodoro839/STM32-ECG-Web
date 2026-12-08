@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import sqlite3
 import struct
 
 import pytest
 
 from app.models import default_config
-from app.store import Store
+from app.store import Store, iotda_configured
 
 
 @pytest.fixture
@@ -224,3 +225,74 @@ def test_schema_is_idempotent(tmp_path):
     store.init_schema()
     store.init_schema()
     store.close()
+
+
+def test_iotda_columns_are_added_to_an_old_database(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE devices (
+            device_id VARCHAR(64) NOT NULL PRIMARY KEY,
+            bed_name VARCHAR(128) NOT NULL DEFAULT '',
+            patient_note VARCHAR(512) NOT NULL DEFAULT '',
+            desired_json TEXT,
+            reported_json TEXT,
+            last_seen_ms BIGINT NOT NULL DEFAULT 0,
+            created_at_ms BIGINT NOT NULL DEFAULT 0,
+            updated_at_ms BIGINT NOT NULL DEFAULT 0
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO devices (device_id, bed_name) VALUES ('ecg-old', '旧床')"
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(f"sqlite:///{path.as_posix()}", base_dir=tmp_path)
+    try:
+        store.init_schema()
+        row = store.get_device("ecg-old")
+        assert row is not None
+        assert row["iotda_host"] == ""
+        assert row["iotda_port"] == 1883
+        assert row["iotda_device_id"] == ""
+        assert row["iotda_secret"] == ""
+        assert iotda_configured(row) is False
+
+        store.update_device_fields(
+            "ecg-old",
+            iotda_host="iotda.example.com",
+            iotda_port=8883,
+            iotda_device_id="stm32-old",
+            iotda_secret="secret",
+        )
+        updated = store.get_device("ecg-old")
+        assert updated["bed_name"] == "旧床"
+        assert updated["iotda_host"] == "iotda.example.com"
+        assert updated["iotda_port"] == 8883
+        assert updated["iotda_device_id"] == "stm32-old"
+        assert updated["iotda_secret"] == "secret"
+        assert iotda_configured(updated) is True
+    finally:
+        store.close()
+
+
+def test_create_device_persists_iotda_fields(db: Store):
+    row = db.create_device(
+        "ecg-iotda",
+        "云端床",
+        "备注",
+        default_config=default_config(),
+        device_token="t" * 32,
+        iotda_host="iotda.example.com",
+        iotda_port=8883,
+        iotda_device_id="stm32-001",
+        iotda_secret="secret",
+    )
+    assert row["iotda_host"] == "iotda.example.com"
+    assert row["iotda_port"] == 8883
+    assert row["iotda_device_id"] == "stm32-001"
+    assert row["iotda_secret"] == "secret"
+    assert iotda_configured(row) is True

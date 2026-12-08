@@ -46,9 +46,10 @@ uvicorn app.main:app --host 127.0.0.1 --port 8010
 - HTTP / WebSocket：`127.0.0.1:8010`（生产由 Nginx 反代 `/api/`、`/ws/`）
 
 **不预置/自动绑定任何设备**：`ECG_DEVICES` 默认留空（仅作为可选未认领白名单）。
-用户注册/登录后通过 `POST /api/devices` 添加新设备，或通过
-`POST /api/devices/bind` 使用设备 ID + 密钥认领已有设备；新设备可立即连接
-TCP `:9000`，无需重启后端。若同时配置 `ECG_ADMIN_USER` / `ECG_ADMIN_PASS`，
+用户注册/登录后通过 `POST /api/devices` 添加设备：设备开机时按住 `KEY1 + KEY2`
+进入配对模式并显示 6 位配对码，Web 端输入配对码后云端把 `device_id`、接入密钥
+与可选华为云 IoTDA 配置写入板子 EEPROM，设备确认后自动重启上线。新设备可立即
+连接 TCP `:9000`，无需重启后端。若同时配置 `ECG_ADMIN_USER` / `ECG_ADMIN_PASS`，
 首次启动仅创建该管理员账号，不会绑定设备。
 
 SQLite 数据目录会自动创建；MariaDB 仅需先建库与账号，表结构在启动时自动创建：

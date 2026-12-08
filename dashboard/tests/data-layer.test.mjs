@@ -15,6 +15,47 @@ test('a new, disconnected device has no invented monitoring history', async () =
   demo.close();
 });
 
+test('pair-code creation brings the demo device online and re-pairing rotates its token', async () => {
+  const demo = new DemoClient();
+  assert.equal(demo.bindDevice, undefined);
+  const created = await demo.createDevice({
+    device_id: 'pair-demo', bed_name: '配对床', pair_code: '482915',
+    iotda_host: 'iotda.example.com', iotda_port: 8883,
+    iotda_device_id: 'stm32-001', iotda_secret: 'secret',
+  });
+  assert.equal(created.device.online, true);
+  assert.equal(created.device.iotda_configured, true);
+  assert.equal(created.device.device_token, undefined);
+  assert.equal(created.device.iotda_secret, undefined);
+  assert.ok(created.device_token);
+  let credentials = await demo.getCredentials('pair-demo');
+  assert.equal(credentials.iotda_host, 'iotda.example.com');
+  assert.equal(credentials.iotda_device_id, 'stm32-001');
+  assert.equal(credentials.iotda_secret, 'secret');
+  const oldToken = credentials.device_token;
+
+  const paired = await demo.pairDevice('pair-demo', {
+    pair_code: '000000', rotate_token: true,
+    iotda_host: '', iotda_port: 1883, iotda_device_id: '', iotda_secret: '',
+  });
+  assert.equal(paired.pairing.ok, true);
+  assert.equal(paired.device.iotda_configured, false);
+  credentials = await demo.getCredentials('pair-demo');
+  assert.notEqual(credentials.device_token, oldToken);
+  assert.equal(credentials.iotda_host, '');
+
+  await assert.rejects(
+    demo.createDevice({ device_id: 'bad-pair', bed_name: 'x', pair_code: '123' }),
+    error => error instanceof ApiError && error.status === 422,
+  );
+  await assert.rejects(
+    demo.pairDevice('pair-demo', { pair_code: '123456', iotda_host: 'only-host' }),
+    error => error instanceof ApiError && error.status === 422,
+  );
+  await demo.deleteDevice('pair-demo');
+  demo.close();
+});
+
 test('acknowledgement preserves the event state and replay identity', async () => {
   const demo = new DemoClient();
   const event = (await demo.getEvents('ecg-01')).find(item => !item.ack_at_ms && item.has_wave);
@@ -68,6 +109,33 @@ test('API adapters preserve authorization and unwrap only documented collections
     assert.equal(requests[1].url, 'https://example.com/api/devices/device%2Fspace/rules');
     assert.equal(requests[0].options.credentials, 'omit');
     api.logout(); assert.equal(api.token, '');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('ApiClient sends pairing payloads and drops the legacy bind endpoint', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return new Response(JSON.stringify({ device: { device_id: 'ecg-x' }, pairing: { ok: true } }), { headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const api = new ApiClient({ baseUrl: 'https://example.com', token: 'opaque-token' });
+    assert.equal(api.bindDevice, undefined);
+    await api.createDevice({ device_id: 'ecg-x', bed_name: '床', pair_code: '482915', iotda_host: 'iotda.example.com', iotda_port: 8883, iotda_device_id: 'stm32-001', iotda_secret: 'secret' });
+    const created = JSON.parse(requests[0].options.body);
+    assert.equal(requests[0].url, 'https://example.com/api/devices');
+    assert.equal(created.pair_code, '482915');
+    assert.equal(created.iotda_secret, 'secret');
+
+    await api.pairDevice('device/space', { pair_code: '654321', rotate_token: true });
+    assert.equal(requests[1].url, 'https://example.com/api/devices/device%2Fspace/pair');
+    assert.equal(requests[1].options.method, 'POST');
+    assert.deepEqual(JSON.parse(requests[1].options.body), { pair_code: '654321', rotate_token: true });
+
+    await api.updateDevice('ecg-x', { bed_name: '新床', iotda_host: 'h', iotda_port: 8883, iotda_device_id: 'd', iotda_secret: 's', ignored: true });
+    assert.deepEqual(JSON.parse(requests[2].options.body), { bed_name: '新床', iotda_host: 'h', iotda_port: 8883, iotda_device_id: 'd', iotda_secret: 's' });
+    api.logout();
   } finally { globalThis.fetch = originalFetch; }
 });
 

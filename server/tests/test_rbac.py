@@ -130,6 +130,11 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
             f"/api/devices/{device_id}/shares",
             {"label": "viewer share"},
         ),
+        (
+            "post",
+            f"/api/devices/{device_id}/pair",
+            {"pair_code": "123456"},
+        ),
         ("get", f"/api/devices/{device_id}/members", None),
         ("get", f"/api/devices/{device_id}/shares", None),
     ):
@@ -201,6 +206,16 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
         ("delete", f"/api/devices/{device_id}", None),
         ("get", f"/api/devices/{device_id}/credentials", None),
         ("post", f"/api/devices/{device_id}/rotate-token", None),
+        (
+            "post",
+            f"/api/devices/{device_id}/pair",
+            {"pair_code": "123456"},
+        ),
+        (
+            "patch",
+            f"/api/devices/{device_id}",
+            {"iotda_host": "iot.example.com"},
+        ),
     ):
         response = (
             await getattr(client, method)(path, json=body, headers=carol["headers"])

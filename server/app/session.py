@@ -14,6 +14,7 @@ import contextlib
 import hmac
 import json
 import logging
+import secrets
 import struct
 import time
 from collections import deque
@@ -40,7 +41,7 @@ from .models import (
     rhythm_label,
 )
 from .rules import RuleEvaluator
-from .store import Store
+from .store import Store, iotda_configured
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,30 @@ WS_QUEUE_MAX = 512
 
 #: Fire-and-forget commands: forwarded to the device, never written to cmd_logs.
 TRANSIENT_COMMANDS = frozenset({"mute", "unmute"})
+
+
+# ---------------------------------------------------------------------------
+# Pairing (6-digit code -> PAIR_CFG -> device writes 'P4' EEPROM)
+# ---------------------------------------------------------------------------
+class PairingError(RuntimeError):
+    """A pairing request that cannot be completed; ``status_code`` maps to HTTP."""
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = int(status_code)
+        self.detail = str(detail)
+
+
+@dataclass
+class PairingSession:
+    code: str
+    conn: Any
+    hw_uid: str
+    fw: str
+    created_mono: float
+    expires_mono: float
+    in_flight: bool = False
+    ack_future: asyncio.Future | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -240,6 +265,9 @@ class DeviceSession:
         self.owner_username: str | None = None
         self.member_roles: dict[int, str] = {}
         self.created_at_ms: int = 0
+        # Huawei IoTDA credentials live in the devices table; snapshots only
+        # expose this safe boolean summary.
+        self.iotda_configured = False
         # custom alarm rule engine
         self.evaluator = RuleEvaluator(self)
 
@@ -633,6 +661,8 @@ class SessionManager:
         self._cmd_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._background: set[asyncio.Task] = set()
         self._transient_cmd_seq = 0
+        #: 6-digit pairing code -> in-memory pairing state (never persisted).
+        self.pairings: dict[str, PairingSession] = {}
 
     # ------------------------------------------------------------------ #
     def now_ms(self) -> int:
@@ -748,6 +778,7 @@ class SessionManager:
         session.bed_name = row.get("bed_name") or default_bed_name(device_id)
         session.patient_note = row.get("patient_note") or ""
         session.created_at_ms = int(row.get("created_at_ms") or 0)
+        session.iotda_configured = iotda_configured(row)
         owner_id = row.get("owner_user_id")
         if owner_id is not None:
             session.owner_user_id = int(owner_id)
@@ -814,6 +845,7 @@ class SessionManager:
         else:
             session.bed_name = row.get("bed_name") or session.bed_name
             session.patient_note = row.get("patient_note") or ""
+            session.iotda_configured = iotda_configured(row)
             owner_id = row.get("owner_user_id")
             if owner_id is not None:
                 session.owner_user_id = int(owner_id)
@@ -849,6 +881,187 @@ class SessionManager:
         await asyncio.to_thread(
             self.store.update_device_fields, device_id, device_token=str(new_token)
         )
+
+    async def update_device_iotda(
+        self, device_id: str, fields: dict[str, Any]
+    ) -> None:
+        """Persist the cloud-side Huawei IoTDA fields and refresh the snapshot."""
+        await asyncio.to_thread(
+            self.store.update_device_fields, device_id, **fields
+        )
+        session = self.sessions.get(device_id)
+        if session is not None:
+            session.iotda_configured = iotda_configured(fields)
+            self._broadcast_telemetry(session)
+
+    # ------------------------------------------------------------------ #
+    # pairing sessions (6-digit code -> PAIR_CFG -> PAIR_ACK)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _fail_pairing(pairing: PairingSession, error: PairingError) -> None:
+        future = pairing.ack_future
+        pairing.ack_future = None
+        pairing.in_flight = False
+        if future is not None and not future.done():
+            future.set_exception(error)
+
+    def _purge_expired_pairings(self) -> None:
+        now = time.monotonic()
+        for code, pairing in list(self.pairings.items()):
+            if pairing.expires_mono > now:
+                continue
+            self.pairings.pop(code, None)
+            self._fail_pairing(
+                pairing,
+                PairingError(404, "配对码已过期，请让设备重新进入配对模式"),
+            )
+
+    def _pairing_for_conn(self, conn: Any) -> PairingSession | None:
+        for pairing in self.pairings.values():
+            if pairing.conn is conn:
+                return pairing
+        return None
+
+    def start_pairing(
+        self, conn: Any, payload: dict[str, Any], ttl_s: float = 300.0
+    ) -> dict[str, Any]:
+        """Create (or replace) the in-memory pairing session for a connection."""
+        self._purge_expired_pairings()
+        previous = self._pairing_for_conn(conn)
+        if previous is not None:
+            self.pairings.pop(previous.code, None)
+            self._fail_pairing(
+                previous, PairingError(409, "配对码已被新的配对请求替代")
+            )
+        ttl = max(0.0, float(ttl_s))
+        now = time.monotonic()
+        active = {pairing.code for pairing in self.pairings.values()}
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        for _ in range(100):
+            if code not in active:
+                break
+            code = f"{secrets.randbelow(1_000_000):06d}"
+        self.pairings[code] = PairingSession(
+            code=code,
+            conn=conn,
+            hw_uid=str(payload.get("hw_uid") or "")[:64],
+            fw=str(payload.get("fw") or "")[:32],
+            created_mono=now,
+            expires_mono=now + ttl,
+        )
+        logger.info(
+            "pairing code issued for hw_uid=%r fw=%r ttl=%.0fs",
+            self.pairings[code].hw_uid or "?",
+            self.pairings[code].fw or "?",
+            ttl,
+        )
+        return {"ok": True, "code": code, "expires_s": int(ttl_s)}
+
+    async def handle_pair_ack(
+        self, conn: Any, payload: dict[str, Any]
+    ) -> None:
+        pairing = self._pairing_for_conn(conn)
+        if pairing is None:
+            return
+        future = pairing.ack_future
+        if future is None or future.done():
+            return
+        message = str(payload.get("message") or "")[:255]
+        future.set_result(
+            {"ok": bool(payload.get("ok")), "message": message}
+        )
+
+    async def cleanup_pairing(self, conn: Any) -> None:
+        """Drop pairing state when a transport closes; never leave HTTP hanging."""
+        for code, pairing in list(self.pairings.items()):
+            if pairing.conn is not conn:
+                continue
+            self.pairings.pop(code, None)
+            self._fail_pairing(
+                pairing,
+                PairingError(409, "设备连接已断开，配对配置未确认"),
+            )
+
+    async def push_pair_config(
+        self,
+        code: str,
+        *,
+        device_id: str,
+        token: str,
+        iotda_host: str = "",
+        iotda_port: int = 0,
+        iotda_device_id: str = "",
+        iotda_secret: str = "",
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send PAIR_CFG and wait for the device's PAIR_ACK.
+
+        Raises :class:`PairingError` with an HTTP-friendly status on every
+        failure path; a successful call removes the pairing session.
+        """
+        self._purge_expired_pairings()
+        normalized = str(code or "").replace(" ", "").strip()
+        pairing = self.pairings.get(normalized)
+        if pairing is None:
+            raise PairingError(
+                404, "配对码无效或已过期，请让设备重新进入配对模式"
+            )
+        if pairing.in_flight:
+            raise PairingError(409, "该配对码正在下发配置，请稍后重试")
+        if getattr(pairing.conn, "closed", True):
+            self.pairings.pop(normalized, None)
+            raise PairingError(409, "设备连接已断开，请让设备重新进入配对模式")
+        try:
+            body = protocol.validate_pair_config(
+                device_id=device_id,
+                token=token,
+                iotda_host=iotda_host,
+                iotda_port=iotda_port,
+                iotda_device_id=iotda_device_id,
+                iotda_secret=iotda_secret,
+            )
+        except protocol.ProtocolError as exc:
+            raise PairingError(422, str(exc)) from exc
+
+        loop = asyncio.get_running_loop()
+        pairing.in_flight = True
+        pairing.ack_future = loop.create_future()
+        try:
+            await pairing.conn.send_json(protocol.PAIR_CFG, body)
+            ack = await asyncio.wait_for(
+                pairing.ack_future, timeout=max(0.05, float(timeout_s))
+            )
+        except asyncio.TimeoutError as exc:
+            pairing.in_flight = False
+            pairing.ack_future = None
+            raise PairingError(
+                504, "设备未在限时内确认配置，请检查设备后重试"
+            ) from exc
+        except PairingError:
+            pairing.in_flight = False
+            pairing.ack_future = None
+            self.pairings.pop(normalized, None)
+            raise
+        except asyncio.CancelledError:
+            pairing.in_flight = False
+            pairing.ack_future = None
+            raise
+        except (ConnectionError, OSError) as exc:
+            pairing.in_flight = False
+            pairing.ack_future = None
+            self.pairings.pop(normalized, None)
+            raise PairingError(
+                409, f"设备连接已断开，配置未下发：{exc}"
+            ) from exc
+        pairing.in_flight = False
+        pairing.ack_future = None
+        message = str(ack.get("message") or "")[:255]
+        if not ack.get("ok"):
+            raise PairingError(
+                422, f"设备未能保存配置：{message or '未知原因'}"
+            )
+        self.pairings.pop(normalized, None)
+        return {"ok": True, "code": normalized, "message": message or "saved"}
 
     async def validate(self, device_id: str, token: str) -> bool:
         """Live HELLO check against DB + memory (and the optional whitelist)."""
@@ -921,6 +1134,7 @@ class SessionManager:
             "active_alarm_count": len(active),
             "highest_severity": severity,
             "config_shadow": session.config_shadow(),
+            "iotda_configured": bool(session.iotda_configured),
             "uptime_s": int(session.uptime_s or 0),
         }
 
@@ -2143,6 +2357,11 @@ class SessionManager:
         )
 
     async def shutdown(self) -> None:
+        for pairing in list(self.pairings.values()):
+            self._fail_pairing(
+                pairing, PairingError(409, "服务正在关闭，配对配置未确认")
+            )
+        self.pairings.clear()
         for task in list(self._cmd_tasks.values()):
             task.cancel()
         self._cmd_tasks.clear()

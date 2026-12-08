@@ -10,7 +10,7 @@ ones documented in ``API_CONTRACT.md``:
 
 No devices are provisioned by default: ``ECG_DEVICES`` is an optional
 *unclaimed* whitelist only.  Devices are normally created through
-``POST /api/devices`` or claimed through ``POST /api/devices/bind``.
+``POST /api/devices`` and provisioned over the 6-digit pairing-code flow.
 """
 
 from __future__ import annotations
@@ -117,6 +117,7 @@ class Settings:
     hello_timeout_s: float = 5.0
     offline_after_s: float = 10.0
     cmd_timeout_s: float = 8.0
+    pair_timeout_s: float = 10.0
     wave_half_window_s: float = 5.0
     wave_finalize_grace_ms: int = 800
     heartbeat_interval_s: float = 1.0
@@ -179,6 +180,7 @@ class Settings:
             hello_timeout_s=get_float("ECG_HELLO_TIMEOUT_S", 5.0),
             offline_after_s=get_float("ECG_OFFLINE_AFTER_S", 10.0),
             cmd_timeout_s=get_float("ECG_CMD_TIMEOUT_S", 8.0),
+            pair_timeout_s=get_float("ECG_PAIR_TIMEOUT_S", 10.0),
             wave_half_window_s=get_float("ECG_WAVE_HALF_WINDOW_S", 5.0),
             wave_finalize_grace_ms=get_int("ECG_WAVE_FINALIZE_GRACE_MS", 800),
             heartbeat_interval_s=get_float("ECG_HEARTBEAT_INTERVAL_S", 1.0),

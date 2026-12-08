@@ -86,18 +86,24 @@ async def create_device(
     return response.json()
 
 
-async def bind_device(
-    client: Any,
-    headers: dict[str, str],
-    device_id: str,
-    device_token: str,
-    **extra: Any,
-) -> Any:
-    return await client.post(
-        "/api/devices/bind",
-        json={"device_id": device_id, "device_token": device_token, **extra},
-        headers=headers,
-    )
+async def claim_devices(
+    app: Any, user: dict[str, Any], devices: dict[str, str]
+) -> None:
+    """Claim the optional ECG_DEVICES whitelist rows for a test account.
+
+    Production accounts add devices through ``POST /api/devices`` + pairing;
+    the legacy whitelist is only a test convenience here.
+    """
+    store = app.state.store
+    manager = app.state.manager
+    user_id = int(user["id"])
+    for device_id in devices:
+        if store.get_device(device_id) is None:
+            continue
+        store.update_device_fields(device_id, owner_user_id=user_id)
+        with contextlib.suppress(Exception):
+            store.add_member(device_id, user_id, "owner")
+        await manager.register_device(device_id)
 
 
 class FakeClock:

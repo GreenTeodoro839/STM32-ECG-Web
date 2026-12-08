@@ -10,7 +10,13 @@ from httpx import AsyncClient
 from websockets.exceptions import ConnectionClosed
 
 from app import protocol
-from tests.support import TcpDevice, create_device, register_user, ws_message
+from tests.support import (
+    TcpDevice,
+    claim_devices,
+    create_device,
+    register_user,
+    ws_message,
+)
 
 
 def _close_code(exc: Exception) -> int | None:
@@ -221,28 +227,24 @@ async def test_share_link_lifecycle_vitals_events_and_replay(empty_client, empty
     ).status_code == 404
 
 
-async def _register_and_claim(port: int) -> tuple[str, dict[str, str]]:
+async def _register_and_claim(app, port: int) -> tuple[str, dict[str, str]]:
     async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
         response = await http.post(
             "/api/auth/register",
             json={"username": "alice", "password": "secret123"},
         )
         assert response.status_code == 200, response.text
-        token = response.json()["token"]
+        body = response.json()
+        token = body["token"]
         headers = {"Authorization": f"Bearer {token}"}
-        bound = await http.post(
-            "/api/devices/bind",
-            json={"device_id": "ecg-01", "device_token": "token-1"},
-            headers=headers,
-        )
-        assert bound.status_code == 200, bound.text
+        await claim_devices(app, body["user"], {"ecg-01": "token-1"})
     return token, headers
 
 
 async def test_share_websocket_is_read_only_and_filtered(live_server):
     app, port = live_server
     manager = app.state.manager
-    token, headers = await _register_and_claim(port)
+    token, headers = await _register_and_claim(app, port)
     async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
         created = await http.post(
             "/api/devices/ecg-01/shares",

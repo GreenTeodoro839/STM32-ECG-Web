@@ -78,6 +78,10 @@ typedef struct {
 | `0x13` | `EVENT` | 设备 → 云 | UTF-8 JSON | 边沿/状态变化触发 | 端侧识别的告警与事件（SOS/跌倒/心律/症状/环境/静音状态） |
 | `0x83` | `CMD` | 云 → 设备 | UTF-8 JSON | 按需下发 | 远程配置下发、SOS 确认安抚、远程蜂鸣/静音/取消静音、DAC 自测 |
 | `0x03` | `CMD_ACK` | 设备 → 云 | UTF-8 JSON | 响应 CMD | 执行结果、最新 `cfg_ver`、是否已写入 24C02 EEPROM |
+| `0x04` | `PAIR_REQ` | 设备 → 云 | UTF-8 JSON | 配对模式下每次建连 | 未鉴权配对请求，上报硬件 UID 与固件版本 |
+| `0x84` | `PAIR_CODE` | 云 → 设备 | UTF-8 JSON | 响应 PAIR_REQ | 下发 6 位配对码及有效期（秒） |
+| `0x85` | `PAIR_CFG` | 云 → 设备 | UTF-8 JSON | Web 端配对操作触发 | 下发 `device_id`、`token` 与可选华为云 IoTDA 凭据 |
+| `0x05` | `PAIR_ACK` | 设备 → 云 | UTF-8 JSON | 响应 PAIR_CFG | 24C02 `'P4'` EEPROM 写入结果 |
 
 ---
 
@@ -327,6 +331,74 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
   "message": "applied"
 }
 ```
+
+---
+
+### 4.7 `PAIR_REQ (0x04)` / `PAIR_CODE (0x84)` / `PAIR_CFG (0x85)` / `PAIR_ACK (0x05)`（6 位配对码下发配置）
+
+新设备首次接入，或已配对设备需要更换板子 / 修改华为云凭据 / 轮换接入密钥时，使用配对模式代替 `HELLO` 鉴权：
+
+1. 设备开机时同时按住 `KEY1 + KEY2` 进入配对模式，屏幕显示“等待配对”。
+2. 设备建立 TCP 连接后 **5 秒内** 发送 `PAIR_REQ`（若 5 秒内既无 `HELLO` 也无 `PAIR_REQ`，云端关闭连接）。
+3. 云端回复 `PAIR_CODE`，其中 `code` 为 6 位数字，`expires_s` 为有效期（默认 `300` 秒）。
+4. 配对窗口内设备继续用 `PING`/`PONG` 保活；窗口到期云端主动断开，设备可重新建连刷新配对码。
+5. 用户在 Web 端输入配对码并提交后，云端在配对连接上下发 `PAIR_CFG`。
+6. 设备校验字段并把配置写入 24C02 `'P4'` EEPROM，成功后回复 `PAIR_ACK {"ok": true, "message": "saved"}`；写入失败回复 `{"ok": false, "message": "..."}`。
+7. 云端仅在收到 `ok: true` 后才创建/更新设备记录；随后设备自动重启，用新的 `device_id + token` 发送 `HELLO` 上线。超时、断连或 `ok: false` 都不会在云端留下“僵尸设备”。
+
+**PAIR_REQ JSON（设备 → 云）：**
+```json
+{"hw_uid": "a1b2c3d4", "fw": "2.0.0"}
+```
+- `hw_uid`：STM32 硬件唯一标识（建议 8~16 位十六进制字符串）。
+- `fw`：固件版本，便于日志排查。
+
+**PAIR_CODE JSON（云 → 设备）：**
+```json
+{"ok": true, "code": "482915", "expires_s": 300}
+```
+- `code` 固定 6 位十进制数字，仅在当前配对连接内有效。
+- 同一连接重复发送 `PAIR_REQ` 时，云端以新配对码替换旧配对码。
+
+**PAIR_CFG JSON（云 → 设备）：**
+```json
+{
+  "device_id": "ecg-01",
+  "token": "32位hex",
+  "iotda_host": "",
+  "iotda_port": 1883,
+  "iotda_device_id": "",
+  "iotda_secret": ""
+}
+```
+
+字段约束（与 STM32 `'P4'` EEPROM 布局严格一致）：
+
+| 字段 | 约束 |
+|---|---|
+| `device_id` | 必填，UTF-8 字节长度 1..32 |
+| `token` | 必填，UTF-8 字节长度 1..64 |
+| `iotda_host` | 选填，≤ 120 B |
+| `iotda_port` | 选填，启用华为云时 `1..65535`（默认 `1883`），未启用时下发 `0` |
+| `iotda_device_id` | 选填，≤ 64 B |
+| `iotda_secret` | 选填，≤ 32 B |
+| 合计 | 上述 5 个字符串 UTF-8 字节总长 ≤ **181 B** |
+
+- 所有字符串只允许可见 ASCII `0x20..0x7E`，且不能包含双引号 `"` 或反斜杠 `\`。
+- 华为云 4 个字段**全部留空**表示不启用华为云，此时云端下发 `""` / `0`，设备清空对应 EEPROM 区域。
+- 只要填写了任意一项（或端口不是 `1883`），`iotda_host`、`iotda_device_id`、`iotda_secret` 必须同时非空，`iotda_port` 必须为 `1..65535`。
+- `'P4'` 记录固定 192 B：11 B 记录头（`'P4'` 2 B + 版本 1 B + 标志 1 B + 5 个长度前缀 5 B + CRC16 2 B）+ 最多 181 B 字符串负载。云端在发送前完成全部校验，避免把装不下的配置下发给板子。
+
+**PAIR_ACK JSON（设备 → 云）：**
+```json
+{"ok": true, "message": "saved"}
+```
+或：
+```json
+{"ok": false, "message": "eeprom write failed"}
+```
+
+> 配对流程与正常遥测完全独立：配对连接不会创建 `DeviceSession`，也不会出现在 `/ws/ward` 中；`PAIR_CFG` 必须在收到配对码后的有效期内下发，且同一配对码同一时间只允许一次下发。
 
 ---
 

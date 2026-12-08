@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import csv
-import hmac
 import io
 import json
 import logging
@@ -39,6 +38,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import protocol
 from .auth import (
     create_token,
     ensure_device_role,
@@ -66,8 +66,8 @@ from .models import (
 )
 from .notifier import NOTIFY_PRESETS, NOTIFY_TOKENS, Notifier, build_test_context
 from .rules import ALARM_PRESETS, validate_rule
-from .session import DeviceSession, SessionManager
-from .store import DuplicateError, Store
+from .session import DeviceSession, PairingError, SessionManager
+from .store import DuplicateError, Store, iotda_configured
 
 logger = logging.getLogger(__name__)
 
@@ -103,18 +103,29 @@ class DeviceCreateBody(BaseModel):
     device_id: str | None = Field(default=None, max_length=64)
     bed_name: str | None = Field(default=None, max_length=128)
     patient_note: str | None = Field(default=None, max_length=512)
-
-
-class DeviceBindBody(BaseModel):
-    device_id: str = Field(min_length=1, max_length=64)
-    device_token: str = Field(min_length=1, max_length=128)
-    bed_name: str | None = Field(default=None, max_length=128)
-    patient_note: str | None = Field(default=None, max_length=512)
+    pair_code: str | None = Field(default=None, max_length=8)
+    iotda_host: str | None = Field(default=None, max_length=128)
+    iotda_port: int | None = Field(default=None, ge=0, le=65535)
+    iotda_device_id: str | None = Field(default=None, max_length=128)
+    iotda_secret: str | None = Field(default=None, max_length=128)
 
 
 class DevicePatchBody(BaseModel):
     bed_name: str | None = Field(default=None, max_length=128)
     patient_note: str | None = Field(default=None, max_length=512)
+    iotda_host: str | None = Field(default=None, max_length=128)
+    iotda_port: int | None = Field(default=None, ge=0, le=65535)
+    iotda_device_id: str | None = Field(default=None, max_length=128)
+    iotda_secret: str | None = Field(default=None, max_length=128)
+
+
+class DevicePairBody(BaseModel):
+    pair_code: str = Field(min_length=1, max_length=8)
+    iotda_host: str | None = Field(default=None, max_length=128)
+    iotda_port: int | None = Field(default=None, ge=0, le=65535)
+    iotda_device_id: str | None = Field(default=None, max_length=128)
+    iotda_secret: str | None = Field(default=None, max_length=128)
+    rotate_token: bool = False
 
 
 class MemberCreateBody(BaseModel):
@@ -264,6 +275,76 @@ def _validate_url(url: str) -> str:
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise HTTPException(status_code=422, detail="通知 URL 必须是 http(s) 地址")
     return url
+
+
+IOTDA_FIELDS = ("iotda_host", "iotda_port", "iotda_device_id", "iotda_secret")
+
+
+def _pair_code_or_422(value: str | None) -> str:
+    try:
+        return protocol.validate_pair_code(value or "")
+    except protocol.ProtocolError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _iotda_or_422(fields: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return protocol.normalize_iotda_config(
+            host=fields.get("host", ""),
+            port=fields.get("port", 0),
+            device_id=fields.get("device_id", ""),
+            secret=fields.get("secret", ""),
+        )
+    except protocol.ProtocolError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _iotda_storage(fields: dict[str, Any]) -> dict[str, Any]:
+    """Map a normalised IoTDA block to the four database columns."""
+    return {
+        "iotda_host": fields.get("iotda_host") or "",
+        "iotda_port": int(fields.get("iotda_port") or 1883),
+        "iotda_device_id": fields.get("iotda_device_id") or "",
+        "iotda_secret": fields.get("iotda_secret") or "",
+    }
+
+
+def _body_iotda(body: DeviceCreateBody | DevicePairBody) -> dict[str, Any]:
+    return _iotda_or_422(
+        {
+            "host": (body.iotda_host or "").strip(),
+            "port": body.iotda_port if body.iotda_port is not None else 0,
+            "device_id": (body.iotda_device_id or "").strip(),
+            "secret": (body.iotda_secret or "").strip(),
+        }
+    )
+
+
+def _merge_iotda(
+    body: DevicePatchBody | DevicePairBody, current: dict[str, Any]
+) -> dict[str, Any]:
+    """Apply only explicitly provided IoTDA fields on top of stored values."""
+    merged = {
+        "host": str(current.get("iotda_host") or ""),
+        "port": int(current.get("iotda_port") or 0),
+        "device_id": str(current.get("iotda_device_id") or ""),
+        "secret": str(current.get("iotda_secret") or ""),
+    }
+    provided = getattr(body, "model_fields_set", set())
+    for key, target in (
+        ("iotda_host", "host"),
+        ("iotda_port", "port"),
+        ("iotda_device_id", "device_id"),
+        ("iotda_secret", "secret"),
+    ):
+        if key not in provided:
+            continue
+        value = getattr(body, key)
+        if key == "iotda_port":
+            merged[target] = int(value) if value is not None else 0
+        else:
+            merged[target] = (value or "").strip()
+    return _iotda_or_422(merged)
 
 
 def _share_lookup(store: Store, token: str, now_ms: int) -> tuple[dict[str, Any], str | None]:
@@ -632,6 +713,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body: DeviceCreateBody | None = None,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
         store = _store(request)
         manager = _manager(request)
         body = body or DeviceCreateBody()
@@ -645,7 +727,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             device_id = _generate_device_id(store)
         bed_name = (body.bed_name or "").strip() or default_bed_name(device_id)
         patient_note = (body.patient_note or "").strip()
+        iotda = _body_iotda(body)
         device_token = secrets.token_hex(16)
+        if body.pair_code is not None:
+            # Pair first: a device that times out or fails its EEPROM write must
+            # never leave a zombie row behind.
+            pair_code = _pair_code_or_422(body.pair_code)
+            try:
+                payload = protocol.validate_pair_config(
+                    device_id=device_id,
+                    token=device_token,
+                    **iotda,
+                )
+            except protocol.ProtocolError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            try:
+                await manager.push_pair_config(
+                    pair_code,
+                    device_id=payload["device_id"],
+                    token=payload["token"],
+                    iotda_host=payload["iotda_host"],
+                    iotda_port=payload["iotda_port"],
+                    iotda_device_id=payload["iotda_device_id"],
+                    iotda_secret=payload["iotda_secret"],
+                    timeout_s=settings_.pair_timeout_s,
+                )
+            except PairingError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code, detail=exc.detail
+                ) from exc
         try:
             store.create_device(
                 device_id,
@@ -654,6 +764,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 default_config=default_config(),
                 device_token=device_token,
                 owner_user_id=int(user["id"]),
+                **_iotda_storage(iotda),
             )
         except Exception as exc:
             raise HTTPException(status_code=409, detail="设备 ID 已存在") from exc
@@ -664,35 +775,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "device": manager.build_snapshot(session, user),
             "device_token": device_token,
         }
-
-    @app.post("/api/devices/bind")
-    async def bind_device(
-        body: DeviceBindBody,
-        request: Request,
-        user: dict[str, Any] = Depends(get_current_user),
-    ) -> dict[str, Any]:
-        store = _store(request)
-        manager = _manager(request)
-        device = store.get_device(body.device_id)
-        if device is None:
-            raise HTTPException(status_code=404, detail="设备不存在")
-        if device.get("owner_user_id") is not None:
-            raise HTTPException(status_code=409, detail="设备已被其他账号认领")
-        expected = device.get("device_token")
-        if not expected or not hmac.compare_digest(
-            body.device_token.encode("utf-8"), str(expected).encode("utf-8")
-        ):
-            raise HTTPException(status_code=403, detail="设备密钥错误")
-        fields: dict[str, Any] = {"owner_user_id": int(user["id"])}
-        if body.bed_name is not None:
-            fields["bed_name"] = body.bed_name.strip()[:128]
-        if body.patient_note is not None:
-            fields["patient_note"] = body.patient_note.strip()[:512]
-        store.update_device_fields(body.device_id, **fields)
-        with contextlib.suppress(DuplicateError):
-            store.add_member(body.device_id, int(user["id"]), "owner")
-        session = await manager.register_device(body.device_id)
-        return {"device": manager.build_snapshot(session, user)}
 
     @app.get("/api/devices/{device_id}")
     async def get_device(
@@ -713,10 +795,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         request: Request,
         ctx: dict[str, Any] = Depends(require_device_role("manager")),
     ) -> dict[str, Any]:
-        if body.bed_name is None and body.patient_note is None:
+        iotda_provided = [
+            key for key in IOTDA_FIELDS if key in body.model_fields_set
+        ]
+        if iotda_provided and ctx["role"] != "owner":
+            raise HTTPException(
+                status_code=403, detail="只有设备拥有者可以修改华为云配置"
+            )
+        if body.bed_name is None and body.patient_note is None and not iotda_provided:
             raise HTTPException(status_code=422, detail="至少需要修改一个字段")
         manager = _manager(request)
-        await manager.update_device_names(device_id, body.bed_name, body.patient_note)
+        if body.bed_name is not None or body.patient_note is not None:
+            await manager.update_device_names(
+                device_id, body.bed_name, body.patient_note
+            )
+        if iotda_provided:
+            iotda = _merge_iotda(body, ctx["device"])
+            await manager.update_device_iotda(device_id, _iotda_storage(iotda))
         session = _session_or_404(manager, device_id)
         return manager.build_snapshot(session, ctx["user"])
 
@@ -730,6 +825,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _store(request).delete_device(device_id)
         return {"ok": True}
 
+    @app.post("/api/devices/{device_id}/pair")
+    async def pair_device(
+        device_id: str,
+        body: DevicePairBody,
+        request: Request,
+        ctx: dict[str, Any] = Depends(require_device_role("owner")),
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        manager = _manager(request)
+        device = ctx["device"]
+        pair_code = _pair_code_or_422(body.pair_code)
+        iotda = _merge_iotda(body, device)
+        device_token = str(device.get("device_token") or "")
+        if body.rotate_token or not device_token:
+            device_token = secrets.token_hex(16)
+        try:
+            payload = protocol.validate_pair_config(
+                device_id=device_id,
+                token=device_token,
+                **iotda,
+            )
+        except protocol.ProtocolError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            pairing = await manager.push_pair_config(
+                pair_code,
+                device_id=payload["device_id"],
+                token=payload["token"],
+                iotda_host=payload["iotda_host"],
+                iotda_port=payload["iotda_port"],
+                iotda_device_id=payload["iotda_device_id"],
+                iotda_secret=payload["iotda_secret"],
+                timeout_s=settings_.pair_timeout_s,
+            )
+        except PairingError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail
+            ) from exc
+        if device_token != str(device.get("device_token") or ""):
+            await manager.rotate_token(device_id, device_token)
+        await manager.update_device_iotda(device_id, _iotda_storage(iotda))
+        session = manager.get(device_id)
+        if session is None:
+            session = await manager.register_device(device_id)
+        return {
+            "device": manager.build_snapshot(session, ctx["user"]),
+            "pairing": pairing,
+        }
+
     @app.get("/api/devices/{device_id}/credentials")
     async def device_credentials(
         device_id: str,
@@ -741,6 +885,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "device_id": device_id,
             "device_token": device.get("device_token"),
             "tcp_port": _tcp_port(request),
+            "iotda_host": device.get("iotda_host") or "",
+            "iotda_port": int(device.get("iotda_port") or 1883),
+            "iotda_device_id": device.get("iotda_device_id") or "",
+            "iotda_secret": device.get("iotda_secret") or "",
+            "iotda_configured": iotda_configured(device),
         }
 
     @app.post("/api/devices/{device_id}/rotate-token")

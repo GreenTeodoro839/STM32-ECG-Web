@@ -19,7 +19,7 @@
   - `/#/monitor/:id`：单床实时监护大屏
   - `/#/ward`：多床位中央监护站（仅显示当前账号有权限的设备）
   - `/#/history/:id`：历史三轨曲线与临床打印报告
-  - `/#/devices`：设备添加/绑定、家人权限共享与临时分享链接管理
+  - `/#/devices`：设备添加（6 位配对码下发配置）、家人权限共享与临时分享链接管理
   - `/#/alerts`：报警规则引擎（预设+自定义组合）与通用 HTTP 通知通道配置
   - `/#/m/:id`：手机端值班视图（手机访问或扫码自动进入；**桌面端导航栏不放“手机端预览”入口**）
   - `/#/share/:shareToken`：临时只读分享访问页（**免登**，PC/手机自适应，仅可只读查看对应单床实时与历史/事件）
@@ -45,6 +45,9 @@ ECG_DEVICES=
 # 通知 Webhook 安全开关（开发/内网联调可设为 true）
 ECG_WEBHOOK_ALLOW_PRIVATE=true
 ECG_WEBHOOK_TIMEOUT=8.0
+
+# 配对配置下发等待设备 PAIR_ACK 的超时（秒）
+ECG_PAIR_TIMEOUT_S=10.0
 ```
 
 ---
@@ -78,7 +81,7 @@ ECG_WEBHOOK_TIMEOUT=8.0
 ```
 
 ### 2.3 三级设备权限（Per-Device RBAC）
-**系统不默认预置/自动绑定任何设备，所有设备统一走添加或绑定流程。**
+**系统不默认预置/自动绑定任何设备，所有设备统一通过 6 位配对码添加流程创建。**
 
 | 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 管理报警规则 & 绑定通知通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
@@ -90,19 +93,21 @@ ECG_WEBHOOK_TIMEOUT=8.0
 
 ## 3. 设备管理、家人共享与临时只读链接
 
-### 3.1 动态设备创建与绑定（TCP 网关实时动态校验 DB）
+### 3.1 动态设备创建与 6 位配对码下发（TCP 网关实时动态校验 DB）
 TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（或可选的 `.env` 白名单）中的 `device_id + device_token`，新增设备无需重启后端即可立即连入。
+
+新设备首次接入、换板、修改华为云凭据或轮换接入密钥时，设备在开机时按住 `KEY1 + KEY2` 进入配对模式，发送 `PAIR_REQ` 并显示云端返回的 6 位配对码（详见 [PROTOCOL.md](./PROTOCOL.md) 4.7）。Web 端凭配对码下发 `PAIR_CFG`，设备写入 `'P4'` EEPROM 并回复 `PAIR_ACK` 后才在云端落库，因此设备超时 / EEPROM 失败不会产生僵尸设备。
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| `GET` | `/api/devices` | 登录 | 返回**当前用户有权限的**设备列表 `{"devices": [DeviceSnapshot, ...]}`（每个快照含 `my_role`: `"owner"|"manager"|"viewer"`、`owner_username`） |
-| `POST` | `/api/devices` | 登录 | **添加新设备**并自动绑定当前用户为 `owner`。Req: `{"device_id": "ecg-01"(可选，不传则自动生成), "bed_name": "客厅监护", "patient_note": "父亲"}` → `201`: `{"device": DeviceSnapshot, "device_token": "随机32位密钥"}` |
-| `POST` | `/api/devices/bind` | 登录 | **通过设备 ID + 设备密钥认领已有未绑定设备**（例如已预烧录在 STM32 里的设备）。Req: `{"device_id": "ecg-01", "device_token": "...", "bed_name": "..."}` → `200`: `{"device": DeviceSnapshot}`（已被他人认领返 `409`，密钥错误返 `403`） |
-| `GET` | `/api/devices/{device_id}` | `viewer+` | 单床完整 `DeviceSnapshot`（含 `active_events`、`my_role`） |
-| `PATCH` | `/api/devices/{device_id}` | `manager+` | 修改 `bed_name`、`patient_note` → 返回 `DeviceSnapshot` |
+| `GET` | `/api/devices` | 登录 | 返回**当前用户有权限的**设备列表 `{"devices": [DeviceSnapshot, ...]}`（每个快照含 `my_role`: `"owner"|"manager"|"viewer"`、`owner_username`、`iotda_configured`） |
+| `POST` | `/api/devices` | 登录 | **添加新设备**并自动绑定当前用户为 `owner`。Req: `{"bed_name": "客厅监护", "device_id": "ecg-01"(可选，留空自动生成), "patient_note": "父亲"(可选), "pair_code": "482915"(可选), "iotda_host": "", "iotda_port": 1883, "iotda_device_id": "", "iotda_secret": ""}` → `201`: `{"device": DeviceSnapshot, "device_token": "随机32位密钥"}`。<br>**提供 `pair_code` 时**：先校验参数与设备 ID 唯一性，生成 `device_token`，通过 `PAIR_CFG` 下发配置并等待设备 `PAIR_ACK(ok=true)`，成功后才写库并注册会话；设备拒绝返回 `422`、超时返回 `504`、断连返回 `409`，均不会创建设备记录。<br>**不提供 `pair_code` 时**：仅创建云端设备记录（兼容 `mock_device.py` 与离线预配置），华为云字段同样保存。 |
+| `POST` | `/api/devices/{device_id}/pair` | `owner` | 对**已有设备**重新配对 / 更新下发配置（换板、改华为云凭据、可选轮换 token）。Req: `{"pair_code": "482915", "iotda_host"?: "...", "iotda_port"?: 1883, "iotda_device_id"?: "...", "iotda_secret"?: "...", "rotate_token"?: false}` → `200`: `{"device": DeviceSnapshot, "pairing": {"ok": true, "code": "482915", "message": "saved"}}`。未传的华为云字段沿用数据库当前值；传空字符串显式关闭华为云。`rotate_token=true` 时生成新 `device_token` 并随 `PAIR_CFG` 下发，旧 token 立即失效。 |
+| `GET` | `/api/devices/{device_id}` | `viewer+` | 单床完整 `DeviceSnapshot`（含 `active_events`、`my_role`、`iotda_configured`；**不含** `device_token` / `iotda_secret`） |
+| `PATCH` | `/api/devices/{device_id}` | `manager+`（华为云字段仅 `owner`） | 修改 `bed_name`、`patient_note` → 返回 `DeviceSnapshot`。`owner` 还可保存 `iotda_host`、`iotda_port`、`iotda_device_id`、`iotda_secret`；PATCH 只更新云端存储，**需设备进入配对模式重新下发才会在板端生效**。 |
 | `DELETE` | `/api/devices/{device_id}` | `owner` | 删除/解绑设备（断开其 TCP 连接并清理成员与分享链接）→ `{"ok": true}` |
-| `GET` | `/api/devices/{device_id}/credentials` | `owner` | 查看设备 TCP 接入凭证 `{"device_id", "device_token", "tcp_port": 9000}` |
-| `POST` | `/api/devices/{device_id}/rotate-token` | `owner` | 重置设备 TCP 密钥 → `{"device_id", "device_token"}` |
+| `GET` | `/api/devices/{device_id}/credentials` | `owner` | 查看设备接入凭证 `{"device_id", "device_token", "tcp_port": 9000, "iotda_host", "iotda_port", "iotda_device_id", "iotda_secret", "iotda_configured"}`。`device_token` 与 `iotda_secret` **绝不出现在 DeviceSnapshot、WebSocket 快照或分享链接中**。 |
+| `POST` | `/api/devices/{device_id}/rotate-token` | `owner` | 重置设备 TCP 密钥 → `{"device_id", "device_token"}`（仅改云端记录；板端 `'P4'` 记录需通过 `/pair` 重新下发） |
 
 ### 3.2 家人权限共享（Members）
 | 方法 | 路径 | 权限 | 说明 |
@@ -118,7 +123,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 | `GET` | `/api/devices/{device_id}/shares` | `manager+` | 列表 `{"shares": [ShareLinkItem, ...]}` |
 | `POST` | `/api/devices/{device_id}/shares` | `manager+` | 生成临时链接。Req: `{"label": "王医生复诊", "ttl_hours": 24}`（`ttl_hours`: `1`/`24`/`168`/`720` 或 `null` 表示永久）→ `201`: `ShareLinkItem` |
 | `DELETE` | `/api/devices/{device_id}/shares/{share_id}` | `manager+` | 立即吊销分享链接 → `{"ok": true}` |
-| `GET` | `/api/share/{share_token}` | **公开（凭 share_token）** | 校验链接有效/未过期/未吊销（否则 `404`/`410`），递增访问计数，返回 `{"share": {"label", "expires_at_ms", "device_id"}, "device": DeviceSnapshot, "active_events": [...]}`（脱敏：不含 `config_shadow`/`device_token`） |
+| `GET` | `/api/share/{share_token}` | **公开（凭 share_token）** | 校验链接有效/未过期/未吊销（否则 `404`/`410`），递增访问计数，返回 `{"share": {"label", "expires_at_ms", "device_id"}, "device": DeviceSnapshot, "active_events": [...]}`（脱敏：不含 `config_shadow` / `device_token` / `iotda_secret`，仅保留 `iotda_configured` 布尔摘要） |
 | `GET` | `/api/share/{share_token}/vitals` | 公开（凭 token） | 只读查询该单床历史 vitals（同 `/api/devices/{id}/vitals`） |
 | `GET` | `/api/share/{share_token}/events` | 公开（凭 token） | 只读查询该单床事件列表 |
 | `GET` | `/api/share/{share_token}/events/{event_id}/replay` | 公开（凭 token） | 只读查询该单床指定事件回放（越权访问其他设备事件返 `404`） |
@@ -267,6 +272,8 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 `DeviceSnapshot` 包含 `my_role`（`owner`、`manager`、`viewer` 或 `share`）和 `owner_username`。
 设备离线时，已连接的浏览器仍可通过 WebSocket 收到 `online: false` 的设备快照。单床和分享流使用 `telemetry.device`，中央站使用 `ward_telemetry.devices`。
+
+`iotda_configured`（布尔）表示该设备是否已保存完整的华为云 IoTDA 三元组（host / device_id / secret）。该字段是快照中唯一与华为云相关的信息；`iotda_secret` 与 `device_token` 只通过 `owner` 专属的 `GET /api/devices/{id}/credentials` 返回。
 
 静音状态字段：`mute_active`（布尔）、`mute_since_ms`（本次静音开始时间，未静音为 `null`）、`mute_source`（设备上报来源，未静音为 `null`）。这些字段只由设备上报的 `mute` 事件更新；云端 `mute` 指令不会预先修改它们，也不会进入事件历史。
 

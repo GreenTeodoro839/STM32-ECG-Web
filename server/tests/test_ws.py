@@ -9,7 +9,13 @@ from httpx import AsyncClient
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app import protocol
-from tests.support import TcpDevice, queue_message, wait_until, ws_message
+from tests.support import (
+    TcpDevice,
+    claim_devices,
+    queue_message,
+    wait_until,
+    ws_message,
+)
 
 
 def close_code(exc: Exception) -> int | None:
@@ -29,7 +35,7 @@ async def _connect_device(app) -> TcpDevice:
     return dev
 
 
-async def _register_and_claim(port: int) -> tuple[str, dict[str, str]]:
+async def _register_and_claim(app, port: int) -> tuple[str, dict[str, str]]:
     async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
         response = await http.post(
             "/api/auth/register",
@@ -40,15 +46,12 @@ async def _register_and_claim(port: int) -> tuple[str, dict[str, str]]:
             },
         )
         assert response.status_code == 200, response.text
-        token = response.json()["token"]
+        body = response.json()
+        token = body["token"]
         headers = {"Authorization": f"Bearer {token}"}
-        for device_id, device_token in (("ecg-01", "token-1"), ("ecg-02", "token-2")):
-            bound = await http.post(
-                "/api/devices/bind",
-                json={"device_id": device_id, "device_token": device_token},
-                headers=headers,
-            )
-            assert bound.status_code == 200, bound.text
+        await claim_devices(
+            app, body["user"], {"ecg-01": "token-1", "ecg-02": "token-2"}
+        )
     return token, headers
 
 
@@ -67,7 +70,7 @@ def _live_payload(block_seq: int, hr: int = 74) -> bytes:
 
 async def test_ws_unknown_device_closes_4403(live_server):
     app, port = live_server
-    token, _ = await _register_and_claim(port)
+    token, _ = await _register_and_claim(app, port)
     async with websockets.connect(
         f"ws://127.0.0.1:{port}/ws/devices/missing?token={token}"
     ) as ws:
@@ -95,7 +98,7 @@ async def test_ws_device_stream_all_message_types(live_server):
     app, port = live_server
     manager = app.state.manager
     store = app.state.store
-    token, headers = await _register_and_claim(port)
+    token, headers = await _register_and_claim(app, port)
     dev = await _connect_device(app)
     try:
         await dev.send(protocol.ECG_LIVE, _live_payload(0), tick_ms=100_200)
@@ -248,7 +251,7 @@ async def test_ws_device_stream_all_message_types(live_server):
 async def test_ws_ward_snapshot_ecg_telemetry_and_event(live_server):
     app, port = live_server
     manager = app.state.manager
-    token, _ = await _register_and_claim(port)
+    token, _ = await _register_and_claim(app, port)
     url = f"ws://127.0.0.1:{port}/ws/ward?token={token}"
     async with websockets.connect(url) as ws:
         snapshot = json.loads(await ws.recv())
@@ -293,7 +296,7 @@ async def test_ws_device_snapshot_contains_active_events(live_server):
     app, port = live_server
     manager = app.state.manager
     store = app.state.store
-    token, _ = await _register_and_claim(port)
+    token, _ = await _register_and_claim(app, port)
     dev = await _connect_device(app)
     try:
         await dev.send_json(
@@ -324,33 +327,30 @@ async def test_ws_device_snapshot_contains_active_events(live_server):
         await dev.close()
 
 
-async def _register(port: int, username: str) -> tuple[str, dict[str, str]]:
+async def _register(
+    port: int, username: str
+) -> tuple[str, dict[str, str], dict]:
     async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
         response = await http.post(
             "/api/auth/register",
             json={"username": username, "password": "secret123"},
         )
         assert response.status_code == 200, response.text
-        token = response.json()["token"]
-        return token, {"Authorization": f"Bearer {token}"}
+        body = response.json()
+        token = body["token"]
+        return token, {"Authorization": f"Bearer {token}"}, body["user"]
 
 
-async def _bind(port: int, headers: dict[str, str], device_id: str, device_token: str):
-    async with AsyncClient(base_url=f"http://127.0.0.1:{port}") as http:
-        response = await http.post(
-            "/api/devices/bind",
-            json={"device_id": device_id, "device_token": device_token},
-            headers=headers,
-        )
-        assert response.status_code == 200, response.text
+async def _claim(app, user: dict, device_id: str) -> None:
+    await claim_devices(app, user, {device_id: ""})
 
 
 async def test_ws_device_permission_closes_4403(live_server):
     app, port = live_server
-    alice_token, alice_headers = await _register(port, "alice")
-    bob_token, bob_headers = await _register(port, "bob")
-    await _bind(port, alice_headers, "ecg-01", "token-1")
-    await _bind(port, bob_headers, "ecg-02", "token-2")
+    alice_token, alice_headers, alice_user = await _register(port, "alice")
+    bob_token, bob_headers, bob_user = await _register(port, "bob")
+    await _claim(app, alice_user, "ecg-01")
+    await _claim(app, bob_user, "ecg-02")
 
     async with websockets.connect(
         f"ws://127.0.0.1:{port}/ws/devices/ecg-01?token={bob_token}"
@@ -362,10 +362,10 @@ async def test_ws_device_permission_closes_4403(live_server):
 
 async def test_ws_ward_only_pushes_permitted_beds(live_server):
     app, port = live_server
-    alice_token, alice_headers = await _register(port, "alice")
-    bob_token, bob_headers = await _register(port, "bob")
-    await _bind(port, alice_headers, "ecg-01", "token-1")
-    await _bind(port, bob_headers, "ecg-02", "token-2")
+    alice_token, alice_headers, alice_user = await _register(port, "alice")
+    bob_token, bob_headers, bob_user = await _register(port, "bob")
+    await _claim(app, alice_user, "ecg-01")
+    await _claim(app, bob_user, "ecg-02")
 
     dev_alice = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)
     dev_bob = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)

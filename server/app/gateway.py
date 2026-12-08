@@ -32,6 +32,9 @@ class DeviceConnection:
         self.session: Any = None
         self.device_id: str | None = None
         self.authed = False
+        self.pairing = False
+        self.pair_code: str | None = None
+        self.pair_deadline: float | None = None
         self.closed = False
         self.peer = writer.get_extra_info("peername")
         self._send_lock = asyncio.Lock()
@@ -164,7 +167,12 @@ class GatewayServer:
         try:
             while True:
                 timeout: float | None = None
-                if not conn.authed:
+                if conn.pairing:
+                    timeout = (conn.pair_deadline or 0.0) - loop.time()
+                    if timeout <= 0:
+                        logger.warning("pairing window expired from %s", conn.peer)
+                        break
+                elif not conn.authed:
                     timeout = hello_deadline - loop.time()
                     if timeout <= 0:
                         logger.warning("HELLO timeout from %s", conn.peer)
@@ -175,7 +183,12 @@ class GatewayServer:
                     else:
                         data = await asyncio.wait_for(reader.read(4096), timeout)
                 except asyncio.TimeoutError:
-                    logger.warning("HELLO timeout from %s", conn.peer)
+                    if conn.pairing:
+                        logger.warning(
+                            "pairing window expired from %s", conn.peer
+                        )
+                    else:
+                        logger.warning("HELLO timeout from %s", conn.peer)
                     break
                 if not data:
                     break
@@ -186,7 +199,23 @@ class GatewayServer:
                         logger.warning("unsupported transport flags from %s", conn.peer)
                         stop_connection = True
                         break
+                    if conn.pairing:
+                        if frame.type == protocol.PING:
+                            await conn.send_pong(frame.seq, frame.tick_ms)
+                        elif frame.type == protocol.PAIR_ACK:
+                            try:
+                                await self.manager.handle_pair_ack(conn, frame.json)
+                            except protocol.ProtocolError:
+                                logger.warning(
+                                    "invalid PAIR_ACK payload from %s", conn.peer
+                                )
+                        continue
                     if not conn.authed:
+                        if frame.type == protocol.PAIR_REQ:
+                            if not await self._handle_pair_req(conn, frame):
+                                stop_connection = True
+                                break
+                            continue
                         if frame.type != protocol.HELLO:
                             continue
                         if not await self._handle_hello(conn, frame):
@@ -204,9 +233,32 @@ class GatewayServer:
             logger.exception("unexpected gateway error for %s", conn.peer)
         finally:
             self._connections.discard(conn)
+            await self.manager.cleanup_pairing(conn)
             await self.manager.detach(conn)
             await conn.close(reason="handler exit")
             logger.info("device TCP disconnected: %s", conn.peer)
+
+    # ------------------------------------------------------------------ #
+    async def _handle_pair_req(
+        self, conn: DeviceConnection, frame: protocol.Frame
+    ) -> bool:
+        try:
+            payload = frame.json
+        except protocol.ProtocolError:
+            logger.warning("invalid PAIR_REQ JSON from %s", conn.peer)
+            return False
+        result = self.manager.start_pairing(conn, payload)
+        conn.pairing = True
+        conn.pair_code = str(result["code"])
+        conn.pair_deadline = (
+            asyncio.get_running_loop().time() + int(result["expires_s"])
+        )
+        try:
+            await conn.send_json(protocol.PAIR_CODE, result)
+        except (ConnectionError, OSError):
+            return False
+        logger.info("device %s entered pairing mode", conn.peer)
+        return True
 
     # ------------------------------------------------------------------ #
     async def _handle_hello(

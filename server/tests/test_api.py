@@ -59,6 +59,7 @@ async def test_device_detail_and_patch(client, auth_headers):
         "active_alarm_count",
         "highest_severity",
         "config_shadow",
+        "iotda_configured",
         "uptime_s",
     ):
         assert key in body

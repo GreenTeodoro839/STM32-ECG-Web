@@ -146,7 +146,7 @@ function empty(title, text, button = '', symbol='pulse', small=false) { return `
 function noDevices() {
   if (!state.authenticated) return `<div class="panel">${empty('登录后连接设备','登录你的 ECG 服务，查看已绑定设备与采集记录。','<button class="btn primary" data-action="connect">登录账户</button>','lock')}</div>`;
   if (state.error) return `<div class="panel">${empty('暂时无法载入设备',state.error,'<button class="btn" data-action="reload">重新加载</button>','server')}</div>`;
-  return `<div class="panel">${empty('还没有监测设备','添加新设备，或使用设备 ID 和密钥绑定已有设备。','<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
+  return `<div class="panel">${empty('还没有监测设备','设备通电后，输入屏幕上的 6 位配对码即可完成云端配置下发。','<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
 }
 function panelError(message, action='reload-page') { return `<div class="alert-banner error"><div class="alert-copy">${icon('alert',18)}<span>${esc(message)}</span></div><button data-action="${action}">重新加载</button></div>`; }
 function monitorPage() {
@@ -217,13 +217,13 @@ function rulesPage() {
   return content;
 }
 function devicesPage() {
-  let content=heading('设备管理','连接你的设备，有序管理每一次采集。',`<button class="btn" data-action="bind-device">${icon('link',16)}绑定已有设备</button><button class="btn primary" data-action="add-device">${icon('plus',17)}添加设备</button>`);
+  let content=heading('设备管理','连接你的设备，有序管理每一次采集。',`<button class="btn primary" data-action="add-device">${icon('plus',17)}添加设备</button>`);
   if(!state.authenticated)return content+noDevices()+footer();
   const rows=state.devices.filter(d=>(state.deviceFilter==='all'||(state.deviceFilter==='online'?d.online:!d.online))&&`${d.bed_name} ${d.device_id} ${d.patient_note}`.toLowerCase().includes(state.deviceQuery.toLowerCase()));
   content+=`<div class="toolbar"><div class="toolbar-main"><div class="segmented">${[['all','全部设备'],['online','在线'],['offline','离线']].map(([key,label])=>`<button data-action="device-filter" data-filter="${key}" class="${state.deviceFilter===key?'selected':''}">${label}${key==='all'?` · ${state.devices.length}`:''}</button>`).join('')}</div><input type="search" id="device-search" data-action="device-search" aria-label="搜索设备" placeholder="搜索名称或设备 ID" value="${esc(state.deviceQuery)}" style="font-size:.8125rem;max-width:240px;padding:10px 12px"></div><button class="icon-button" data-action="reload" aria-label="刷新设备列表">${icon('refresh',18)}</button></div>`;
   if(state.error)content+=panelError(state.error,'reload');
-  content+=rows.length?`<div class="device-grid">${rows.map(d=>`<section class="panel device-card ${d.online?'':'offline'}"><div class="device-card-head"><span class="device-symbol">${icon('device',27)}</span>${badge(d.online?'在线':'离线',d.online?'':'neutral')}</div><h2>${esc(d.bed_name||d.device_id)}</h2><p class="device-id">${esc(d.device_id)}</p><dl class="device-info"><div><dt>设备备注</dt><dd>${esc(d.patient_note||'未填写')}</dd></div><div><dt>传输方式</dt><dd>4G 蜂窝网络</dd></div><div><dt>采样率</dt><dd>${val(d.fs)} Hz</dd></div><div><dt>我的权限</dt><dd>${esc(roleNames[d.my_role]||'查看')}</dd></div><div><dt>最近上报</dt><dd>${esc(relative(d.link?.last_frame_ms))}</dd></div></dl><div class="device-card-actions"><button class="btn ${d.online?'primary':''}" data-action="view-device" data-id="${esc(d.device_id)}">查看监测</button><button class="btn" data-action="manage-device" data-id="${esc(d.device_id)}">${icon('settings',15)}管理</button></div></section>`).join('')}</div>`:`<div class="panel">${empty('没有匹配的设备',state.devices.length?'尝试其他关键词或筛选条件。':'添加或绑定后，设备会显示在这里。',state.devices.length?'':'<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
-  content+=`<div class="device-bottom-note">${icon('info',17)}<span>新增设备后，将设备 ID 与接入密钥写入单片机配置。设备连入服务后，在线状态会自动更新。</span></div>`;
+  content+=rows.length?`<div class="device-grid">${rows.map(d=>`<section class="panel device-card ${d.online?'':'offline'}"><div class="device-card-head"><span class="device-symbol">${icon('device',27)}</span>${badge(d.online?'在线':'离线',d.online?'':'neutral')}</div><h2>${esc(d.bed_name||d.device_id)}</h2><p class="device-id">${esc(d.device_id)}</p><dl class="device-info"><div><dt>设备备注</dt><dd>${esc(d.patient_note||'未填写')}</dd></div><div><dt>传输方式</dt><dd>4G 蜂窝网络</dd></div><div><dt>采样率</dt><dd>${val(d.fs)} Hz</dd></div><div><dt>我的权限</dt><dd>${esc(roleNames[d.my_role]||'查看')}</dd></div><div><dt>最近上报</dt><dd>${esc(relative(d.link?.last_frame_ms))}</dd></div></dl><div class="device-card-actions"><button class="btn ${d.online?'primary':''}" data-action="view-device" data-id="${esc(d.device_id)}">查看监测</button><button class="btn" data-action="manage-device" data-id="${esc(d.device_id)}">${icon('settings',15)}管理</button></div></section>`).join('')}</div>`:`<div class="panel">${empty('没有匹配的设备',state.devices.length?'尝试其他关键词或筛选条件。':'添加设备后，打开设备电源即可在屏幕上看到 6 位配对码。',state.devices.length?'':'<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
+  content+=`<div class="device-bottom-note">${icon('info',17)}<span>添加设备时输入屏幕上的 6 位配对码，云端会把设备 ID、接入密钥与可选华为云配置写入板子 EEPROM，设备随后自动重启上线。</span></div>`;
   return content+footer();
 }
 function settingsPage() {
@@ -396,8 +396,8 @@ function showModal(title, content, wide='', setup) {
 function closeModal() { state.modalChart?.destroy();state.modalChart=null;state.modalCleanup?.();state.modalCleanup=null;const wasOpen=$('#modal-root')?.children.length;$('#modal-root')?.replaceChildren();document.body.style.overflow='';if(wasOpen&&state.modalInvoker?.isConnected)state.modalInvoker.focus({preventScroll:true});state.modalInvoker=null; }
 function modalError(message) { const el=$('#modal-error');if(el){el.textContent=message;el.scrollIntoView({block:'nearest'});}else toast(message,true); }
 function formObject(form) { return Object.fromEntries(new FormData(form)); }
-async function withForm(form, callback) { const submit=$('button[type=submit]',form);if(submit?.disabled)return;const label=submit?.innerHTML;if(submit){submit.disabled=true;submit.textContent='处理中…';}const error=$('#modal-error');if(error)error.textContent='';try{await callback(formObject(form));}catch(e){if(form.isConnected&&e.code!=='CANCELLED')modalError(errorText(e));}finally{if(submit?.isConnected){submit.disabled=false;submit.innerHTML=label;}} }
-function bindForm(selector, fn) { $(selector)?.addEventListener('submit',e=>{e.preventDefault();withForm(e.currentTarget,fn);}); }
+async function withForm(form, callback, busyText = '处理中…') { const submit=$('button[type=submit]',form);if(submit?.disabled)return;const label=submit?.innerHTML;if(submit){submit.disabled=true;submit.textContent=busyText;}const error=$('#modal-error');if(error)error.textContent='';try{await callback(formObject(form));}catch(e){if(form.isConnected&&e.code!=='CANCELLED')modalError(errorText(e));}finally{if(submit?.isConnected){submit.disabled=false;submit.innerHTML=label;}} }
+function bindForm(selector, fn, busyText) { $(selector)?.addEventListener('submit',e=>{e.preventDefault();withForm(e.currentTarget,fn,busyText);}); }
 const errorSlot='<div class="form-error" id="modal-error" role="alert"></div>';
 async function exportHistory(button) {
   if(!state.device)return;button.disabled=true;
@@ -467,13 +467,40 @@ async function toggleRule(id, checkbox) {
   }
 }
 function confirmAction(title, description, label, handler) {showModal(title,`<p class="modal-description">${esc(description)}</p><form class="form" id="confirm-form">${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn danger">${esc(label)}</button></div></form>`,'',()=>bindForm('#confirm-form',handler));}
-function openAddDevice(bind=false) {
-  if(!state.authenticated)return openConnect();
-  showModal(bind?'绑定已有设备':'添加设备',`<p class="modal-description">${bind?'使用设备的 ID 与接入密钥，将尚未认领的设备绑定到你的账户。':'为新设备建立记录。添加完成后，可获取单片机连接所需的接入凭证。'}</p><form id="device-create-form" class="form"><div class="field"><label for="new-bed-name">设备名称</label><input id="new-bed-name" name="bed_name" maxlength="64" placeholder="例如：1 号监测设备" required></div><div class="field"><label for="new-device-id">设备 ID <span class="muted">${bind?'':'（选填）'}</span></label><input id="new-device-id" name="device_id" maxlength="64" placeholder="${bind?'请输入已有设备 ID':'留空自动生成，例如 ecg-01'}" ${bind?'required':''} ><small>支持字母、数字、点、下划线及连字符，需与单片机配置一致。</small></div>${bind?'<div class="field"><label for="device-token">接入密钥</label><input type="password" id="device-token" name="device_token" required autocomplete="off" placeholder="设备配置中的接入密钥"></div>':'<div class="field"><label for="patient-note">设备备注 <span class="muted">（选填）</span></label><input id="patient-note" name="patient_note" maxlength="255" placeholder="例如：课设演示设备"></div>'}${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">${bind?'绑定设备':'添加设备'}</button></div></form>`,'',()=>bindForm('#device-create-form',async data=>{const formElement=$('#device-create-form');const body={...data,bed_name:data.bed_name.trim()};if(!body.device_id?.trim())delete body.device_id;else body.device_id=body.device_id.trim();if(body.device_id&&!/^[A-Za-z0-9_.-]{1,64}$/.test(body.device_id))throw new Error('设备 ID 只支持字母、数字、点、下划线和连字符。');const result=bind?await state.client.bindDevice(body):await state.client.createDevice(body);if(!formElement?.isConnected)return;closeModal();await loadDevices();if(result.device_token)openCredentials(result.device.device_id,result.device_token);else toast('设备已绑定。');}));
+function pairCodeField() {
+  return `<div class="field"><label for="pair-code">设备配对码</label><input id="pair-code" name="pair_code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required placeholder="000000" style="font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:1.5rem;letter-spacing:.35em;text-align:center;font-variant-numeric:tabular-nums"><small>设备屏幕显示的 6 位数字，配对码 5 分钟内有效。</small></div>`;
 }
-async function openCredentials(id, givenToken) {
-  showModal('设备接入凭证',`<p class="modal-description">将下方信息写入单片机配置，设备通过 TCP 网关连接。请妥善保存接入密钥。</p><div id="credentials-body">${empty('正在读取','请稍候…','','key',true)}</div>`);
-  const target=$('#credentials-body');try{const creds=givenToken?{device_id:id,device_token:givenToken,tcp_port:9000}:await state.client.getCredentials(id);if(!target.isConnected)return;target.innerHTML=`<div class="form"><div class="field"><label>设备 ID</label><div class="credentials">${esc(creds.device_id)}</div></div><div class="field"><label>接入密钥</label><div class="credentials">${esc(creds.device_token)}</div></div><div class="form-info">TCP 网关端口：${val(creds.tcp_port||9000)}<br>服务器地址请使用实际部署后端的主机地址。${demo()?'<br>以上为演示凭证，不能用于真实设备连接。':''}</div><div class="form-actions"><button class="btn primary" data-action="close-modal">已记录</button></div></div>`;}catch(e){if(target.isConnected)target.innerHTML=empty('读取失败',errorText(e),'','alert',true);}
+function iotdaFormValues() {
+  return {
+    iotda_host: ($('#iotda-host')?.value || '').trim(),
+    iotda_port: Number($('#iotda-port')?.value || 1883),
+    iotda_device_id: ($('#iotda-device-id')?.value || '').trim(),
+    iotda_secret: ($('#iotda-secret')?.value || '').trim(),
+  };
+}
+function validateIotda(values) {
+  const host=String(values.iotda_host||'').trim(),deviceId=String(values.iotda_device_id||'').trim(),secret=String(values.iotda_secret||'').trim();
+  const port=Number(values.iotda_port===''||values.iotda_port==null?0:values.iotda_port);
+  if(!Number.isInteger(port)||port<0||port>65535)throw new Error('IoTDA 端口必须为 1..65535。');
+  const enabled=Boolean(host||deviceId||secret)||![0,1883].includes(port);
+  if(!enabled)return {iotda_host:'',iotda_port:1883,iotda_device_id:'',iotda_secret:''};
+  if(!host||!deviceId||!secret)throw new Error('启用华为云时，IoTDA 域名、设备 ID 和设备密钥必须全部填写。');
+  if(port<1)throw new Error('IoTDA 端口必须为 1..65535。');
+  return {iotda_host:host,iotda_port:port,iotda_device_id:deviceId,iotda_secret:secret};
+}
+function openAddDevice() {
+  if(!state.authenticated)return openConnect();
+  showModal('添加设备',`<p class="modal-description">让新设备通电（若已配对过，开机时同时按住 KEY1 + KEY2 重置），设备屏幕会显示 6 位配对码。输入配对码后，云端会把设备配置写入板子并自动重启上线。</p><form id="device-create-form" class="form">${pairCodeField()}<div class="field"><label for="new-bed-name">设备名称</label><input id="new-bed-name" name="bed_name" maxlength="128" placeholder="例如：1 号监测设备" required></div><div class="field"><label for="new-device-id">设备 ID <span class="muted">（选填）</span></label><input id="new-device-id" name="device_id" maxlength="32" placeholder="留空自动生成，例如 ecg-01"><small>支持字母、数字、点、下划线及连字符，最多 32 字节。</small></div><div class="field"><label for="patient-note">设备备注 <span class="muted">（选填）</span></label><input id="patient-note" name="patient_note" maxlength="512" placeholder="例如：父亲卧室"></div><details><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">华为云 IoTDA 配置（选填）</summary><div class="form-grid mt-20"><div class="field"><label for="iotda-host">IoTDA 域名 / IP</label><input id="iotda-host" name="iotda_host" maxlength="120" placeholder="例如：xxxx.iotda-device.cn-north-4.myhuaweicloud.com"></div><div class="field"><label for="iotda-port">MQTT 端口</label><input id="iotda-port" name="iotda_port" type="number" min="1" max="65535" value="1883"></div><div class="field"><label for="iotda-device-id">IoTDA 设备 ID</label><input id="iotda-device-id" name="iotda_device_id" maxlength="64" placeholder="华为云设备标识码"></div><div class="field"><label for="iotda-secret">IoTDA 设备密钥</label><input id="iotda-secret" name="iotda_secret" type="password" maxlength="32" autocomplete="off" placeholder="留空则不启用华为云"></div></div><small class="muted" style="display:block;margin-top:10px;line-height:1.7">全部留空表示不启用华为云；填写任意一项时，域名、设备 ID 和密钥必须齐全。</small></details>${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">配对并添加设备</button></div></form>`,'',()=>bindForm('#device-create-form',async data=>{
+    const formElement=$('#device-create-form');
+    const code=(data.pair_code||'').trim();
+    if(!/^\d{6}$/.test(code))throw new Error('请输入设备屏幕上的 6 位配对码。');
+    const body={bed_name:(data.bed_name||'').trim(),patient_note:(data.patient_note||'').trim(),pair_code:code,...validateIotda(data)};
+    const id=(data.device_id||'').trim();
+    if(id){if(!/^[A-Za-z0-9_.-]{1,64}$/.test(id))throw new Error('设备 ID 只支持字母、数字、点、下划线和连字符。');body.device_id=id;}
+    await state.client.createDevice(body);
+    if(!formElement?.isConnected)return;
+    closeModal();await loadDevices();toast('设备配对成功，正在自动重启上线。');
+  },'正在下发配置到设备…'));
 }
 function configFields(config) {
   return `<div class="form-grid"><div class="field"><label for="thr-low">心率下限 <span class="muted">bpm</span></label><input type="number" name="thr_low" id="thr-low" min="20" max="220" value="${val(config.thr_low)}" required></div><div class="field"><label for="thr-high">心率上限 <span class="muted">bpm</span></label><input type="number" name="thr_high" id="thr-high" min="30" max="250" value="${val(config.thr_high)}" required></div><div class="field"><label for="cfg-fs">采样率 <span class="muted">Hz</span></label><input type="number" name="fs" id="cfg-fs" min="100" max="1000" value="${val(config.fs)}" required></div><div class="field"><label for="fall-sens">跌倒检测灵敏度</label><select name="fall_sens" id="fall-sens">${[['low','低'],['medium','中'],['high','高']].map(([k,v])=>`<option value="${k}" ${k===config.fall_sens?'selected':''}>${v}</option>`).join('')}</select></div></div><label class="switch"><input type="checkbox" name="notch_50hz" ${config.notch_50hz?'checked':''}><span class="switch-track"></span>50 Hz 工频陷波</label><details><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">环境阈值</summary><div class="form-grid mt-20"><div class="field"><label for="temp-low">温度下限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_low" id="temp-low" value="${val(config.temp_low,1)}" required></div><div class="field"><label for="temp-high">温度上限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_high" id="temp-high" value="${val(config.temp_high,1)}" required></div><div class="field"><label for="humi-high">湿度上限 %</label><input type="number" step=".1" min="0" max="100" name="humi_high" id="humi-high" value="${val(config.humi_high,1)}" required></div></div></details>`;
@@ -481,9 +508,12 @@ function configFields(config) {
 async function openDeviceManager(id, tab='basic') {
   const device=state.devices.find(d=>d.device_id===id);if(!device)return;state.managedId=id;state.managedTab=tab;
   const editable=manage(device),isOwner=owner(device);
-  const tabs=`<div class="tabs">${[['basic','基本信息'],['config','采集配置'],['commands','远程控制']].map(([k,v])=>`<button class="tab ${tab===k?'active':''}" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="${k}">${v}</button>`).join('')}</div>`;
+  if(tab==='pairing'&&!isOwner)tab='basic';
+  const tabItems=[['basic','基本信息'],['config','采集配置'],['commands','远程控制']];
+  if(isOwner)tabItems.push(['pairing','配对与云端']);
+  const tabs=`<div class="tabs">${tabItems.map(([k,v])=>`<button class="tab ${tab===k?'active':''}" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="${k}">${v}</button>`).join('')}</div>`;
   let body='';
-  if(tab==='basic')body=`<form id="device-edit-form" class="form"><div class="inline">${badge(device.online?'在线':'离线',device.online?'':'neutral')}${badge(roleNames[device.my_role]||'查看','neutral')}<span class="muted" style="font-size:.8125rem">${esc(id)}</span></div><div class="field"><label for="edit-bed">设备名称</label><input id="edit-bed" name="bed_name" maxlength="64" value="${esc(device.bed_name)}" required ${editable?'':'disabled'}></div><div class="field"><label for="edit-note">设备备注</label><textarea id="edit-note" name="patient_note" maxlength="255" ${editable?'':'disabled'}>${esc(device.patient_note)}</textarea></div><div class="form-info">固件版本：${esc(device.fw||'尚未上报')}<br>设备拥有者：${esc(device.owner_username||'—')}</div>${errorSlot}<div class="form-actions">${isOwner?`<button type="button" class="btn quiet" data-action="credentials" data-id="${esc(id)}" style="margin-right:auto">${icon('key',15)}接入凭证</button>`:''}<button type="submit" class="btn primary" ${editable?'':'disabled'}>保存信息</button></div></form>${isOwner?`<div class="setting-row mt-20"><div><h3>删除设备</h3><p>断开连接并移除设备归属、成员与分享链接。</p></div><button class="btn small danger" data-action="delete-device" data-id="${esc(id)}">删除设备</button></div>`:''}`;
+  if(tab==='basic')body=`<form id="device-edit-form" class="form"><div class="inline">${badge(device.online?'在线':'离线',device.online?'':'neutral')}${badge(roleNames[device.my_role]||'查看','neutral')}<span class="muted" style="font-size:.8125rem">${esc(id)}</span></div><div class="field"><label for="edit-bed">设备名称</label><input id="edit-bed" name="bed_name" maxlength="128" value="${esc(device.bed_name)}" required ${editable?'':'disabled'}></div><div class="field"><label for="edit-note">设备备注</label><textarea id="edit-note" name="patient_note" maxlength="512" ${editable?'':'disabled'}>${esc(device.patient_note)}</textarea></div><div class="form-info">固件版本：${esc(device.fw||'尚未上报')}<br>设备拥有者：${esc(device.owner_username||'—')}<br>华为云 IoTDA：${device.iotda_configured?'已配置':'未启用'}</div>${errorSlot}<div class="form-actions"><button type="submit" class="btn primary" ${editable?'':'disabled'}>保存信息</button></div></form>${isOwner?`<div class="setting-row mt-20"><div><h3>删除设备</h3><p>断开连接并移除设备归属、成员与分享链接。</p></div><button class="btn small danger" data-action="delete-device" data-id="${esc(id)}">删除设备</button></div>`:''}`;
   else body=`<div id="device-manager-body">${empty('正在读取设备信息','请稍候…','','settings',true)}</div>`;
   showModal(device.bed_name||id,tabs+body,'wide',()=>{
     if(tab==='basic')bindForm('#device-edit-form',async data=>{const formElement=$('#device-edit-form');await state.client.updateDevice(id,{bed_name:data.bed_name.trim(),patient_note:data.patient_note.trim()});if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('设备信息已保存。');});
@@ -502,6 +532,26 @@ async function openDeviceManager(id, tab='basic') {
         const result=await state.client.updateConfig(id,patch);if(!target.isConnected)return;state.managedConfig=result.config_shadow;if(state.device?.device_id===id)state.device.config_shadow=result.config_shadow;updateConfigSync();toast(result.config_shadow.sync_state==='synced'?'配置已同步。':device.online?'配置已保存，等待设备确认。':'配置已保存，设备重连后自动同步。');
         setTimeout(async()=>{if(!target.isConnected)return;try{const fresh=await state.client.getConfig(id);if(!target.isConnected)return;state.managedConfig=fresh;if(state.device?.device_id===id)state.device.config_shadow=fresh;updateConfigSync();}catch{}},1600);
       });
+    }else if(tab==='pairing'){
+      const creds=await state.client.getCredentials(id);if(!target.isConnected)return;
+      const configured=Boolean(creds.iotda_configured);
+      target.innerHTML=`<div class="inline mb-20" id="iotda-status">${badge(configured?'已配置华为云 IoTDA':'未启用华为云 IoTDA',configured?'':'neutral')}<span class="muted" style="font-size:.8125rem">接入凭据仅设备拥有者可见</span></div>${errorSlot}<div class="form-section-title">华为云 IoTDA 配置（选填）</div><form id="iotda-save-form" class="form mt-20"><div class="form-grid"><div class="field"><label for="iotda-host">IoTDA 域名 / IP</label><input id="iotda-host" name="iotda_host" maxlength="120" value="${esc(creds.iotda_host)}" placeholder="例如：xxxx.iotda-device.cn-north-4.myhuaweicloud.com"></div><div class="field"><label for="iotda-port">MQTT 端口</label><input id="iotda-port" name="iotda_port" type="number" min="1" max="65535" value="${val(creds.iotda_port||1883)}"></div><div class="field"><label for="iotda-device-id">IoTDA 设备 ID</label><input id="iotda-device-id" name="iotda_device_id" maxlength="64" value="${esc(creds.iotda_device_id)}" placeholder="华为云设备标识码"></div><div class="field"><label for="iotda-secret">IoTDA 设备密钥</label><input id="iotda-secret" name="iotda_secret" type="password" maxlength="32" autocomplete="off" value="${esc(creds.iotda_secret)}" placeholder="留空则关闭华为云"></div></div><div class="form-info">仅保存配置不会改动板端；保存后需让设备进入配对模式并重新下发，才会在板端生效。</div><div class="form-actions"><button type="submit" class="btn">仅保存配置</button></div></form><hr class="divider"><div class="form-section-title">向设备下发配置（重新配对）</div><p class="modal-description mt-20">如需将当前凭据和华为云配置写入板子，请在板子开机时同时按住 KEY1 + KEY2 进入配对模式，输入屏幕上的 6 位配对码。</p><form id="device-pair-form" class="form">${pairCodeField()}<label class="switch"><input type="checkbox" name="rotate_token"><span class="switch-track"></span>同时轮换设备接入密钥（Token）</label><div class="form-actions"><button type="submit" class="btn primary">下发配置到设备</button></div></form><details class="mt-20"><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">查看原始接入凭证（调试用）</summary><div class="form mt-20"><div class="field"><label>设备 ID</label><div class="credentials">${esc(creds.device_id)}</div></div><div class="field"><label>接入密钥</label><div class="credentials">${esc(creds.device_token||'—')}</div></div><div class="form-info">TCP 网关端口：${val(creds.tcp_port||9000)}${demo()?'<br>以上为演示凭证，不能用于真实设备连接。':''}</div></div></details>`;
+      bindForm('#iotda-save-form',async data=>{
+        const updated=await state.client.updateDevice(id,validateIotda(data));
+        if(!target.isConnected)return;
+        state.devices=state.devices.map(item=>item.device_id===id?{...item,...updated}:item);
+        if(state.device?.device_id===id)state.device={...state.device,...updated};
+        const status=$('#iotda-status');if(status)status.innerHTML=`${badge(updated.iotda_configured?'已配置华为云 IoTDA':'未启用华为云 IoTDA',updated.iotda_configured?'':'neutral')}<span class="muted" style="font-size:.8125rem">接入凭据仅设备拥有者可见</span>`;
+        toast('华为云配置已保存。设备需重新配对后才会在板端生效。');
+      },'正在保存配置…');
+      bindForm('#device-pair-form',async data=>{
+        const code=(data.pair_code||'').trim();
+        if(!/^\d{6}$/.test(code))throw new Error('请输入设备屏幕上的 6 位配对码。');
+        await state.client.pairDevice(id,{pair_code:code,...validateIotda(iotdaFormValues()),rotate_token:data.rotate_token==='on'});
+        if(!target.isConnected)return;
+        closeModal();await loadDevices();toast('配置已下发到设备，设备正在自动重启上线。');
+      },'正在下发配置到设备…');
+      return;
     }else{
       const commands=await state.client.getCommands(id,{limit:20});if(!target.isConnected)return;state.managedCommands=commands;
       const canSend=editable&&device.online;
@@ -625,11 +675,9 @@ async function handleAction(event) {
     else if(action==='delete-rule'){const id=Number(target.dataset.id);confirmAction('删除报警规则','删除后，这条规则将不再触发新的事件。','删除规则',async()=>{const formElement=$('#confirm-form');await state.client.deleteRule(state.device.device_id,id);if(!formElement?.isConnected)return;closeModal();await loadRouteData();toast('规则已删除。');});}
     else if(action==='device-filter'){state.deviceFilter=target.dataset.filter;renderPage();}
     else if(action==='add-device')openAddDevice();
-    else if(action==='bind-device')openAddDevice(true);
     else if(action==='view-device'){await selectDevice(target.dataset.id);location.hash='#/monitor';}
     else if(action==='manage-device')await openDeviceManager(target.dataset.id);
     else if(action==='device-manager-tab')await openDeviceManager(target.dataset.id,target.dataset.tab);
-    else if(action==='credentials')await openCredentials(target.dataset.id);
     else if(action==='delete-device'){const id=target.dataset.id;confirmAction('删除设备',`删除 ${id} 后，将断开设备连接并移除设备归属、成员及分享链接。确定继续？`,'删除设备',async()=>{const formElement=$('#confirm-form');await state.client.deleteDevice(id);if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('设备已删除。');});}
     else if(action==='send-command')await sendCommand(target);
     else if(action==='unmute-device')await unmuteDevice(target);

@@ -9,7 +9,7 @@ import uvicorn
 from httpx import ASGITransport, AsyncClient
 
 from app.api import create_app
-from tests.support import build_settings, register_user
+from tests.support import build_settings, claim_devices, register_user
 
 
 @pytest.fixture
@@ -48,29 +48,17 @@ async def gateway(app_env):
 
 
 @pytest.fixture
-async def auth_headers(client, settings):
+async def auth_headers(client, settings, app_env):
     """Register ``alice`` and claim every optional whitelist device."""
     body = await register_user(client, "alice", "secret123", "爱丽丝")
-    for device_id, device_token in settings.devices.items():
-        response = await client.post(
-            "/api/devices/bind",
-            json={"device_id": device_id, "device_token": device_token},
-            headers=body["headers"],
-        )
-        assert response.status_code == 200, response.text
+    await claim_devices(app_env, body["user"], settings.devices)
     return body["headers"]
 
 
 @pytest.fixture
-async def auth(client, settings):
+async def auth(client, settings, app_env):
     body = await register_user(client, "alice", "secret123", "爱丽丝")
-    for device_id, device_token in settings.devices.items():
-        response = await client.post(
-            "/api/devices/bind",
-            json={"device_id": device_id, "device_token": device_token},
-            headers=body["headers"],
-        )
-        assert response.status_code == 200, response.text
+    await claim_devices(app_env, body["user"], settings.devices)
     return body
 
 

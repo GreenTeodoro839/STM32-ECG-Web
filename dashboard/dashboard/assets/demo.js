@@ -349,6 +349,8 @@ function seedDevice(id, name, online, index) {
   const config = clone(DEFAULT_CONFIG);
   return {
     device_id: id, bed_name: name, patient_note: ['STM32 心电采集 · 主监测设备', '备用采集节点', '离线状态展示'][index] || '',
+    device_token: `demo-only-${id}-not-a-real-secret`,
+    iotda_host: '', iotda_port: 1883, iotda_device_id: '', iotda_secret: '', iotda_configured: false,
     my_role: 'owner', owner_username: 'demo', online, boot_id: `demo-boot-${id}`, fw: '1.3.0', fs: 250, n: 50,
     capabilities: ['ecg', 'imu', 'env', 'sdram', 'dac'],
     link: { net: '4g', csq: online ? 26 - index * 3 : null, delay_ms: online ? 38 + index * 8 : 0, loss_pct: 0, gaps: 0, last_frame_ms: now() - (online ? 0 : 48 * 60000) },
@@ -360,6 +362,21 @@ function seedDevice(id, name, online, index) {
     config_shadow: { desired: config, reported: online ? clone(config) : null, sync_state: online ? 'synced' : 'offline' },
     uptime_s: online ? 4128 + index * 156 : 0,
   };
+}
+
+function normalizeDemoIotda(body = {}, current = {}) {
+  const pick = (key, fallback) => body[key] !== undefined ? body[key] : (current[key] ?? fallback);
+  const host = String(pick('iotda_host', '') ?? '').trim();
+  const deviceId = String(pick('iotda_device_id', '') ?? '').trim();
+  const secret = String(pick('iotda_secret', '') ?? '').trim();
+  const rawPort = pick('iotda_port', 1883);
+  const port = rawPort === '' || rawPort == null ? 0 : Number(rawPort);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new ApiError('iotda_port 必须为 1..65535 的整数。', 422);
+  const enabled = Boolean(host || deviceId || secret) || ![0, 1883].includes(port);
+  if (!enabled) return { iotda_host: '', iotda_port: 1883, iotda_device_id: '', iotda_secret: '', iotda_configured: false };
+  if (!host || !deviceId || !secret) throw new ApiError('启用华为云时 iotda_host、iotda_device_id、iotda_secret 必须全部填写。', 422);
+  if (!(port >= 1 && port <= 65535)) throw new ApiError('iotda_port 必须为 1..65535 的整数。', 422);
+  return { iotda_host: host, iotda_port: port, iotda_device_id: deviceId, iotda_secret: secret, iotda_configured: true };
 }
 
 function seedData() {
@@ -408,6 +425,12 @@ export class DemoClient {
     }
     this._sequence = Math.max(now(), ...Object.values(this._data.rules).flat().map(rule => Number(rule.id) || 0));
     for (const device of this._data.devices) {
+      if (device.iotda_host === undefined) device.iotda_host = '';
+      if (device.iotda_port === undefined) device.iotda_port = 1883;
+      if (device.iotda_device_id === undefined) device.iotda_device_id = '';
+      if (device.iotda_secret === undefined) device.iotda_secret = '';
+      if (device.iotda_configured === undefined) device.iotda_configured = Boolean(device.iotda_host && device.iotda_device_id && device.iotda_secret);
+      if (!device.device_token) device.device_token = `demo-only-${device.device_id}-not-a-real-secret`;
       if (device.online && device.config_shadow?.sync_state === 'pending') {
         device.config_shadow.reported = clone(device.config_shadow.desired);
         device.config_shadow.sync_state = 'synced';
@@ -444,6 +467,12 @@ export class DemoClient {
   }
   _snapshot(id) {
     const device = clone(this._device(id));
+    // Match the real DeviceSnapshot: credentials stay behind getCredentials().
+    delete device.device_token;
+    delete device.iotda_host;
+    delete device.iotda_port;
+    delete device.iotda_device_id;
+    delete device.iotda_secret;
     const active = this._data.events.filter(event => event.device_id === id && event.state === 'on');
     device.active_alarm_count = active.length;
     device.highest_severity = active.length ? active[0].severity : 'none';
@@ -650,20 +679,42 @@ export class DemoClient {
     const id = String(body.device_id || `ecg-${(++this._sequence).toString(36).slice(-6)}`).trim();
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new ApiError('设备 ID 仅支持字母、数字、点、下划线和短横线。', 422);
     if (this._data.devices.some(device => device.device_id === id)) throw new ApiError('设备 ID 已存在。', 409);
+    const paired = body.pair_code !== undefined && body.pair_code !== null && body.pair_code !== '';
+    if (paired && !/^\d{6}$/.test(String(body.pair_code).trim())) throw new ApiError('配对码必须为 6 位数字。', 422);
+    const iotda = normalizeDemoIotda(body);
     const device = seedDevice(id, String(body.bed_name || id).trim(), false, 3);
-    device.patient_note = body.patient_note || ''; device.link.last_frame_ms = 0; device.fw = null; device.boot_id = null; device.sdram.used_kb = 0;
+    Object.assign(device, iotda);
+    device.patient_note = body.patient_note || '';
+    device.link.last_frame_ms = 0; device.fw = null; device.boot_id = null; device.sdram.used_kb = 0;
+    if (paired) {
+      // Demo simulation: the board acknowledged the EEPROM write and rebooted.
+      device.online = true; device.fw = '1.3.0'; device.boot_id = `demo-boot-${id}`;
+      device.link.last_frame_ms = now(); device.link.delay_ms = 38;
+      device.config_shadow = { desired: clone(DEFAULT_CONFIG), reported: clone(DEFAULT_CONFIG), sync_state: 'synced' };
+    }
     this._data.devices.push(device); this._data.rules[id] = []; this._persist();
-    return { device: clone(device), device_token: `demo-only-${id}-not-a-real-secret` };
+    return { device: this._snapshot(id), device_token: device.device_token };
   }
-  async bindDevice(body = {}) {
-    if (!body.device_token) throw new ApiError('请输入设备密钥。', 422);
-    if (this._data.devices.some(device => device.device_id === body.device_id)) throw new ApiError('设备已被认领。', 409);
-    const result = await this.createDevice(body); return { device: result.device };
+  async pairDevice(id, body = {}) {
+    const device = this._requireRole(id, true);
+    const code = String(body.pair_code ?? '').trim();
+    if (!/^\d{6}$/.test(code)) throw new ApiError('配对码必须为 6 位数字。', 422);
+    Object.assign(device, normalizeDemoIotda(body, device));
+    if (body.rotate_token) device.device_token = `demo-only-${id}-${Math.random().toString(16).slice(2, 10)}`;
+    device.online = true; device.boot_id = `demo-boot-${id}`; device.fw = device.fw || '1.3.0';
+    device.link.last_frame_ms = now();
+    const desired = clone(device.config_shadow?.desired || DEFAULT_CONFIG);
+    device.config_shadow = { desired, reported: clone(desired), sync_state: 'synced' };
+    this._persist(); this._emit(id, { type: 'telemetry', device: this._snapshot(id) });
+    return { device: this._snapshot(id), pairing: { ok: true, code, message: 'saved' } };
   }
   async updateDevice(id, body) {
     const device = this._requireRole(id);
+    const iotdaKeys = ['iotda_host', 'iotda_port', 'iotda_device_id', 'iotda_secret'];
+    if (iotdaKeys.some(key => Object.prototype.hasOwnProperty.call(body || {}, key)) && device.my_role !== 'owner') throw new ApiError('只有设备拥有者可以修改华为云配置。', 403);
     if (body.bed_name !== undefined) device.bed_name = String(body.bed_name).trim().slice(0, 128);
     if (body.patient_note !== undefined) device.patient_note = String(body.patient_note).trim().slice(0, 512);
+    if (iotdaKeys.some(key => Object.prototype.hasOwnProperty.call(body || {}, key))) Object.assign(device, normalizeDemoIotda(body, device));
     this._persist(); this._emit(id, { type: 'telemetry', device: this._snapshot(id) }); return this._snapshot(id);
   }
   async deleteDevice(id) {
@@ -672,7 +723,19 @@ export class DemoClient {
     this._data.events = this._data.events.filter(event => event.device_id !== id);
     delete this._data.rules[id]; this._persist(); return { ok: true };
   }
-  async getCredentials(id) { this._requireRole(id, true); return { device_id: id, device_token: `demo-only-${id}-not-a-real-secret`, tcp_port: 9000 }; }
+  async getCredentials(id) {
+    const device = this._requireRole(id, true);
+    return {
+      device_id: id,
+      device_token: device.device_token || `demo-only-${id}-not-a-real-secret`,
+      tcp_port: 9000,
+      iotda_host: device.iotda_host || '',
+      iotda_port: Number(device.iotda_port) || 1883,
+      iotda_device_id: device.iotda_device_id || '',
+      iotda_secret: device.iotda_secret || '',
+      iotda_configured: Boolean(device.iotda_configured),
+    };
+  }
   async exportCsv(id, query = {}) {
     const records = await this.getVitals(id, { ...query, limit: 100000 });
     const columns = ['timestamp_ms', 'iso_time', 'device', 'hr_bpm', 'rr_ms', 'sqi', 'posture', 'motion_score', 'temp_c', 'humi_pct', 'press_hpa', 'lux', 'env_level', 'net', 'source'];
