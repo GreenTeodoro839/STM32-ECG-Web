@@ -20,7 +20,7 @@
   - `/#/ward`：多床位中央监护站（仅显示当前账号有权限的设备）
   - `/#/history/:id`：历史三轨曲线与临床打印报告
   - `/#/devices`：设备添加（6 位配对码下发配置）、家人权限共享与临时分享链接管理
-  - `/#/alerts`：报警规则引擎（预设+自定义组合）与通用 HTTP 通知通道配置
+  - `/#/alerts`：通知推送规则（设备事件转发 + 离线守卫）与通用 HTTP 通知通道配置
   - `/#/m/:id`：手机端值班视图（手机访问或扫码自动进入；**桌面端导航栏不放“手机端预览”入口**）
   - `/#/share/:shareToken`：临时只读分享访问页（**免登**，PC/手机自适应，仅可只读查看对应单床实时与历史/事件）
 
@@ -83,7 +83,7 @@ ECG_PAIR_TIMEOUT_S=10.0
 ### 2.3 三级设备权限（Per-Device RBAC）
 **系统不默认预置/自动绑定任何设备，所有设备统一通过 6 位配对码添加流程创建。**
 
-| 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 管理报警规则 & 绑定通知通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
+| 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 管理通知推送规则 & 绑定通知通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
 | `viewer`（只读查看） | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `manager`（完全管理） | ✅ | ✅ | ✅ | ✅ | 仅查看成员 + 生成/吊销临时链接 | ❌ |
@@ -147,53 +147,51 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 ---
 
-## 4. 自定义报警规则引擎（预设 + 组合条件 + 模板文案）
+## 4. 通知推送规则（设备事件直接转发 + 离线守卫）
+
+> **临床与环境告警全部由 STM32 端侧本地判定。** 云端不复核心率、心律、导联或温湿度指标；即使设备持续上报 `hr=155`、`hr=40` 或 `rhythm=5/sqi=5` 的 `ECG_LIVE` 帧，只要设备没有上报对应 `EVENT`，云端就**不会**生成 `tachy` / `brady` / `lead_off` 事件。心率 / 温湿度 / 跌倒阈值请在「设备管理 → 采集配置」中修改并下发，由设备端生效；本规则只配置“收到设备事件或设备离线时如何对外推送”。
 
 ### 4.1 规则数据结构（`AlarmRule`）
 ```json
 {
   "id": 10,
   "device_id": "ecg-01",
-  "name": "静息心动过速守护",
-  "preset_key": "resting_tachy",
+  "name": "心率与心律异常推送",
+  "preset_key": "hr_rhythm",
   "enabled": true,
   "severity": "high",
-  "logic": "AND",
-  "conditions": [
-    {"metric": "hr", "op": ">", "value": 115},
-    {"metric": "motion_score", "op": "<", "value": 20}
-  ],
-  "duration_s": 10,
-  "cooldown_s": 60,
-  "ignore_motion_artifact": true,
+  "trigger_type": "event",
+  "event_kinds": ["tachy", "brady", "arrhythmia"],
+  "offline_s": null,
+  "cooldown_s": 120,
   "notify_on_recover": true,
-  "title_template": "【#BED_NAME#】#RULE_NAME#告警",
-  "message_template": "#TIME# 检测到静息心率 #HR# bpm（体动 #MOTION#），当前姿态 #POSTURE#，室温 #TEMP#°C",
+  "title_template": "【#BED_NAME#】#RULE_NAME#",
+  "message_template": "#TIME# 设备上报 #KIND#（#STATE#），心率 #HR# bpm，姿态 #POSTURE#。",
   "channel_ids": [1, 2],
   "created_at_ms": 1796372400000,
   "updated_at_ms": 1796372400000
 }
 ```
 
-- `logic`: `"AND"`（全部满足） | `"OR"`（任一满足）
-- 支持的 `metric`：
-  - 数值型：`hr`, `rr_ms`, `sqi`, `motion_score`, `tilt_deg`, `temp_c`, `humi_pct`, `press_hpa`, `lux`, `offline_s`（运算符 `>`, `>=`, `<`, `<=`, `==`, `!=`）
-  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`），运算符为 `==`、`!=`、`in`。
-- **评估机制**：
-  - 实时流与 1 Hz tick 持续评估所有已启用规则；
-  - `conditions` 持续满足 `duration_s` 秒（事件型 `event_kind` 当次即匹配）且距上次触发超过 `cooldown_s` 秒时，触发规则：
-    1. 若非已有对应端侧事件，自动写入 `events` 表（`kind` 优先取规则匹配事件或 `"rule"`，`source: "rule"`，附带 10 s 波形）；
-    2. 渲染 `title_template` 与 `message_template`，异步推送至 `channel_ids` 绑定的所有已启用通知通道；
-  - 当条件不再满足且 `notify_on_recover = true` 时，推一条 `#STATE# = 恢复` 的通知。
+- `trigger_type`：
+  - `"event"`：监听设备上报事件。`event_kinds` 为非空数组，每项属于 `sos`, `fall`, `tachy`, `brady`, `arrhythmia`, `lead_off`, `symptom`, `env_temp`, `env_humi`, `env_pressure`。`offline_s` 为 `null`。
+  - `"offline"`：设备离线守卫。`offline_s` 为正整数秒（默认 `60`），`event_kinds` 为空数组。
+- **触发机制**：
+  - **设备上报事件**：仅在收到 `EVENT`（`state="on"`，瞬时事件如 `symptom` 同样）时，匹配 `enabled=true` 且 `kind ∈ event_kinds` 的规则；距上次触发超过 `cooldown_s` 时渲染模板并推送到 `channel_ids`。**规则绝不写入第二条 `source="rule"` 事件** —— 设备上报的 `source="edge"` 事件是唯一事实来源。
+  - **事件恢复**：收到同 `event_uid` 的 `EVENT(state="off")` 时，若规则 `notify_on_recover=true` 且此前已为该事件推送过触发通知，则推送 `#STATE#=恢复`。
+  - **离线守卫**：仅在 1 Hz 心跳上评估。设备离线且 `offline_s_actual >= offline_s` 时触发一次：写入一条 `kind="offline"`、`source="offline"` 的连接性事件并推送通知（受 `cooldown_s` 约束）；设备重新上线（`HELLO` 或心跳发现恢复）时自动关闭该事件，`notify_on_recover=true` 时推送恢复通知。服务重启后由 `restore_active_events()` 接管仍处于激活中的离线事件。
+- **模板变量**（规则 `title_template` / `message_template` 与通道模板通用）：`#BED_NAME#` `#DEVICE_ID#` `#PATIENT_NOTE#` `#RULE_NAME#` `#SEVERITY#` `#KIND#` `#STATE#` `#TIME#` `#TIMESTAMP#` `#HR#` `#RR#` `#SQI#` `#POSTURE#` `#MOTION#` `#TEMP#` `#HUMI#` `#PRESSURE#` `#LUX#` `#ENV_LEVEL#` `#LIGHT_STATE#` `#RHYTHM_CODE#` `#OFFLINE_S#` `#TITLE#` `#MESSAGE#`。这些值直接读取当前设备快照，触发时渲染。
 
 ### 4.2 规则预设与 CRUD 接口
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| `GET` | `/api/alarm-presets` | 登录 | 返回内置 6 套常用报警规则预设模板（经典心率上下限、SOS/跌倒急救、静息心动过速、高温热应激、夜间异常守护、链路/离线守卫），前端可一键导入 |
-| `GET` | `/api/devices/{device_id}/rules` | `viewer+` | 获取该设备的全部报警规则 `{"rules": [AlarmRule, ...]}` |
-| `POST` | `/api/devices/{device_id}/rules` | `manager+` | 新建报警规则（可直接传入预设修改后的完整对象）→ `201`: `AlarmRule` |
-| `PUT` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 更新报警规则（含启停开关、条件、文案、绑定通道）→ `200`: `AlarmRule` |
+| `GET` | `/api/alarm-presets` | 登录 | 返回内置 4 套推送预设模板：`sos_fall`（SOS / 跌倒急救推送）、`hr_rhythm`（心率与心律异常推送）、`lead_env`（导联脱落与环境预警推送）、`link_offline`（设备离线守卫），前端可一键导入 |
+| `GET` | `/api/devices/{device_id}/rules` | `viewer+` | 获取该设备的全部推送规则 `{"rules": [AlarmRule, ...]}` |
+| `POST` | `/api/devices/{device_id}/rules` | `manager+` | 新建推送规则（可直接传入预设修改后的完整对象）→ `201`: `AlarmRule` |
+| `PUT` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 更新推送规则（含启停开关、事件订阅 / 离线秒数、文案、绑定通道）→ `200`: `AlarmRule` |
 | `DELETE` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 删除规则 → `{"ok": true}` |
+
+> 旧的 `logic` / `conditions` / `duration_s` / `ignore_motion_artifact` 字段已彻底移除；请求体携带这些字段会返回 `422`。
 
 ---
 
@@ -234,9 +232,11 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 | `#PATIENT_NOTE#` | 患者备注 | `#MOTION#` | 体动强度 0~100 |
 | `#RULE_NAME#` | 规则名称 | `#TEMP#` | 环境温度 °C |
 | `#SEVERITY#` | 严重级别 | `#HUMI#` | 环境湿度 % |
-| `#KIND#` | 事件类型 | `#PRESSURE#` | 气压 hPa |
-| `#STATE#` | `触发` 或 `恢复` | `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` |
-| `#TIMESTAMP#` | Unix 毫秒时间戳 | | |
+| `#KIND#` | 事件类型（中文标签） | `#PRESSURE#` | 气压 hPa |
+| `#STATE#` | `触发` 或 `恢复` | `#LUX#` | 光照强度 lx |
+| `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` | `#ENV_LEVEL#` | 端侧环境评级 |
+| `#TIMESTAMP#` | Unix 毫秒时间戳 | `#LIGHT_STATE#` | 端侧光照状态 |
+| `#RHYTHM_CODE#` | 心律代码 0~5 | `#OFFLINE_S#` | 设备离线秒数 |
 
 ### 5.3 通知通道接口
 | 方法 | 路径 | 权限 | 说明 |

@@ -347,7 +347,7 @@ async def test_events_time_filters_and_state(client, store, auth_headers):
             "kind": "tachy",
             "severity": "high",
             "state": "off",
-            "source": "cloud",
+            "source": "offline",
             "t_start_ms": base,
             "t_end_ms": base + 5_000,
         }

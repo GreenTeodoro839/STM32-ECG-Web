@@ -48,7 +48,7 @@ KIND_LABELS: dict[str, str] = {
     "env_temp": "环境温度异常",
     "env_humi": "环境湿度异常",
     "env_pressure": "气压骤变预警",
-    "rule": "自定义规则报警",
+    "offline": "设备离线",
 }
 
 KIND_DEFAULT_SEVERITY: dict[str, str] = {
@@ -62,21 +62,36 @@ KIND_DEFAULT_SEVERITY: dict[str, str] = {
     "env_temp": "warn",
     "env_humi": "warn",
     "env_pressure": "info",
-    "rule": "warn",
+    "offline": "warn",
 }
 
 #: Device mute reports describe a state, not a clinical event.  The session
 #: tracks the latest report and never persists these frames as event history.
 MUTE_STATE_KINDS = frozenset({"mute"})
 
-EDGE_EVENT_KINDS = frozenset(KIND_LABELS) - {"rule", *MUTE_STATE_KINDS}
+#: Clinical / environmental events the device evaluates locally and reports.
+#: The cloud only forwards these; it never infers them from ECG_LIVE frames.
+EDGE_EVENT_KINDS = frozenset(
+    {
+        "sos",
+        "fall",
+        "tachy",
+        "brady",
+        "arrhythmia",
+        "lead_off",
+        "symptom",
+        "env_temp",
+        "env_humi",
+        "env_pressure",
+    }
+)
 
 #: Events that represent a moment in time; stored as completed immediately.
 INSTANT_KINDS = frozenset({"symptom"})
 
 #: Events for which the cloud cuts ±5 s of ECG (and the 25 Hz fall envelope).
 WAVE_KINDS = frozenset(
-    {"sos", "fall", "tachy", "brady", "arrhythmia", "lead_off", "symptom", "rule"}
+    {"sos", "fall", "tachy", "brady", "arrhythmia", "lead_off", "symptom"}
 )
 
 CONFIG_KEYS: tuple[str, ...] = (
@@ -307,12 +322,18 @@ def share_to_item(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def rule_to_item(row: dict[str, Any]) -> dict[str, Any]:
-    conditions = _json_loads(row.get("conditions_json"), [])
-    if not isinstance(conditions, list):
-        conditions = []
+    event_kinds = _json_loads(row.get("event_kinds_json"), [])
+    if not isinstance(event_kinds, list):
+        event_kinds = []
     channel_ids = _json_loads(row.get("channel_ids_json"), [])
     if not isinstance(channel_ids, list):
         channel_ids = []
+    offline_s = row.get("offline_s")
+    try:
+        offline_s = int(offline_s) if offline_s is not None else None
+    except (TypeError, ValueError):
+        offline_s = None
+    trigger_type = row.get("trigger_type") or "event"
     return {
         "id": int(row.get("id") or 0),
         "device_id": row.get("device_id"),
@@ -320,11 +341,10 @@ def rule_to_item(row: dict[str, Any]) -> dict[str, Any]:
         "preset_key": row.get("preset_key"),
         "enabled": bool(row.get("enabled")),
         "severity": row.get("severity") or "warn",
-        "logic": row.get("logic") or "AND",
-        "conditions": conditions,
-        "duration_s": int(row.get("duration_s") or 0),
+        "trigger_type": trigger_type if trigger_type in ("event", "offline") else "event",
+        "event_kinds": [str(kind) for kind in event_kinds],
+        "offline_s": offline_s,
         "cooldown_s": int(row.get("cooldown_s") or 0),
-        "ignore_motion_artifact": bool(row.get("ignore_motion_artifact")),
         "notify_on_recover": bool(row.get("notify_on_recover")),
         "title_template": row.get("title_template") or "",
         "message_template": row.get("message_template") or "",

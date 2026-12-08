@@ -1,342 +1,186 @@
-"""Custom alarm rule presets and the per-device rule evaluation engine.
+"""Edge-event notification rules and the device-offline guard.
 
-Rules are stored in ``alarm_rules`` and evaluated both on the live ECG stream
-and on the 1 Hz heartbeat tick (so ``offline_s`` rules still fire while a
-device is disconnected).
+All clinical and environmental decisions happen on the STM32 itself.  The
+cloud never re-evaluates vital-sign thresholds: it only forwards notification
+pushes when the device reports an ``EVENT`` frame, plus a device-offline guard
+evaluated on the 1 Hz heartbeat.
 
-Supported condition metrics (API_CONTRACT §4):
+Two trigger types exist:
 
-* numeric: ``hr``, ``rr_ms``, ``sqi``, ``motion_score``, ``tilt_deg``,
-  ``temp_c``, ``humi_pct``, ``press_hpa``, ``lux``, ``offline_s``
-* enum / event: ``rhythm_code``, ``posture``, ``light_state``, ``env_level``,
-  ``event_kind``
+``event``
+    Fires when the device reports a matching edge event (``EVENT`` frame with
+    ``state="on"``).  Only a notification is sent -- no second ``events`` row
+    is ever created from a rule.  When the device reports ``state="off"`` and
+    the rule opted into ``notify_on_recover``, a ``#STATE#=恢复`` push is sent.
 
-``event_kind`` rules are one-shot: they match only when the corresponding edge
-event arrives (duration debounce does not apply).  Threshold rules require the
-conditions to hold for ``duration_s`` seconds and respect ``cooldown_s``
-between triggers.  When a rule recovers and ``notify_on_recover`` is set, a
-``#STATE#=恢复`` notification is sent and the rule-created event is closed.
+``offline``
+    Fires once when the device has been offline for at least ``offline_s``
+    seconds.  The cloud writes one ``kind="offline"``, ``source="offline"``
+    event (a connectivity fact, not a clinical finding), pushes the
+    notification, and closes the event + optionally pushes a recovery notice
+    when the device reconnects.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
 from typing import Any, Iterable
 
-from .models import EDGE_EVENT_KINDS, posture_label, rule_to_item
+from .models import EDGE_EVENT_KINDS, kind_label, posture_label, rule_to_item
 from .notifier import render_template
 
 logger = logging.getLogger(__name__)
 
-NUMERIC_METRICS = frozenset(
-    {
-        "hr",
-        "rr_ms",
-        "sqi",
-        "motion_score",
-        "tilt_deg",
-        "temp_c",
-        "humi_pct",
-        "press_hpa",
-        "lux",
-        "offline_s",
-    }
-)
-ENUM_METRICS = frozenset(
-    {
-        "rhythm_code",
-        "posture",
-        "light_state",
-        "env_level",
-        "event_kind",
-    }
-)
-SUPPORTED_METRICS = NUMERIC_METRICS | ENUM_METRICS
-NUMERIC_OPS = frozenset({">", ">=", "<", "<=", "==", "!=", "in"})
-ENUM_OPS = frozenset({"==", "!=", "in"})
-#: 6 built-in presets returned by ``GET /api/alarm-presets``.
+#: Four intuitive presets returned by ``GET /api/alarm-presets``.
 ALARM_PRESETS: list[dict[str, Any]] = [
     {
-        "preset_key": "hr_classic",
-        "name": "经典心率上下限",
-        "description": "心率持续高于 120 bpm 或低于 50 bpm 时报警（默认抑制体动伪影）。",
-        "enabled": True,
-        "severity": "high",
-        "logic": "OR",
-        "conditions": [
-            {"metric": "hr", "op": ">", "value": 120},
-            {"metric": "hr", "op": "<", "value": 50},
-        ],
-        "duration_s": 8,
-        "cooldown_s": 120,
-        "ignore_motion_artifact": True,
-        "notify_on_recover": True,
-        "title_template": "【#BED_NAME#】#RULE_NAME#告警",
-        "message_template": (
-            "#TIME# 检测到心率异常 #HR# bpm（R-R #RR# ms，信号质量 #SQI#），"
-            "当前姿态 #POSTURE#，体动 #MOTION#，室温 #TEMP#°C"
-        ),
-        "channel_ids": [],
-    },
-    {
         "preset_key": "sos_fall",
-        "name": "SOS / 跌倒急救",
-        "description": "端侧 SOS 长按或跌倒事件立即推送急救通知。",
+        "name": "SOS / 跌倒急救推送",
+        "description": "设备上报 SOS 呼救或跌倒事件时立即推送急救通知。",
         "enabled": True,
         "severity": "critical",
-        "logic": "OR",
-        "conditions": [{"metric": "event_kind", "op": "in", "value": ["sos", "fall"]}],
-        "duration_s": 0,
+        "trigger_type": "event",
+        "event_kinds": ["sos", "fall"],
+        "offline_s": None,
         "cooldown_s": 30,
-        "ignore_motion_artifact": False,
         "notify_on_recover": False,
         "title_template": "【#BED_NAME#】紧急： #KIND#",
         "message_template": (
             "#TIME# #BED_NAME# 发生 #KIND#（患者 #PATIENT_NOTE#），"
-            "当前心率 #HR# bpm，请立即查看！"
+            "当前心率 #HR# bpm，姿态 #POSTURE#，请立即查看！"
         ),
         "channel_ids": [],
     },
     {
-        "preset_key": "resting_tachy",
-        "name": "静息心动过速守护",
-        "description": "静息状态下（体动 < 20）心率持续超过 115 bpm 时报警。",
+        "preset_key": "hr_rhythm",
+        "name": "心率与心律异常推送",
+        "description": "设备本地判定心动过速、心动过缓或心律异常并上报事件时推送通知。",
         "enabled": True,
         "severity": "high",
-        "logic": "AND",
-        "conditions": [
-            {"metric": "hr", "op": ">", "value": 115},
-            {"metric": "motion_score", "op": "<", "value": 20},
-        ],
-        "duration_s": 10,
-        "cooldown_s": 60,
-        "ignore_motion_artifact": True,
-        "notify_on_recover": True,
-        "title_template": "【#BED_NAME#】#RULE_NAME#告警",
-        "message_template": (
-            "#TIME# 检测到静息心率 #HR# bpm（体动 #MOTION#），"
-            "当前姿态 #POSTURE#，室温 #TEMP#°C"
-        ),
-        "channel_ids": [],
-    },
-    {
-        "preset_key": "heat_stress",
-        "name": "高温热应激预警",
-        "description": "环境温度超过 32°C 或端侧评估为 danger 时报警。",
-        "enabled": True,
-        "severity": "high",
-        "logic": "OR",
-        "conditions": [
-            {"metric": "temp_c", "op": ">=", "value": 32},
-            {"metric": "env_level", "op": "==", "value": "danger"},
-        ],
-        "duration_s": 30,
-        "cooldown_s": 300,
-        "ignore_motion_artifact": False,
+        "trigger_type": "event",
+        "event_kinds": ["tachy", "brady", "arrhythmia"],
+        "offline_s": None,
+        "cooldown_s": 120,
         "notify_on_recover": True,
         "title_template": "【#BED_NAME#】#RULE_NAME#",
         "message_template": (
-            "#TIME# 环境温度 #TEMP#°C、湿度 #HUMI#%，气压 #PRESSURE# hPa，"
-            "端侧环境评级 #ENV_LEVEL#，请及时通风降温。"
+            "#TIME# 设备上报 #KIND#（#STATE#），心率 #HR# bpm（R-R #RR# ms，"
+            "信号质量 #SQI#），姿态 #POSTURE#，体动 #MOTION#。"
         ),
         "channel_ids": [],
     },
     {
-        "preset_key": "night_guard",
-        "name": "夜间异常守护",
-        "description": "夜间（灯态 night）出现心动过速/过缓/心律不齐时低打扰报警。",
+        "preset_key": "lead_env",
+        "name": "导联脱落与环境预警推送",
+        "description": "设备上报导联脱落或温度、湿度、气压异常事件时推送通知。",
         "enabled": True,
         "severity": "warn",
-        "logic": "AND",
-        "conditions": [
-            {"metric": "light_state", "op": "==", "value": "night"},
-            {"metric": "rhythm_code", "op": "in", "value": [2, 3, 4]},
-        ],
-        "duration_s": 5,
-        "cooldown_s": 180,
-        "ignore_motion_artifact": True,
+        "trigger_type": "event",
+        "event_kinds": ["lead_off", "env_temp", "env_humi", "env_pressure"],
+        "offline_s": None,
+        "cooldown_s": 300,
         "notify_on_recover": True,
-        "title_template": "【#BED_NAME#】夜间守护提醒",
+        "title_template": "【#BED_NAME#】#RULE_NAME#",
         "message_template": (
-            "#TIME# 夜间检测到心律异常（码 #RHYTHM_CODE#），心率 #HR# bpm，"
-            "姿态 #POSTURE#，体动 #MOTION#。"
+            "#TIME# 设备上报 #KIND#（#STATE#），室温 #TEMP#°C、湿度 #HUMI#%、"
+            "气压 #PRESSURE# hPa，环境评级 #ENV_LEVEL#，信号质量 #SQI#。"
         ),
         "channel_ids": [],
     },
     {
         "preset_key": "link_offline",
         "name": "设备离线守卫",
-        "description": "设备离线超过 60 秒时报警，恢复后自动推送恢复通知。",
+        "description": "设备离线超过 60 秒时推送通知，恢复在线后自动解除并推送恢复通知。",
         "enabled": True,
         "severity": "warn",
-        "logic": "OR",
-        "conditions": [{"metric": "offline_s", "op": ">=", "value": 60}],
-        "duration_s": 0,
+        "trigger_type": "offline",
+        "event_kinds": [],
+        "offline_s": 60,
         "cooldown_s": 300,
-        "ignore_motion_artifact": False,
         "notify_on_recover": True,
         "title_template": "【#BED_NAME#】#RULE_NAME#",
         "message_template": (
-            "#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，请检查设备供电与 4G 信号。"
+            "#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，已离线 #OFFLINE_S# 秒，"
+            "请检查设备供电与 4G 信号。"
         ),
         "channel_ids": [],
     },
 ]
 
+TRIGGER_TYPES = frozenset({"event", "offline"})
+#: ``offline_s`` must be a positive integer; 60 s is the documented default.
+DEFAULT_OFFLINE_S = 60
+MAX_OFFLINE_S = 30 * 24 * 3600
+
 
 # ---------------------------------------------------------------------------
-# validation helpers shared with the API layer
+# validation shared with the API layer
 # ---------------------------------------------------------------------------
 def validate_rule(
     *,
-    logic: str,
-    conditions: Iterable[dict[str, Any]],
-    duration_s: int,
-    cooldown_s: int,
-) -> list[dict[str, Any]]:
-    """Normalise + validate rule conditions, raising ``ValueError`` on bad input."""
-    logic = str(logic or "AND").upper()
-    if logic not in ("AND", "OR"):
-        raise ValueError("logic 必须是 AND 或 OR")
-    if int(duration_s) < 0 or int(cooldown_s) < 0:
-        raise ValueError("duration_s / cooldown_s 不能为负数")
-    cleaned: list[dict[str, Any]] = []
-    for raw in conditions:
-        if not isinstance(raw, dict):
-            raise ValueError("conditions 必须是对象数组")
-        metric = str(raw.get("metric") or "")
-        op = str(raw.get("op") or "")
-        if metric not in SUPPORTED_METRICS:
-            raise ValueError(f"不支持的指标: {metric}")
-        allowed_ops = NUMERIC_OPS if metric in NUMERIC_METRICS else ENUM_OPS
-        if op not in allowed_ops:
-            raise ValueError(f"指标 {metric} 不支持运算符 {op}")
-        if "value" not in raw:
-            raise ValueError("condition 缺少 value")
-        value = raw.get("value")
-        if op == "in":
-            if isinstance(value, str):
-                value = [item.strip() for item in value.split(",") if item.strip()]
-            if not isinstance(value, (list, tuple, set)) or not value:
-                raise ValueError("in 运算符的 value 必须是非空数组")
-            value = list(value)
-        if metric == "event_kind":
-            kinds = value if op == "in" else [value]
-            if any(not isinstance(kind, str) or kind not in EDGE_EVENT_KINDS for kind in kinds):
-                raise ValueError("不支持的端侧事件类型")
-        cleaned.append({"metric": metric, "op": op, "value": value})
-    if not cleaned:
-        raise ValueError("至少需要一个条件")
-    return cleaned
+    trigger_type: str,
+    event_kinds: Iterable[Any] | None,
+    offline_s: Any,
+    cooldown_s: Any,
+) -> dict[str, Any]:
+    """Normalise + validate a rule trigger, raising ``ValueError`` on bad input.
 
-
-# ---------------------------------------------------------------------------
-# condition evaluation
-# ---------------------------------------------------------------------------
-def _as_float(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
-        return None
+    Returns the canonical ``trigger_type`` / ``event_kinds`` / ``offline_s``
+    triple stored in ``alarm_rules``.
+    """
+    trigger = str(trigger_type or "event").strip().lower()
+    if trigger not in TRIGGER_TYPES:
+        raise ValueError("trigger_type 必须是 event 或 offline")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+        cooldown = int(cooldown_s or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("cooldown_s 必须是整数") from exc
+    if cooldown < 0:
+        raise ValueError("cooldown_s 不能为负数")
 
+    if trigger == "event":
+        kinds: list[str] = []
+        for raw in event_kinds or []:
+            kind = str(raw or "").strip()
+            if kind and kind not in kinds:
+                kinds.append(kind)
+        if not kinds:
+            raise ValueError("设备上报事件规则至少需要选择一个事件类型")
+        unknown = [kind for kind in kinds if kind not in EDGE_EVENT_KINDS]
+        if unknown:
+            raise ValueError(f"不支持的端侧事件类型: {', '.join(unknown)}")
+        return {"trigger_type": "event", "event_kinds": kinds, "offline_s": None}
 
-def _coerce(metric: str, value: Any) -> Any:
-    if metric in NUMERIC_METRICS or metric == "rhythm_code":
-        number = _as_float(value)
-        if number is None:
-            return None
-        return int(number) if float(number).is_integer() else number
-    return None if value is None else str(value)
-
-
-def _expected_list(value: Any) -> list[Any]:
-    if isinstance(value, (list, tuple, set)):
-        return list(value)
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(",") if item.strip()]
-    return [value]
-
-
-def condition_matches(condition: dict[str, Any], context: dict[str, Any]) -> bool:
-    metric = str(condition.get("metric") or "")
-    op = str(condition.get("op") or "")
-    expected = condition.get("value")
-    actual_raw = context.get(metric)
-    if actual_raw is None:
-        return False
-    actual = _coerce(metric, actual_raw)
-    if actual is None:
-        return False
-
-    if op == "in":
-        candidates = _expected_list(expected)
-        coerced = [_coerce(metric, item) for item in candidates]
-        return actual in [item for item in coerced if item is not None]
-
-    if op in (">", ">=", "<", "<="):
-        left, right = _as_float(actual), _as_float(expected)
-        if left is None or right is None:
-            return False
-        return {
-            ">": left > right,
-            ">=": left >= right,
-            "<": left < right,
-            "<=": left <= right,
-        }[op]
-
-    if op == "==":
-        if metric in NUMERIC_METRICS or metric == "rhythm_code":
-            left, right = _as_float(actual), _as_float(expected)
-            return left is not None and right is not None and left == right
-        return str(actual) == str(expected)
-
-    if op == "!=":
-        if metric in NUMERIC_METRICS or metric == "rhythm_code":
-            left, right = _as_float(actual), _as_float(expected)
-            return left is not None and right is not None and left != right
-        return str(actual) != str(expected)
-
-    return False
-
-
-def rule_is_event_rule(rule: dict[str, Any]) -> bool:
-    return any(
-        str(condition.get("metric")) == "event_kind"
-        for condition in rule.get("conditions") or []
-    )
-
-
-def rule_matches(
-    rule: dict[str, Any],
-    context: dict[str, Any],
-    *,
-    event_kind: str | None = None,
-) -> bool:
-    if rule_is_event_rule(rule) and event_kind is None:
-        return False
-    conditions = rule.get("conditions") or []
-    if not conditions:
-        return False
-    if (
-        rule.get("ignore_motion_artifact")
-        and context.get("motion_artifact")
-        and not rule_is_event_rule(rule)
-    ):
-        return False
-    results = [condition_matches(condition, context) for condition in conditions]
-    if str(rule.get("logic") or "AND").upper() == "OR":
-        return any(results)
-    return all(results)
+    if offline_s is None or str(offline_s).strip() == "":
+        seconds = DEFAULT_OFFLINE_S
+    else:
+        try:
+            seconds = int(offline_s)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("offline_s 必须是正整数秒") from exc
+    if seconds <= 0:
+        raise ValueError("offline_s 必须是正整数秒")
+    if seconds > MAX_OFFLINE_S:
+        raise ValueError(f"offline_s 不能超过 {MAX_OFFLINE_S} 秒")
+    return {"trigger_type": "offline", "event_kinds": [], "offline_s": seconds}
 
 
 # ---------------------------------------------------------------------------
-# context / template rendering
+# template context
 # ---------------------------------------------------------------------------
-def build_metric_context(session: Any, now_ms: int, event_kind: str | None) -> dict[str, Any]:
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return f"{value:g}"
+    return str(value)
+
+
+def build_metric_context(session: Any, now_ms: int) -> dict[str, Any]:
+    """Read the current device snapshot for template rendering."""
     vitals = session.vitals or {}
     imu = session.imu or {}
     env = session.env or {}
@@ -353,8 +197,7 @@ def build_metric_context(session: Any, now_ms: int, event_kind: str | None) -> d
     has_live = session.last_block_seq is not None
     has_telemetry = int(session.last_telemetry_ms or 0) > 0
     return {
-        # 0 means "no valid heart rate yet" (PROTOCOL §4.2) and must not
-        # satisfy e.g. a `hr < 50` bradycardia condition.
+        # 0 means "no valid heart rate yet" (PROTOCOL §4.2).
         "hr": hr if isinstance(hr, (int, float)) and hr > 0 else None,
         "rr_ms": rr_ms if isinstance(rr_ms, (int, float)) and rr_ms > 0 else None,
         "sqi": vitals.get("sqi") if has_live else None,
@@ -369,8 +212,6 @@ def build_metric_context(session: Any, now_ms: int, event_kind: str | None) -> d
         "light_state": env.get("light_state") if has_telemetry else None,
         "env_level": env.get("env_level") if has_telemetry else None,
         "offline_s": round(offline_s, 1),
-        "event_kind": event_kind,
-        "motion_artifact": bool(imu.get("motion_artifact")),
     }
 
 
@@ -391,9 +232,11 @@ def template_values(
         "#PATIENT_NOTE#": str(session.patient_note or ""),
         "#RULE_NAME#": str(rule.get("name") or ""),
         "#SEVERITY#": str(rule.get("severity") or ""),
-        "#KIND#": str(kind or "rule"),
+        "#KIND#": kind_label(kind),
         "#STATE#": str(state_label),
-        "#TIME#": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(now_ms) / 1000.0)),
+        "#TIME#": time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(int(now_ms) / 1000.0)
+        ),
         "#TIMESTAMP#": str(int(now_ms)),
         "#HR#": _text(context.get("hr")),
         "#RR#": _text(context.get("rr_ms")),
@@ -412,19 +255,57 @@ def template_values(
     return values
 
 
-def _text(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, float):
-        return f"{value:g}"
-    return str(value)
+def _default_title(rule: dict[str, Any]) -> str:
+    return str(rule.get("title_template") or "【#BED_NAME#】#RULE_NAME#")
+
+
+def _default_message(rule: dict[str, Any], *, kind: str, state_label: str) -> str:
+    template = str(rule.get("message_template") or "")
+    if template:
+        return template
+    if rule.get("trigger_type") == "offline":
+        if state_label == "恢复":
+            return "#TIME# 设备 #DEVICE_ID# 已恢复在线，#RULE_NAME# 解除（离线 #OFFLINE_S# 秒）。"
+        return "#TIME# 设备 #DEVICE_ID# 已离线 #OFFLINE_S# 秒，请检查设备供电与 4G 信号。"
+    if state_label == "恢复":
+        return "#TIME# #BED_NAME# 的 #KIND# 已恢复（#RULE_NAME#），当前心率 #HR# bpm。"
+    return (
+        "#TIME# #BED_NAME# 收到设备上报 #KIND#（#RULE_NAME#），"
+        "当前心率 #HR# bpm，姿态 #POSTURE#，室温 #TEMP#°C。"
+    )
+
+
+def render_rule_message(
+    session: Any,
+    rule: dict[str, Any],
+    context: dict[str, Any],
+    *,
+    kind: str,
+    state_label: str,
+    now_ms: int,
+) -> tuple[str, str, dict[str, str]]:
+    values = template_values(
+        session, context, rule, state_label=state_label, kind=kind, now_ms=now_ms
+    )
+    title = render_template(_default_title(rule), values)
+    message = render_template(
+        _default_message(rule, kind=kind, state_label=state_label), values
+    )
+    values["#TITLE#"] = title
+    values["#MESSAGE#"] = message
+    return title, message, values
 
 
 # ---------------------------------------------------------------------------
 # evaluator
 # ---------------------------------------------------------------------------
 class RuleEvaluator:
-    """Evaluate the enabled rules of one :class:`DeviceSession`."""
+    """Push notifications for one :class:`DeviceSession`.
+
+    Event rules are driven by :meth:`on_event` / :meth:`on_event_off` from the
+    EVENT handler; offline rules are driven by :meth:`evaluate_offline` on the
+    1 Hz heartbeat and :meth:`on_online` on reconnect.
+    """
 
     def __init__(self, session: Any) -> None:
         self.session = session
@@ -443,18 +324,28 @@ class RuleEvaluator:
             if rule_id in valid_ids
         }
 
+    def _state(self, rule_id: int) -> dict[str, Any]:
+        return self.states.setdefault(
+            int(rule_id),
+            {
+                "last_trigger": None,
+                "active": False,
+                "event_id": None,
+                "active_kinds": set(),
+            },
+        )
+
     def restore_active_events(self, rows: Iterable[dict[str, Any]]) -> None:
-        """Adopt still-active rule events after a service restart."""
-        known = {int(rule["id"]) for rule in self.rules}
+        """Adopt still-active offline events after a service restart."""
+        known = {
+            int(rule["id"])
+            for rule in self.rules
+            if rule.get("trigger_type") == "offline"
+        }
         for row in rows:
-            if str(row.get("source")) != "rule":
+            if str(row.get("source")) != "offline":
                 continue
-            try:
-                meta = json.loads(row.get("meta_json") or "{}")
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(meta, dict):
-                continue
+            meta = _json_object(row.get("meta_json"))
             try:
                 rule_id = int(meta.get("rule_id"))
             except (TypeError, ValueError):
@@ -463,145 +354,240 @@ class RuleEvaluator:
                 continue
             t_start = int(row.get("t_start_ms") or 0)
             self.states[rule_id] = {
-                "since": t_start,
                 "last_trigger": t_start,
                 "active": True,
                 "event_id": int(row.get("id") or 0),
-                "created_event": True,
-                "kind": str(row.get("kind") or "rule"),
+                "active_kinds": set(),
             }
 
-    async def evaluate(
-        self,
-        now_ms: int,
-        *,
-        event_kind: str | None = None,
-        recent_event: dict[str, Any] | None = None,
-    ) -> None:
-        if not self.rules:
+    # -- event rules ---------------------------------------------------- #
+    async def on_event(self, now_ms: int, *, kind: str) -> None:
+        """Push notifications for a device-reported event (never create one)."""
+        if kind not in EDGE_EVENT_KINDS:
             return
-        context = build_metric_context(self.session, int(now_ms), event_kind)
+        now_ms = int(now_ms)
+        context = build_metric_context(self.session, now_ms)
         for rule in list(self.rules):
-            if not rule.get("enabled", True):
+            if (
+                not rule.get("enabled", True)
+                or rule.get("trigger_type") != "event"
+                or kind not in (rule.get("event_kinds") or [])
+            ):
                 continue
-            event_rule = rule_is_event_rule(rule)
-            if event_rule and event_kind is None:
+            state = self._state(int(rule["id"]))
+            if self._cooling_down(rule, state, now_ms):
                 continue
-            state = self.states.setdefault(
-                int(rule["id"]),
+            state["last_trigger"] = now_ms
+            state["active_kinds"].add(kind)
+            _, _, values = render_rule_message(
+                self.session,
+                rule,
+                context,
+                kind=kind,
+                state_label="触发",
+                now_ms=now_ms,
+            )
+            await self._notify(rule, values)
+            logger.info(
+                "event rule %s (%s) notified %s on %s",
+                rule.get("id"),
+                rule.get("name"),
+                kind,
+                self.session.device_id,
+            )
+
+    async def on_event_off(self, now_ms: int, *, kind: str) -> None:
+        """Push a recovery notification for a previously notified event."""
+        now_ms = int(now_ms)
+        context = build_metric_context(self.session, now_ms)
+        for rule in list(self.rules):
+            if (
+                not rule.get("enabled", True)
+                or rule.get("trigger_type") != "event"
+                or kind not in (rule.get("event_kinds") or [])
+                or not rule.get("notify_on_recover")
+            ):
+                continue
+            state = self.states.get(int(rule["id"]))
+            if state is None or kind not in state.get("active_kinds", set()):
+                continue
+            state["active_kinds"].discard(kind)
+            _, _, values = render_rule_message(
+                self.session,
+                rule,
+                context,
+                kind=kind,
+                state_label="恢复",
+                now_ms=now_ms,
+            )
+            await self._notify(rule, values)
+            logger.info(
+                "event rule %s (%s) recovered %s on %s",
+                rule.get("id"),
+                rule.get("name"),
+                kind,
+                self.session.device_id,
+            )
+
+    # -- offline guard -------------------------------------------------- #
+    async def evaluate_offline(self, now_ms: int) -> None:
+        """Evaluate ``offline`` rules on the 1 Hz heartbeat tick."""
+        now_ms = int(now_ms)
+        offline_rules = [
+            rule
+            for rule in self.rules
+            if rule.get("enabled", True)
+            and rule.get("trigger_type") == "offline"
+        ]
+        if not offline_rules:
+            return
+        context = build_metric_context(self.session, now_ms)
+        online = bool(self.session.online)
+        for rule in offline_rules:
+            state = self._state(int(rule["id"]))
+            if online:
+                if state.get("active"):
+                    await self._recover_offline(
+                        rule, state, now_ms, context, state_label="恢复"
+                    )
+                continue
+            if state.get("active"):
+                continue
+            offline_s = float(context.get("offline_s") or 0.0)
+            if offline_s < int(rule.get("offline_s") or DEFAULT_OFFLINE_S):
+                continue
+            if self._cooling_down(rule, state, now_ms):
+                continue
+            await self._trigger_offline(rule, state, now_ms, context)
+
+    async def on_online(self, now_ms: int) -> None:
+        """Close active offline events immediately when a device reconnects."""
+        now_ms = int(now_ms)
+        active = [
+            rule
+            for rule in self.rules
+            if rule.get("trigger_type") == "offline"
+            and self.states.get(int(rule["id"]), {}).get("active")
+        ]
+        now_context = build_metric_context(self.session, now_ms)
+        now_context["offline_s"] = 0.0
+        for rule in active:
+            state = self.states[int(rule["id"])]
+            await self._recover_offline(
+                rule, state, now_ms, now_context, state_label="恢复"
+            )
+        # Also close offline events whose rule was deleted or disabled while
+        # the device was away; no notification can be rendered without a rule.
+        tracked = {
+            int(state["event_id"])
+            for state in self.states.values()
+            if state.get("event_id") is not None
+        }
+        for event_id, row in list(self.session.active_events.items()):
+            if int(event_id) in tracked or str(row.get("source")) != "offline":
+                continue
+            try:
+                await asyncio.to_thread(
+                    self.session.manager.store.close_event,
+                    int(event_id),
+                    now_ms,
+                    "off",
+                )
+            except Exception:  # pragma: no cover - DB failure must not kill rules
+                logger.exception("failed to close orphan offline event %s", event_id)
+                continue
+            closed = dict(row)
+            closed["state"] = "off"
+            closed["t_end_ms"] = now_ms
+            self.session.active_events.pop(int(event_id), None)
+            self.session.recompute_alarms()
+            self.session.manager.broadcast_event(self.session, "off", closed)
+
+    async def _trigger_offline(
+        self,
+        rule: dict[str, Any],
+        state: dict[str, Any],
+        now_ms: int,
+        context: dict[str, Any],
+    ) -> None:
+        session = self.session
+        kind = "offline"
+        title, message, values = render_rule_message(
+            session,
+            rule,
+            context,
+            kind=kind,
+            state_label="触发",
+            now_ms=now_ms,
+        )
+        event_uid = (
+            f"{session.boot_id or session.device_id}-offline-"
+            f"{int(rule['id'])}-{now_ms}"
+        )[:120]
+        try:
+            row = await asyncio.to_thread(
+                session.manager.store.insert_event,
                 {
-                    "since": None,
-                    "last_trigger": None,
-                    "active": False,
-                    "event_id": None,
-                    "created_event": False,
-                    "kind": "rule",
+                    "event_uid": event_uid,
+                    "device_id": session.device_id,
+                    "kind": kind,
+                    "severity": str(rule.get("severity") or "warn")[:16],
+                    "title": title[:255] or "设备离线",
+                    "state": "on",
+                    "source": "offline",
+                    "t_start_ms": now_ms,
+                    "t_end_ms": None,
+                    "meta": {
+                        "rule_id": int(rule["id"]),
+                        "rule_name": rule.get("name"),
+                        "preset_key": rule.get("preset_key"),
+                        "offline_s": context.get("offline_s"),
+                        "message": message,
+                    },
+                    "fs": session.fs,
                 },
             )
-            matched = rule_matches(rule, context, event_kind=event_kind)
-            if not matched:
-                state["since"] = None
-                if state.get("active"):
-                    await self._recover(rule, state, context, int(now_ms))
-                continue
-
-            if state.get("active"):
-                # Persistent threshold already alarming: wait for recovery.
-                continue
-            if state.get("since") is None:
-                state["since"] = int(now_ms)
-            duration_ms = max(0, int(rule.get("duration_s") or 0)) * 1000
-            elapsed = int(now_ms) - int(state["since"])
-            if not event_rule and elapsed < duration_ms:
-                continue
-            last_trigger = state.get("last_trigger")
-            cooldown_ms = max(0, int(rule.get("cooldown_s") or 0)) * 1000
-            if last_trigger is not None and int(now_ms) - int(last_trigger) < cooldown_ms:
-                continue
-            await self._trigger(
-                rule,
-                state,
-                context,
-                int(now_ms),
-                event_kind=event_kind,
-                recent_event=recent_event,
+        except Exception:  # pragma: no cover - DB failure must not kill rules
+            logger.exception(
+                "failed to create offline event for %s", session.device_id
             )
-
-    # ------------------------------------------------------------------ #
-    async def _trigger(
-        self,
-        rule: dict[str, Any],
-        state: dict[str, Any],
-        context: dict[str, Any],
-        now_ms: int,
-        *,
-        event_kind: str | None,
-        recent_event: dict[str, Any] | None,
-    ) -> None:
-        session = self.session
-        kind = self._event_kind(rule, event_kind)
+            return
         state["last_trigger"] = now_ms
-        state["kind"] = kind
-
-        values = template_values(
-            session, context, rule, state_label="触发", kind=kind, now_ms=now_ms
+        state["active"] = True
+        state["event_id"] = int(row["id"])
+        session.active_events[int(row["id"])] = row
+        session.recompute_alarms()
+        session.manager.broadcast_event(session, "on", row)
+        await self._notify(rule, values)
+        logger.warning(
+            "device %s offline for %.1fs: rule %s (%s) fired (event %s)",
+            session.device_id,
+            float(context.get("offline_s") or 0.0),
+            rule.get("id"),
+            rule.get("name"),
+            row["id"],
         )
-        title = render_template(
-            str(rule.get("title_template") or "【#BED_NAME#】#RULE_NAME#告警"), values
-        )
-        message = render_template(
-            str(
-                rule.get("message_template")
-                or "#TIME# #BED_NAME# 触发 #RULE_NAME#（#KIND#），心率 #HR# bpm。"
-            ),
-            values,
-        )
 
-        row: dict[str, Any] | None = None
-        reused = (
-            recent_event is not None
-            and kind != "rule"
-            and str(recent_event.get("kind")) == kind
-            and str(recent_event.get("source") or "edge") != "rule"
-            and abs(now_ms - int(recent_event.get("t_start_ms") or now_ms)) <= 3000
-        )
-        if reused:
-            row = recent_event
-            state["event_id"] = int(row["id"])
-            state["created_event"] = False
-        else:
-            row = await self._create_event(rule, kind, context, now_ms, title, message)
-            if row is not None:
-                state["event_id"] = int(row["id"])
-                state["created_event"] = True
-
-        values["#TITLE#"] = title
-        values["#MESSAGE#"] = message
-        await self._notify(rule, values, now_ms, state_label="触发")
-
-        if not rule_is_event_rule(rule):
-            state["active"] = True
-        # Event-kind rules are one-shot; cooldown still applies to the next one.
-        if row is not None and row.get("id") is not None:
-            logger.info(
-                "rule %s (%s) triggered on %s", rule.get("id"), rule.get("name"), session.device_id
-            )
-
-    async def _recover(
+    async def _recover_offline(
         self,
         rule: dict[str, Any],
         state: dict[str, Any],
-        context: dict[str, Any],
         now_ms: int,
+        context: dict[str, Any],
+        *,
+        state_label: str,
     ) -> None:
         session = self.session
-        state["active"] = False
         event_id = state.get("event_id")
-        if state.get("created_event") and event_id is not None:
+        state["active"] = False
+        state["event_id"] = None
+        if event_id is not None:
             try:
-                await _to_thread(session.manager.store.close_event, int(event_id), now_ms, "off")
+                await asyncio.to_thread(
+                    session.manager.store.close_event, int(event_id), now_ms, "off"
+                )
             except Exception:  # pragma: no cover - DB failure must not kill rules
-                logger.exception("failed to close rule event %s", event_id)
+                logger.exception("failed to close offline event %s", event_id)
             row = session.active_events.pop(int(event_id), None)
             if row is not None:
                 closed = dict(row)
@@ -609,106 +595,31 @@ class RuleEvaluator:
                 closed["t_end_ms"] = now_ms
                 session.recompute_alarms()
                 session.manager.broadcast_event(session, "off", closed)
-        state["event_id"] = None
-        state["created_event"] = False
-        state["since"] = None
         if not rule.get("notify_on_recover"):
             return
-        kind = state.get("kind") or "rule"
-        values = template_values(
-            session, context, rule, state_label="恢复", kind=kind, now_ms=now_ms
+        _, _, values = render_rule_message(
+            session,
+            rule,
+            context,
+            kind="offline",
+            state_label=state_label,
+            now_ms=now_ms,
         )
-        title = render_template(
-            str(rule.get("title_template") or "【#BED_NAME#】#RULE_NAME#告警"), values
-        )
-        message = render_template(
-            str(
-                rule.get("message_template")
-                or "#TIME# #BED_NAME# #RULE_NAME# 已恢复（#KIND#）。"
-            ),
-            values,
-        )
-        values["#TITLE#"] = title
-        values["#MESSAGE#"] = message
-        await self._notify(rule, values, now_ms, state_label="恢复")
+        await self._notify(rule, values)
 
-    # ------------------------------------------------------------------ #
-    async def _create_event(
-        self,
-        rule: dict[str, Any],
-        kind: str,
-        context: dict[str, Any],
-        now_ms: int,
-        title: str,
-        message: str,
-    ) -> dict[str, Any] | None:
-        session = self.session
-        event_uid = (
-            f"{session.boot_id or session.device_id}-rule-{int(rule['id'])}-{now_ms}"
-        )[:120]
-        try:
-            existing = await _to_thread(session.manager.store.get_event_by_uid, event_uid)
-            if existing is not None:
-                return existing
-            hr_min, hr_max = session.hr_range(now_ms)
-            row = await _to_thread(
-                session.manager.store.insert_event,
-                {
-                    "event_uid": event_uid,
-                    "device_id": session.device_id,
-                    "kind": kind,
-                    "severity": str(rule.get("severity") or "warn")[:16],
-                    "title": str(title or rule.get("name") or "自定义规则报警")[:255],
-                    "state": "on",
-                    "source": "rule",
-                    "t_start_ms": now_ms,
-                    "t_end_ms": None,
-                    "hr_trigger": _as_int(context.get("hr")),
-                    "hr_min": hr_min,
-                    "hr_max": hr_max,
-                    "meta": {
-                        "rule_id": int(rule["id"]),
-                        "rule_name": rule.get("name"),
-                        "preset_key": rule.get("preset_key"),
-                        "conditions": rule.get("conditions"),
-                        "message": message,
-                        "metrics": {
-                            key: context.get(key)
-                            for key in (
-                                "hr",
-                                "rr_ms",
-                                "sqi",
-                                "motion_score",
-                                "temp_c",
-                                "humi_pct",
-                                "press_hpa",
-                                "offline_s",
-                                "rhythm_code",
-                                "posture",
-                                "light_state",
-                                "env_level",
-                            )
-                        },
-                    },
-                    "fs": session.fs,
-                },
-            )
-        except Exception:  # pragma: no cover - DB failure must not kill rules
-            logger.exception("failed to create rule event for %s", session.device_id)
-            return None
-        session.active_events[int(row["id"])] = row
-        session.recompute_alarms()
-        session.manager.broadcast_event(session, "on", row)
-        await session.start_capture(row, now_ms, force=True)
-        return row
+    # -- shared helpers ------------------------------------------------- #
+    @staticmethod
+    def _cooling_down(
+        rule: dict[str, Any], state: dict[str, Any], now_ms: int
+    ) -> bool:
+        last_trigger = state.get("last_trigger")
+        if last_trigger is None:
+            return False
+        cooldown_ms = max(0, int(rule.get("cooldown_s") or 0)) * 1000
+        return int(now_ms) - int(last_trigger) < cooldown_ms
 
     async def _notify(
-        self,
-        rule: dict[str, Any],
-        values: dict[str, str],
-        now_ms: int,
-        *,
-        state_label: str,
+        self, rule: dict[str, Any], values: dict[str, str]
     ) -> None:
         channel_ids = [
             int(value) for value in (rule.get("channel_ids") or []) if value is not None
@@ -716,46 +627,22 @@ class RuleEvaluator:
         notifier = getattr(self.session.manager, "notifier", None)
         if notifier is None or not channel_ids:
             return
-        context = dict(values)
-        context["#STATE#"] = state_label
         coro = notifier.send_rule(
             channel_ids=channel_ids,
-            context=context,
+            context=dict(values),
             device_id=self.session.device_id,
             rule_name=str(rule.get("name") or ""),
         )
         self.session.manager.schedule(coro)
 
-    @staticmethod
-    def _event_kind(rule: dict[str, Any], event_kind: str | None) -> str:
-        conditions = [
-            condition
-            for condition in rule.get("conditions") or []
-            if str(condition.get("metric")) == "event_kind"
-        ]
-        if event_kind:
-            if any(
-                condition_matches(condition, {"event_kind": event_kind})
-                for condition in conditions
-            ):
-                return event_kind
-            # The rule matched through a non-event (e.g. numeric OR) condition.
-            return "rule"
-        for condition in conditions:
-            value = condition.get("value")
-            if isinstance(value, str) and value:
-                return value
-            if isinstance(value, (list, tuple)) and value:
-                return str(value[0])
-        return "rule"
 
-
-async def _to_thread(func: Any, *args: Any) -> Any:
-    import asyncio
-
-    return await asyncio.to_thread(func, *args)
-
-
-def _as_int(value: Any) -> int | None:
-    number = _as_float(value)
-    return int(number) if number is not None else None
+def _json_object(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}

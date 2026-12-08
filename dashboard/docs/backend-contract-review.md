@@ -151,18 +151,19 @@
 
 命令响应结构为 `{cmd_id,device_id,op,params,operator,status,rtt_ms,sent_at_ms,acked_at_ms,message,cfg_ver?,saved_eeprom?}`。status 可能 `pending` / `acked` / `failed` / `timeout` / `offline`。HTTP 200 不等于硬件已执行，须显示真实命令状态；默认 8 秒超时。离线普通指令只记录 `offline`，不会等重连执行。`GET /api/devices/{id}/cmds?limit=50` 返回倒序数组。
 
-## 告警规则与通知
+## 通知推送规则与通知
 
-- `GET /api/alarm-presets` → `{presets:[...]}`。
+- `GET /api/alarm-presets` → `{presets:[...]}`（4 套：`sos_fall` / `hr_rhythm` / `lead_env` / `link_offline`）。
 - `GET /api/devices/{id}/rules` → `{rules:[...]}`。
-- POST 新建、PUT `/rules/{rule_id}` 更新、DELETE 删除。PUT 是整对象替换，**启停时须回传规则原有条件等全部字段**，至少保留 `name`、`conditions`，否则默认值可能覆盖原有配置。
-- 规则字段：`name,preset_key,enabled,severity,logic,conditions,duration_s,cooldown_s,ignore_motion_artifact,notify_on_recover,title_template,message_template,channel_ids`。严重级别 `info/warn/high/critical`，logic `AND/OR`。
+- POST 新建、PUT `/rules/{rule_id}` 更新、DELETE 删除。PUT 是整对象替换，**启停时须回传规则原有触发方式等全部字段**，至少保留 `name` 与 `trigger_type` / `event_kinds` 或 `offline_s`，否则默认值可能覆盖原有配置。
+- 规则字段：`name,preset_key,enabled,severity,trigger_type,event_kinds,offline_s,cooldown_s,notify_on_recover,title_template,message_template,channel_ids`。严重级别 `info/warn/high/critical`；`trigger_type` 为 `event`（订阅设备上报事件，`event_kinds` 非空）或 `offline`（设备离线守卫，`offline_s` 正整数）。旧的 `logic/conditions/duration_s/ignore_motion_artifact` 已移除，携带会被拒绝为 422。
+- 临床与环境告警以设备端 `EVENT` 为准，规则只发送外部推送、不新建 `source="rule"` 事件；离线守卫会产生 `kind="offline"`, `source="offline"` 的连接性事件。
 - 通知 `/api/notify-presets`、`/api/notify-channels`、`/api/notify-logs` 分别返回 `{presets,placeholders,tokens}`、`{channels}`、`{logs}`。渠道归属当前账号，规则只能绑定本人渠道。
 - 渠道 POST/PUT 字段：`name,preset_key,enabled,url,request_method,request_type,request_headers,request_body,verify_tls`；HTTP 方法支持 GET/POST/PUT，类型支持 json/form/text。PUT 保留全部字段。
 - `POST /api/notify-channels/{id}/test` 可接收 `{device_id}`，会真实发送通知；前端只由显式点击发起。自动测试使用禁用渠道和模拟响应，不调用外部发送。
 - `GET /api/notify-logs?channel_id=&device_id=&limit=50` 支持渠道/设备筛选，limit 1–500。
-- 规则页完整覆盖恢复通知、标题/正文模板、渠道选择；枚举值提供中文选择，数值条件也允许 `in`。
-- 后端规则模板支持的变量比 notify-presets 的 tokens 稍多，前端补充 `#LUX#/#ENV_LEVEL#/#LIGHT_STATE#/#RHYTHM_CODE#/#OFFLINE_S#`。模板预览是本地快照代入；最终通知由后端在事件触发时渲染。
+- 规则页覆盖恢复通知、标题/正文模板、渠道选择；设备事件以中文多选呈现，离线守卫填写超时秒数。
+- 后端规则模板支持的变量与 notify-presets 的 tokens 一致（含 `#LUX#/#ENV_LEVEL#/#LIGHT_STATE#/#RHYTHM_CODE#/#OFFLINE_S#`）。模板预览是本地快照代入；最终通知由后端在事件触发时渲染。
 
 ## 已发现的实现注意点
 

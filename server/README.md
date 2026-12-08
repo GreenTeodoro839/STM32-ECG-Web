@@ -13,7 +13,7 @@ server/
 │   ├── auth.py       # 账号密码 PBKDF2 + HMAC-SHA256 Token（7 天）+ 三级设备 RBAC
 │   ├── store.py      # SQLite / MySQL 同步持久化（账号/设备/成员/分享/规则/通知）
 │   ├── session.py    # boot_id 会话、动态设备、60 s 环形缓冲、事件截波、WS 广播
-│   ├── rules.py      # 自定义报警规则预设 + AND/OR 条件评估引擎
+│   ├── rules.py      # 设备事件通知推送预设 + 离线守卫（云端不做指标复核）
 │   ├── notifier.py   # 哪吒探针风格通用 HTTP 通知器（7 套渠道模板）
 │   ├── gateway.py    # asyncio TCP :9000（实时 DB 鉴权、PING/PONG、CMD/ACK、热接管）
 │   ├── api.py        # REST + WebSocket + CORS + CSV + 1 Hz 心跳/离线判定
@@ -73,7 +73,7 @@ pytest -v
 
 覆盖：CRC/粘包/断包/重同步、SQLite DAO、注册/登录/改密、三级设备 RBAC、
 动态设备创建与 TCP 即时接入、家人共享、临时只读分享链接（含公开 WS）、
-报警规则预设/AND/OR/持续防抖/冷却/体动抑制/恢复通知、哪吒风格 Webhook
+设备事件推送规则/离线守卫/冷却/恢复通知、哪吒风格 Webhook
 （URL 与 JSON 上下文转义、本地 HTTP 实测、`/test` 与通知日志）、全部 REST、
 CSV、TCP 网关 HELLO/PING/CMD/ACK、同 `boot_id` 4G 重连接续、新 `boot_id`
 复位、SDRAM 补发与事件截波、SOS 自动下行 `sos_ack`、`/ws/devices/{id}` 与

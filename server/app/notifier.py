@@ -54,6 +54,11 @@ NOTIFY_TOKENS: list[dict[str, str]] = [
     {"tag": "#TEMP#", "label": "环境温度 °C"},
     {"tag": "#HUMI#", "label": "环境湿度 %"},
     {"tag": "#PRESSURE#", "label": "气压 hPa"},
+    {"tag": "#LUX#", "label": "光照强度 lx"},
+    {"tag": "#ENV_LEVEL#", "label": "端侧环境评级"},
+    {"tag": "#LIGHT_STATE#", "label": "端侧光照状态"},
+    {"tag": "#RHYTHM_CODE#", "label": "心律代码 0~5"},
+    {"tag": "#OFFLINE_S#", "label": "设备离线秒数"},
 ]
 
 #: 7 channel presets returned by ``GET /api/notify-presets``.
@@ -234,6 +239,11 @@ def build_test_context(
         "#TEMP#": "24.6",
         "#HUMI#": "52.0",
         "#PRESSURE#": "1013.2",
+        "#LUX#": "320",
+        "#ENV_LEVEL#": "comfort",
+        "#LIGHT_STATE#": "day",
+        "#RHYTHM_CODE#": "1",
+        "#OFFLINE_S#": "0",
     }
     return values
 

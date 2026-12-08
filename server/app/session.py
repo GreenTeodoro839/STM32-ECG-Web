@@ -47,8 +47,6 @@ logger = logging.getLogger(__name__)
 
 RING_SECONDS = 60.0
 CLOCK_WINDOW_MS = 30_000
-CLOUD_VERIFY_SECONDS = 6
-CLOUD_CLEAR_SECONDS = 8
 CAPTURE_STALE_MS = 15_000
 FILL_SAMPLE = 2048
 WS_QUEUE_MAX = 512
@@ -431,21 +429,6 @@ class BackfillState:
         self.logged_complete = False
 
 
-@dataclass
-class CloudWatch:
-    kind: str
-    count: int = 0
-    clear: int = 0
-    started_ms: int | None = None
-    event_id: int | None = None
-
-    def reset(self) -> None:
-        self.count = 0
-        self.clear = 0
-        self.started_ms = None
-        self.event_id = None
-
-
 # ---------------------------------------------------------------------------
 # Device session
 # ---------------------------------------------------------------------------
@@ -562,11 +545,6 @@ class DeviceSession:
         #: are already in ``ring`` so wave assembly sees them immediately.
         self.pending_live_blocks: list[dict[str, Any]] = []
         self.last_live_flush_ms: int = 0
-        self.cloud: dict[str, CloudWatch] = {
-            "tachy": CloudWatch("tachy"),
-            "brady": CloudWatch("brady"),
-            "lead_off": CloudWatch("lead_off"),
-        }
         self.backfill = BackfillState()
         self.pending_cmds: dict[int, dict[str, Any]] = {}
         self.seen_backfill_batches: set[int] = set()
@@ -592,8 +570,6 @@ class DeviceSession:
         self.mute_since_ms = None
         self.mute_source = None
         self.recent_hr.clear()
-        for watch in self.cloud.values():
-            watch.reset()
         self.backfill.reset()
         self.vitals = {
             "hr": 0,
@@ -987,7 +963,7 @@ class DeviceSession:
         abandoned event.
         """
         kind = str(row.get("kind") or "")
-        if not force and kind not in WAVE_KINDS and str(row.get("source")) != "rule":
+        if not force and kind not in WAVE_KINDS:
             return False
         event_id = int(row.get("id") or 0)
         if event_id <= 0:
@@ -1367,6 +1343,11 @@ class SessionManager:
         session.bed_name = row.get("bed_name") or default_bed_name(device_id)
         session.patient_note = row.get("patient_note") or ""
         session.created_at_ms = int(row.get("created_at_ms") or 0)
+        # The offline guard measures from the last actual contact.  Restoring
+        # ``last_seen_ms`` prevents a service restart from immediately treating
+        # every known device as "offline since it was created".
+        session.last_frame_ms = int(row.get("last_seen_ms") or 0)
+        session.link["last_frame_ms"] = session.last_frame_ms
         # Restore the identity/timeline facts persisted by a previous HELLO.
         # Without boot_id a same-boot reconnect after a service restart looks
         # like a first boot and would wipe active_events/captures.
@@ -1420,15 +1401,12 @@ class SessionManager:
         if token:
             self.device_tokens[device_id] = str(token)
         for active_row in session.active_events.values():
-            wants_wave = (
+            if (
                 active_row.get("kind") in WAVE_KINDS
-                or active_row.get("source") == "rule"
-            )
-            if wants_wave and not active_row.get("has_wave"):
+                and not active_row.get("has_wave")
+            ):
                 await session.start_capture(
-                    active_row,
-                    int(active_row.get("t_start_ms") or 0),
-                    force=active_row.get("source") == "rule",
+                    active_row, int(active_row.get("t_start_ms") or 0)
                 )
         return session
 
@@ -1715,8 +1693,7 @@ class SessionManager:
         wave, and the ±5 s window is clipped from whatever blocks exist.
         """
         kind = str(row.get("kind") or "")
-        source = str(row.get("source") or "")
-        if not force and kind not in WAVE_KINDS and source != "rule":
+        if not force and kind not in WAVE_KINDS:
             return False
         event_id = int(row.get("id") or 0)
         if event_id <= 0:
@@ -1964,6 +1941,11 @@ class SessionManager:
         first_boot = session.boot_id is None
         boot_changed = (not first_boot) and session.boot_id != boot_id
         prev_conn = session.conn
+
+        # The device is reachable again: close any active offline-guard events
+        # (and push the optional recovery notification) before a possible boot
+        # reset wipes the in-memory state.
+        await session.evaluator.on_online(now)
 
         if boot_changed:
             await session.finalize_ready_captures(force=True)
@@ -2262,6 +2244,8 @@ class SessionManager:
         }
         self.broadcaster.publish_ward(ward_message)
 
+        # Clinical decisions stay on the device: ECG_LIVE frames never create
+        # cloud-side tachy/brady/lead_off events.  Only device EVENT frames do.
         second = (completion_wall_ms // 1000) * 1000
         if session.last_live_vital_sec != second:
             session.last_live_vital_sec = second
@@ -2277,8 +2261,6 @@ class SessionManager:
                 await asyncio.to_thread(self.store.insert_vitals, [row])
             except Exception:  # pragma: no cover
                 logger.exception("failed to persist live vitals")
-            await self._evaluate_cloud_alarms(session, completion_wall_ms, data)
-        await session.evaluator.evaluate(now)
 
     # ------------------------------------------------------------------ #
     # telemetry
@@ -2479,13 +2461,11 @@ class SessionManager:
             session.active_events[int(row["id"])] = row
         session.recompute_alarms()
         self._broadcast_event(session, "on", row)
-        # Edge detection wins over any cloud duplicate.
-        watch = session.cloud.get(kind)
-        if watch is not None and watch.event_id is not None:
-            await self._stop_cloud_event(session, watch, now, reason="edge_takeover")
         if kind in WAVE_KINDS:
             await session.start_capture(row, t_start)
-        await session.evaluator.evaluate(now, event_kind=kind, recent_event=row)
+        # Forward the device-reported event to notification rules.  Rules only
+        # push notifications; they never create a second events row.
+        await session.evaluator.on_event(now, kind=kind)
         self._broadcast_telemetry(session)
 
     def _handle_mute_state(
@@ -2591,167 +2571,9 @@ class SessionManager:
             )
         self._broadcast_event(session, "off", row)
         self._broadcast_telemetry(session)
-
-    # ------------------------------------------------------------------ #
-    # cloud-side alarm re-check
-    # ------------------------------------------------------------------ #
-    async def _evaluate_cloud_alarms(
-        self, session: DeviceSession, wall_ms: int, data: dict[str, Any]
-    ) -> None:
-        cfg = session.desired_config or default_config()
-        try:
-            thr_high = int(cfg.get("thr_high") or 120)
-            thr_low = int(cfg.get("thr_low") or 50)
-        except (TypeError, ValueError):
-            thr_high, thr_low = 120, 50
-        hr = int(data.get("hr") or 0)
-        sqi = int(data.get("sqi") or 0)
-        rhythm_code = int(data.get("rhythm_code") or 0)
-        flags = int(data.get("ecg_flags") or 0)
-        motion = bool(flags & protocol.ECG_FLAG_MOTION)
-        valid_hr = hr > 0 and not (flags & protocol.ECG_FLAG_NO_HR) and not motion
-        conditions = {
-            "tachy": valid_hr and hr > thr_high,
-            "brady": valid_hr and 0 < hr < thr_low,
-            "lead_off": (not motion)
-            and (
-                rhythm_code == 5
-                or sqi < 20
-                or bool(flags & protocol.ECG_FLAG_NO_HR)
-            ),
-        }
-        for kind, condition in conditions.items():
-            watch = session.cloud[kind]
-            edge_active = any(
-                row.get("kind") == kind
-                and row.get("source") != "cloud"
-                and row.get("state") == "on"
-                and row.get("t_end_ms") is None
-                for row in session.active_events.values()
-            )
-            if condition:
-                watch.clear = 0
-                if watch.count == 0:
-                    watch.started_ms = int(wall_ms)
-                watch.count += 1
-                if (
-                    watch.event_id is None
-                    and watch.count >= CLOUD_VERIFY_SECONDS
-                    and not edge_active
-                ):
-                    await self._start_cloud_event(
-                        session, kind, watch, wall_ms, data, thr_low, thr_high
-                    )
-                elif watch.event_id is not None and edge_active:
-                    await self._stop_cloud_event(
-                        session, watch, wall_ms, reason="edge_takeover"
-                    )
-            else:
-                watch.count = 0
-                watch.started_ms = None
-                if watch.event_id is not None:
-                    watch.clear += 1
-                    if watch.clear >= CLOUD_CLEAR_SECONDS:
-                        await self._stop_cloud_event(
-                            session, watch, wall_ms, reason="recovered"
-                        )
-
-    async def _start_cloud_event(
-        self,
-        session: DeviceSession,
-        kind: str,
-        watch: CloudWatch,
-        wall_ms: int,
-        data: dict[str, Any],
-        thr_low: int,
-        thr_high: int,
-    ) -> None:
-        t_start = int(watch.started_ms or wall_ms)
-        severity = "high" if kind in ("tachy", "brady") else "warn"
-        if kind == "tachy":
-            title = "云端复核心动过速"
-            meta = {"thr_high": thr_high, "hr": int(data.get("hr") or 0)}
-        elif kind == "brady":
-            title = "云端复核心动过缓"
-            meta = {"thr_low": thr_low, "hr": int(data.get("hr") or 0)}
-        else:
-            title = "云端复核导联脱落 / 无信号"
-            meta = {
-                "sqi": int(data.get("sqi") or 0),
-                "rhythm_code": int(data.get("rhythm_code") or 0),
-            }
-        event_uid = (
-            f"{session.boot_id or session.device_id}-cloud-{kind}-{t_start}"
-        )[:120]
-        existing = await asyncio.to_thread(self.store.get_event_by_uid, event_uid)
-        if existing is not None:
-            watch.event_id = int(existing["id"])
-            return
-        hr_min, hr_max = session.hr_range(t_start)
-        try:
-            row = await asyncio.to_thread(
-                self.store.insert_event,
-                {
-                    "event_uid": event_uid,
-                    "device_id": session.device_id,
-                    "kind": kind,
-                    "severity": severity,
-                    "title": title,
-                    "state": "on",
-                    "source": "cloud",
-                    "t_start_ms": t_start,
-                    "t_end_ms": None,
-                    "hr_trigger": int(data.get("hr") or 0) or None,
-                    "hr_min": hr_min,
-                    "hr_max": hr_max,
-                    "meta": meta,
-                    "fs": session.fs,
-                },
-            )
-        except Exception:  # pragma: no cover
-            logger.exception("failed to create cloud event %s", kind)
-            return
-        watch.event_id = int(row["id"])
-        session.active_events[int(row["id"])] = row
-        session.recompute_alarms()
-        self._broadcast_event(session, "on", row)
-        await session.start_capture(row, t_start)
-        await session.evaluator.evaluate(
-            self.now_ms(), event_kind=kind, recent_event=row
-        )
-
-    async def _stop_cloud_event(
-        self,
-        session: DeviceSession,
-        watch: CloudWatch,
-        t_end_ms: int,
-        *,
-        reason: str,
-    ) -> None:
-        event_id = watch.event_id
-        watch.event_id = None
-        watch.count = 0
-        watch.clear = 0
-        watch.started_ms = None
-        if event_id is None:
-            return
-        row = session.active_events.pop(int(event_id), None)
-        if row is None:
-            row = await asyncio.to_thread(self.store.get_event, int(event_id))
-        if row is None:
-            return
-        try:
-            await asyncio.to_thread(self.store.close_event, int(event_id), int(t_end_ms), "off")
-        except Exception:  # pragma: no cover
-            logger.exception("failed to close cloud event %s", event_id)
-        new_row = dict(row)
-        new_row["state"] = "off"
-        new_row["t_end_ms"] = int(t_end_ms)
-        session.recompute_alarms()
-        self._broadcast_event(session, "off", new_row)
-        logger.info(
-            "cloud event %s closed for %s (%s)", event_id, session.device_id, reason
-        )
+        # A matching recovery push is sent only when the rule opted in and the
+        # corresponding "on" notification was actually delivered.
+        await session.evaluator.on_event_off(now, kind=kind)
 
     # ------------------------------------------------------------------ #
     # SDRAM backfill
@@ -2916,7 +2738,6 @@ class SessionManager:
                 await session.start_capture(
                     event_row,
                     int(event_row.get("t_start_ms") or 0),
-                    force=event_row.get("source") == "rule",
                 )
             for block_row in block_rows:
                 await session.feed_wave(
@@ -2957,10 +2778,7 @@ class SessionManager:
                 except Exception:  # pragma: no cover
                     missing = []
                 for event_row in missing:
-                    await session.ensure_event_wave(
-                        event_row,
-                        force=event_row.get("source") == "rule",
-                    )
+                    await session.ensure_event_wave(event_row)
                 await session.finalize_ready_captures(backfill_done=True)
                 await session.ensure_pending_waves(force=True)
             except Exception:  # pragma: no cover - never withhold an already-safe ACK
@@ -3329,8 +3147,6 @@ class SessionManager:
                 await session.ensure_pending_waves()
             with contextlib.suppress(Exception):
                 session.abandon_unrecoverable_waves(now=now)
-            with contextlib.suppress(Exception):
-                await session.evaluator.evaluate(now)
             if (
                 session.online
                 and session.conn is not None
@@ -3345,6 +3161,8 @@ class SessionManager:
                     with contextlib.suppress(Exception):
                         await conn.close(reason="heartbeat timeout")
                 self._broadcast_telemetry(session)
+            with contextlib.suppress(Exception):
+                await session.evaluator.evaluate_offline(now)
             if session.online:
                 if now - session.last_telemetry_broadcast_ms >= int(
                     self.settings.heartbeat_interval_s * 1000

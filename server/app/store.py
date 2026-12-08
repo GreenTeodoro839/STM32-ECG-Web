@@ -439,7 +439,12 @@ class Store:
             ){self._suffix}
             """
         )
-        # -- alarm rule engine & notification channels ----------------- #
+        # -- alarm rules (event push / offline guard) & notification channels #
+        # The rule engine no longer evaluates metric conditions.  A database
+        # created by an older release is rebuilt per the no-compatibility
+        # policy: dropping the table is safe because rules are pure
+        # notification policy and can be re-created from the presets.
+        self._drop_legacy_alarm_rules()
         self._execute(
             f"""
             CREATE TABLE IF NOT EXISTS alarm_rules (
@@ -449,11 +454,10 @@ class Store:
                 preset_key VARCHAR(64),
                 enabled INTEGER NOT NULL DEFAULT 1,
                 severity VARCHAR(16) NOT NULL DEFAULT 'warn',
-                logic VARCHAR(8) NOT NULL DEFAULT 'AND',
-                conditions_json TEXT,
-                duration_s INTEGER NOT NULL DEFAULT 0,
+                trigger_type VARCHAR(16) NOT NULL DEFAULT 'event',
+                event_kinds_json TEXT,
+                offline_s INTEGER,
                 cooldown_s INTEGER NOT NULL DEFAULT 60,
-                ignore_motion_artifact INTEGER NOT NULL DEFAULT 0,
                 notify_on_recover INTEGER NOT NULL DEFAULT 0,
                 title_template VARCHAR(255),
                 message_template TEXT,
@@ -519,6 +523,20 @@ class Store:
             ("idx_notify_logs_owner", "notify_logs", "owner_user_id, id"),
         ):
             self._create_index(name, table, cols)
+
+    def _drop_legacy_alarm_rules(self) -> None:
+        """Drop an ``alarm_rules`` table left by the retired condition engine."""
+        try:
+            if self.dialect == "mysql":
+                rows = self._query("SHOW COLUMNS FROM alarm_rules")
+                existing = {str(row.get("Field")) for row in rows}
+            else:
+                rows = self._query("PRAGMA table_info(alarm_rules)")
+                existing = {str(row.get("name")) for row in rows}
+        except Exception:
+            return
+        if existing and "conditions_json" in existing:
+            self._execute("DROP TABLE alarm_rules")
 
     def _ensure_device_columns(self) -> None:
         """Add v2 device columns to databases created by an older release."""
@@ -1195,16 +1213,15 @@ class Store:
     ) -> list[dict[str, Any]]:
         """Events that still have no waveform, optionally time-bounded.
 
-        ``WAVE_KINDS`` covers the built-in event kinds; ``source='rule'`` is
-        included because rule events deliberately force a capture even when
-        their kind is not one of the built-ins.
+        Only the built-in ``WAVE_KINDS`` carry a diagnostic ECG slice; the
+        connectivity ``offline`` guard and environmental events do not.
         """
         kinds = sorted(WAVE_KINDS)
         placeholders = ", ".join("?" for _ in kinds)
         clauses = [
             "device_id = ?",
             "wave IS NULL",
-            f"(kind IN ({placeholders}) OR source = 'rule')",
+            f"kind IN ({placeholders})",
         ]
         params: list[Any] = [device_id, *kinds]
         if from_ms is not None:
@@ -1553,20 +1570,24 @@ class Store:
         )
 
     # ------------------------------------------------------------------ #
-    # alarm rules
+    # alarm rules (notification push policy + offline guard)
     # ------------------------------------------------------------------ #
     @staticmethod
     def _rule_values(fields: dict[str, Any]) -> tuple[Any, ...]:
+        offline_s = fields.get("offline_s")
+        try:
+            offline_s = int(offline_s) if offline_s is not None else None
+        except (TypeError, ValueError):
+            offline_s = None
         return (
             str(fields.get("name") or "")[:128],
             fields.get("preset_key"),
             1 if fields.get("enabled", True) else 0,
             str(fields.get("severity") or "warn")[:16],
-            str(fields.get("logic") or "AND")[:8],
-            _dumps(fields.get("conditions") or []),
-            max(0, int(fields.get("duration_s") or 0)),
+            "offline" if str(fields.get("trigger_type")) == "offline" else "event",
+            _dumps([str(kind) for kind in (fields.get("event_kinds") or [])]),
+            offline_s,
             max(0, int(fields.get("cooldown_s") or 0)),
-            1 if fields.get("ignore_motion_artifact") else 0,
             1 if fields.get("notify_on_recover") else 0,
             str(fields.get("title_template") or "")[:255],
             str(fields.get("message_template") or ""),
@@ -1579,11 +1600,11 @@ class Store:
         last_id = self._execute(
             """
             INSERT INTO alarm_rules
-                (device_id, name, preset_key, enabled, severity, logic,
-                 conditions_json, duration_s, cooldown_s, ignore_motion_artifact,
-                 notify_on_recover, title_template, message_template,
-                 channel_ids_json, created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (device_id, name, preset_key, enabled, severity, trigger_type,
+                 event_kinds_json, offline_s, cooldown_s, notify_on_recover,
+                 title_template, message_template, channel_ids_json,
+                 created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (device_id, *values, now, now),
         )
@@ -1623,11 +1644,10 @@ class Store:
         self._execute(
             """
             UPDATE alarm_rules
-            SET name = ?, preset_key = ?, enabled = ?, severity = ?, logic = ?,
-                conditions_json = ?, duration_s = ?, cooldown_s = ?,
-                ignore_motion_artifact = ?, notify_on_recover = ?,
-                title_template = ?, message_template = ?, channel_ids_json = ?,
-                updated_at_ms = ?
+            SET name = ?, preset_key = ?, enabled = ?, severity = ?,
+                trigger_type = ?, event_kinds_json = ?, offline_s = ?,
+                cooldown_s = ?, notify_on_recover = ?, title_template = ?,
+                message_template = ?, channel_ids_json = ?, updated_at_ms = ?
             WHERE id = ?
             """,
             (*values, _now_ms(), int(rule_id)),

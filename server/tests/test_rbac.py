@@ -122,7 +122,8 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
             f"/api/devices/{device_id}/rules",
             {
                 "name": "viewer rule",
-                "conditions": [{"metric": "hr", "op": ">", "value": 100}],
+                "trigger_type": "event",
+                "event_kinds": ["tachy"],
             },
         ),
         (
@@ -184,7 +185,8 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
         f"/api/devices/{device_id}/rules",
         json={
             "name": "manager rule",
-            "conditions": [{"metric": "hr", "op": ">", "value": 100}],
+            "trigger_type": "event",
+            "event_kinds": ["tachy"],
         },
         headers=carol["headers"],
     )
@@ -386,7 +388,8 @@ async def test_devices_members_rules_and_shares_survive_restart(tmp_path):
                     f"/api/devices/{device_id}/rules",
                     json={
                         "name": "持久化规则",
-                        "conditions": [{"metric": "hr", "op": ">", "value": 100}],
+                        "trigger_type": "event",
+                        "event_kinds": ["tachy"],
                     },
                     headers=alice["headers"],
                 )

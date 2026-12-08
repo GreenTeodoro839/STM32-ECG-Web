@@ -80,6 +80,11 @@ def test_context_aware_placeholder_rendering():
         "#TEMP#",
         "#HUMI#",
         "#PRESSURE#",
+        "#LUX#",
+        "#ENV_LEVEL#",
+        "#LIGHT_STATE#",
+        "#RHYTHM_CODE#",
+        "#OFFLINE_S#",
     } == tags
 
 
@@ -92,7 +97,7 @@ async def test_notify_presets_and_channel_crud_permissions(empty_client, empty_a
     assert presets.status_code == 200
     body = presets.json()
     assert len(body["presets"]) == 7
-    assert len(body["placeholders"]) == 19
+    assert len(body["placeholders"]) == 24
     assert body["tokens"] == body["placeholders"]
     by_key = {item["preset_key"]: item for item in body["presets"]}
     assert by_key["bark"]["request_method"] == "GET"
@@ -177,7 +182,8 @@ async def test_notify_presets_and_channel_crud_permissions(empty_client, empty_a
         "/api/devices/ecg-notify-crud/rules",
         json={
             "name": "绑定通道规则",
-            "conditions": [{"metric": "hr", "op": ">", "value": 100}],
+            "trigger_type": "event",
+            "event_kinds": ["tachy", "brady"],
             "channel_ids": [channel_id],
         },
         headers=alice["headers"],

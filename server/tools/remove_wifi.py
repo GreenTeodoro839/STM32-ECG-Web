@@ -28,12 +28,6 @@ JSON_ROWS = {
         ('%"wifi"%', '%"net_policy"%', '%"net_policy"%'),
     ),
     "cmd_logs": ("cmd_id", ("params_json",), "params_json LIKE ?", ('%"net_policy"%',)),
-    "alarm_rules": (
-        "id",
-        ("conditions_json", "logic", "enabled", "title_template", "message_template"),
-        "conditions_json LIKE ? OR conditions_json LIKE ? OR title_template LIKE ? OR message_template LIKE ?",
-        ('%"net"%', '%"net_switch"%', "%#NET#%", "%#NET#%"),
-    ),
     "notify_channels": (
         "id",
         ("url", "request_headers_json", "request_body"),
@@ -41,29 +35,10 @@ JSON_ROWS = {
         ("%#NET#%", "%#NET#%", "%#NET#%"),
     ),
     "events": (
-        "id", ("meta_json",), "source = 'rule' AND (meta_json LIKE ? OR meta_json LIKE ? OR meta_json LIKE ?)",
+        "id", ("meta_json",), "meta_json LIKE ? OR meta_json LIKE ? OR meta_json LIKE ?",
         ('%"net"%', '%"net_switch"%', "%#NET#%"),
     ),
 }
-
-
-def _clean_conditions(conditions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    cleaned = []
-    for condition in conditions:
-        metric = condition.get("metric")
-        if metric == "net":
-            continue
-        if metric == "event_kind":
-            value = condition.get("value")
-            if condition.get("op") == "in" and isinstance(value, list):
-                remaining = [kind for kind in value if kind != "net_switch"]
-                if not remaining:
-                    continue
-                condition = {**condition, "value": remaining}
-            elif value == "net_switch":
-                continue
-        cleaned.append(condition)
-    return cleaned
 
 
 def _rewrite_json(raw: str | None, transform: Callable[[Any], Any]) -> str | None:
@@ -82,8 +57,6 @@ def _remove_policy(value: dict[str, Any]) -> dict[str, Any]:
 
 def _clean_rule_event(meta: dict[str, Any]) -> dict[str, Any]:
     cleaned = dict(meta)
-    if isinstance(meta.get("conditions"), list):
-        cleaned["conditions"] = _clean_conditions(meta["conditions"])
     if isinstance(meta.get("metrics"), dict):
         cleaned["metrics"] = {key: value for key, value in meta["metrics"].items() if key != "net"}
     if isinstance(meta.get("message"), str):
@@ -104,20 +77,6 @@ def _changes(table: str, row: dict[str, Any]) -> dict[str, Any] | None:
         }
     elif table == "cmd_logs":
         cleaned = {"params_json": _rewrite_json(row["params_json"], _remove_policy)}
-    elif table == "alarm_rules":
-        conditions = json.loads(row["conditions_json"] or "[]")
-        valid = _clean_conditions(conditions)
-        if conditions and not valid:
-            return None
-        cleaned = {
-            "conditions_json": _rewrite_json(row["conditions_json"], _clean_conditions),
-            "title_template": _replace_token(row["title_template"]),
-            "message_template": _replace_token(row["message_template"]),
-        }
-        # Removing a required condition could broaden the trigger. Keep the
-        # remaining rule available for review, with automatic firing disabled.
-        if row["logic"] == "AND" and len(valid) < len(conditions):
-            cleaned["enabled"] = 0
     elif table == "notify_channels":
         cleaned = {key: _replace_token(row[key]) for key in ("url", "request_headers_json", "request_body")}
     else:
@@ -158,11 +117,7 @@ def migrate(store: Store, *, apply: bool = False) -> dict[str, int]:
         for table, (key, fields, predicate, params) in JSON_ROWS.items():
             for row in rows(f"SELECT {key}, {', '.join(fields)} FROM {table} WHERE {predicate}", params):
                 changes = _changes(table, row)
-                if changes is None:
-                    if apply:
-                        run(f"DELETE FROM {table} WHERE {key} = ?", (row[key],))
-                    report["rules_deleted"] += 1
-                elif changes:
+                if changes:
                     if apply:
                         assignments = ", ".join(f"{field} = ?" for field in changes)
                         run(f"UPDATE {table} SET {assignments} WHERE {key} = ?", (*changes.values(), row[key]))

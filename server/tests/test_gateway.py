@@ -1878,97 +1878,65 @@ async def test_backfill_ack_is_withheld_when_persistence_fails(
 
 
 # ---------------------------------------------------------------------------
-# cloud alarm re-check
+# device-authoritative events: ECG_LIVE never produces clinical events
 # ---------------------------------------------------------------------------
-async def test_cloud_rechecks_tachycardia_and_respects_motion_flag(gateway, manager, store):
+async def test_live_ecg_tachycardia_never_creates_cloud_events(gateway, manager, store):
+    """hr=155 frames without an EVENT stay cloud-silent, motion flag or not."""
     clock = FakeClock()
     manager.set_clock(clock)
     tick = 20_000
-    dev = await connect_device(gateway, boot_id="boot-cloud", tick_ms=tick)
+    dev = await connect_device(gateway, boot_id="boot-live-tachy", tick_ms=tick)
     try:
         block = 0
-        # Motion artefact + high HR must be suppressed (ecg_flags bit4).
         for _ in range(8):
             tick += 1000
             clock.advance(1000)
-            await send_live(
-                dev, tick, block, hr=150, rhythm=2, flags=0x04 | 0x10
-            )
+            await send_live(dev, tick, block, hr=150, rhythm=2, flags=0x04 | 0x10)
+            block += 5
+        for _ in range(12):
+            tick += 1000
+            clock.advance(1000)
+            await send_live(dev, tick, block, hr=155, rhythm=2, flags=0x04)
             block += 5
         await asyncio.sleep(0.2)
-        assert store.list_events(device_id="ecg-01", kind="tachy") == []
-
-        # Sustained tachycardia triggers a cloud event after 6 s.
-        for _ in range(8):
-            tick += 1000
-            clock.advance(1000)
-            await send_live(dev, tick, block, hr=152, rhythm=2, flags=0x04)
-            block += 5
-        events = await wait_until(
-            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=5),
-            message="cloud tachycardia event was not created",
-        )
-        assert len(events) == 1
-        assert events[0]["source"] == "cloud"
-        assert events[0]["severity"] == "high"
-        assert events[0]["state"] == "on"
-        assert json.loads(events[0]["meta_json"])["thr_high"] == 120
-        cloud_id = events[0]["id"]
-        assert manager.get("ecg-01").active_events[cloud_id]["source"] == "cloud"
-
-        # Recovery clears the alarm after 8 normal seconds.
-        for _ in range(10):
-            tick += 1000
-            clock.advance(1000)
-            await send_live(dev, tick, block, hr=72, rhythm=1, flags=0x04)
-            block += 5
-        await wait_until(
-            lambda: store.get_event(cloud_id)["state"] == "off",
-            message="cloud tachycardia event was not cleared",
-        )
-        assert manager.get("ecg-01").active_events.get(cloud_id) is None
+        await manager.heartbeat_tick()
+        assert store.list_events(device_id="ecg-01", limit=20) == []
+        assert manager.get("ecg-01").active_events == {}
     finally:
         await dev.close()
 
 
-async def test_cloud_rechecks_bradycardia_and_lead_off(gateway, manager, store):
+async def test_live_ecg_bradycardia_and_lead_off_never_create_cloud_events(
+    gateway, manager, store
+):
     clock = FakeClock()
     manager.set_clock(clock)
     tick = 40_000
-    dev = await connect_device(gateway, boot_id="boot-cloud2", tick_ms=tick)
+    dev = await connect_device(gateway, boot_id="boot-live-brady", tick_ms=tick)
     try:
         block = 0
-        for _ in range(8):
+        for _ in range(12):
             tick += 1000
             clock.advance(1000)
             await send_live(dev, tick, block, hr=42, rhythm=3, flags=0x04)
             block += 5
-        brady = await wait_until(
-            lambda: store.list_events(device_id="ecg-01", kind="brady", limit=5),
-            message="cloud bradycardia was not created",
-        )
-        assert brady[0]["source"] == "cloud"
-        assert brady[0]["severity"] == "high"
-
-        for _ in range(7):
+        for _ in range(12):
             tick += 1000
             clock.advance(1000)
             await send_live(
                 dev, tick, block, hr=0, rhythm=5, sqi=5, flags=0x04 | 0x01
             )
             block += 5
-        lead_off = await wait_until(
-            lambda: store.list_events(device_id="ecg-01", kind="lead_off", limit=5),
-            message="cloud lead-off was not created",
-        )
-        assert lead_off[0]["source"] == "cloud"
-        assert lead_off[0]["severity"] == "warn"
-        assert store.list_events(device_id="ecg-01", kind="tachy") == []
+        await asyncio.sleep(0.2)
+        await manager.heartbeat_tick()
+        assert store.list_events(device_id="ecg-01", limit=20) == []
+        assert manager.get("ecg-01").active_events == {}
     finally:
         await dev.close()
 
 
-async def test_edge_event_suppresses_cloud_duplicate(gateway, manager, store):
+async def test_device_event_is_the_only_event_source(gateway, manager, store):
+    """A device EVENT is stored once; live frames never duplicate or replace it."""
     clock = FakeClock()
     manager.set_clock(clock)
     tick = 30_000
@@ -1993,6 +1961,8 @@ async def test_edge_event_suppresses_cloud_duplicate(gateway, manager, store):
         events = store.list_events(device_id="ecg-01", kind="tachy", limit=10)
         assert len(events) == 1
         assert events[0]["source"] == "edge"
+        assert events[0]["event_uid"] == "boot-edge-tachy"
+        assert json.loads(events[0]["meta_json"])["thr_high"] == 120
     finally:
         await dev.close()
 

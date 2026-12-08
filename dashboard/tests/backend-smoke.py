@@ -79,12 +79,12 @@ class LoopbackDevice:
             self.frames.extend(self.parser.feed(data))
         raise AssertionError("Local simulator did not receive the expected protocol frame")
 
-    async def live(self, index):
+    async def live(self, index, count=50):
         p = self.protocol
         await self.send(p.ECG_LIVE, p.encode_ecg_live(
             block_seq=index, hr=74, rhythm_code=1, sqi=96, ecg_flags=4,
             rr_ms=811, beat_count=index + 10,
-            samples=[2048 + (sample * 7 % 90) - 45 for sample in range(50)],
+            samples=[2048 + (sample * 7 % 90) - 45 for sample in range(count)],
         ))
 
     async def close(self):
@@ -131,9 +131,9 @@ const editedChannel = await api.saveChannel({...channel,name:'Updated contract f
 check(editedChannel.request_method==='PUT' && editedChannel.request_type==='text' && editedChannel.verify_tls, 'full notification channel update');
 check((await api.getChannels()).some(c=>c.id===channel.id), 'account notification channel list');
 check(Array.isArray(await api.getNotifyLogs({channel_id:channel.id,limit:10})), 'notification log filter and wrapper');
-const rule = await api.saveRule('node-smoke',{name:'Node测试规则',enabled:false,severity:'warn',logic:'AND',conditions:[{metric:'hr',op:'>',value:190}],duration_s:20,cooldown_s:60,ignore_motion_artifact:true,notify_on_recover:true,title_template:'#BED_NAME# · #RULE_NAME#',message_template:'心率 #HR# bpm，#STATE#',channel_ids:[channel.id]});
+const rule = await api.saveRule('node-smoke',{name:'Node测试规则',enabled:false,severity:'warn',trigger_type:'event',event_kinds:['tachy','brady'],cooldown_s:60,notify_on_recover:true,title_template:'#BED_NAME# · #RULE_NAME#',message_template:'心率 #HR# bpm，#STATE#',channel_ids:[channel.id]});
 const changed = await api.saveRule('node-smoke',{...rule,name:'Node规则已更新'});
-check(changed.name === 'Node规则已更新' && changed.conditions.length === 1 && changed.notify_on_recover && changed.ignore_motion_artifact && changed.title_template === '#BED_NAME# · #RULE_NAME#' && changed.message_template === '心率 #HR# bpm，#STATE#' && changed.channel_ids.includes(channel.id), 'full rule create/update preserves templates, recovery, and channel binding');
+check(changed.name === 'Node规则已更新' && changed.trigger_type === 'event' && changed.event_kinds.length === 2 && changed.notify_on_recover && changed.title_template === '#BED_NAME# · #RULE_NAME#' && changed.message_template === '心率 #HR# bpm，#STATE#' && changed.channel_ids.includes(channel.id), 'full rule create/update preserves trigger, templates, recovery, and channel binding');
 check((await api.getRules('node-smoke')).length === 1, 'unwrapped rule list');
 check((await api.deleteRule('node-smoke',rule.id)).ok, 'rule deletion');
 check((await api.deleteChannel(channel.id)).ok && !(await api.getChannels()).some(c=>c.id===channel.id), 'notification channel deletion');
@@ -249,9 +249,9 @@ async def run(args):
                 check(offline_cmd["status"] == "offline", "offline command is not claimed as executed")
                 check(isinstance(await data("GET", prefix + "/vitals"), list) and isinstance(await data("GET", prefix + "/events"), list), "history endpoints return arrays")
                 check(isinstance((await data("GET", "/api/alarm-presets"))["presets"], list), "alarm preset wrapper")
-                rule = await data("POST", prefix + "/rules", {"name": "隔离测试规则", "enabled": False, "logic": "AND", "conditions": [{"metric": "hr", "op": ">", "value": 200}], "duration_s": 20, "cooldown_s": 60, "channel_ids": []}, expected=201)
-                updated_rule = await data("PUT", prefix + f"/rules/{rule['id']}", {**rule, "name": "已更新规则"})
-                check(updated_rule["name"] == "已更新规则" and len(updated_rule["conditions"]) == 1, "rule create and full update")
+                rule = await data("POST", prefix + "/rules", {"name": "隔离测试规则", "enabled": False, "trigger_type": "event", "event_kinds": ["tachy"], "cooldown_s": 60, "channel_ids": []}, expected=201)
+                updated_rule = await data("PUT", prefix + f"/rules/{rule['id']}", {"name": "已更新规则", "trigger_type": "event", "event_kinds": ["tachy"], "cooldown_s": 60, "channel_ids": []})
+                check(updated_rule["name"] == "已更新规则" and updated_rule["event_kinds"] == ["tachy"], "rule create and full update")
                 check(len((await data("GET", prefix + "/rules"))["rules"]) == 1, "rule list wrapper")
                 await data("DELETE", prefix + f"/rules/{rule['id']}")
                 check((await data("GET", prefix + "/rules"))["rules"] == [], "rule deletion")
@@ -275,11 +275,14 @@ async def run(args):
                             break
                     check(received["ecg"]["fs"] == 250 and len(received["ecg"]["samples"]) == 50, "WebSocket raw ECG sample block")
                     check(received["telemetry"]["device"]["env"]["temp_c"] == 25.6, "WebSocket environmental telemetry")
-                    await asyncio.sleep(0.22)
+                    # Anchor the event on a block boundary and use slightly
+                    # overlapping 220 ms blocks around it, so the ±0.2 s replay
+                    # window is fully covered even with scheduling jitter.
+                    await device.live(5, 55)
                     await device.send(protocol.EVENT, {"event_uid": "smoke-symptom", "kind": "symptom", "state": "on", "severity": "info", "orig_tick_ms": device.tick, "hr": 74, "title": "本地模拟事件", "meta": {"test": True}})
-                    for index in range(1, 5):
-                        await device.live(index)
-                        await asyncio.sleep(0.22)
+                    for index in range(6, 9):
+                        await asyncio.sleep(0.2)
+                        await device.live(index, 55)
                     events = await data("GET", prefix + "/events", query={"from": start_ms, "to": int(time.time() * 1000) + 5000})
                     event = next(item for item in events if item["event_uid"] == "smoke-symptom")
                     check(event["kind"] == "symptom", "TCP event persists into HTTP events")

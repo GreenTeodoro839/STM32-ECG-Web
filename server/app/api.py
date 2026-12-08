@@ -5,7 +5,7 @@ Implements ``API_CONTRACT.md`` v2:
 * account registration / login / stateless bearer tokens (7 days)
 * dynamic device creation & claiming, per-device RBAC (viewer/manager/owner)
 * family sharing and public read-only share links
-* custom alarm rules + presets
+* notification push rules (device-reported events / offline guard) + presets
 * generic Nezha-style HTTP notification channels
 * ward / single-bed / share WebSocket streams with permission filtering
 """
@@ -142,22 +142,17 @@ class ShareCreateBody(BaseModel):
     ttl_hours: Literal[1, 24, 168, 720] | None = None
 
 
-class AlarmConditionBody(BaseModel):
-    metric: str = Field(min_length=1, max_length=32)
-    op: str = Field(min_length=1, max_length=4)
-    value: Any
-
-
 class AlarmRuleBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str = Field(min_length=1, max_length=128)
     preset_key: str | None = Field(default=None, max_length=64)
     enabled: bool = True
     severity: Literal["info", "warn", "high", "critical"] = "warn"
-    logic: Literal["AND", "OR"] = "AND"
-    conditions: list[AlarmConditionBody] = Field(default_factory=list)
-    duration_s: int = Field(default=0, ge=0, le=86400)
+    trigger_type: Literal["event", "offline"] = "event"
+    event_kinds: list[str] = Field(default_factory=list)
+    offline_s: int | None = Field(default=None, ge=1, le=2_592_000)
     cooldown_s: int = Field(default=60, ge=0, le=604800)
-    ignore_motion_artifact: bool = False
     notify_on_recover: bool = False
     title_template: str = Field(default="", max_length=255)
     message_template: str = Field(default="", max_length=4000)
@@ -1698,10 +1693,10 @@ def _rule_fields(
     store: Store, user: dict[str, Any], body: AlarmRuleBody
 ) -> dict[str, Any]:
     try:
-        conditions = validate_rule(
-            logic=body.logic,
-            conditions=[condition.model_dump() for condition in body.conditions],
-            duration_s=body.duration_s,
+        trigger = validate_rule(
+            trigger_type=body.trigger_type,
+            event_kinds=body.event_kinds,
+            offline_s=body.offline_s,
             cooldown_s=body.cooldown_s,
         )
     except ValueError as exc:
@@ -1720,6 +1715,6 @@ def _rule_fields(
                 status_code=422, detail=f"通知通道不存在或无权使用: {missing}"
             )
     fields = body.model_dump()
-    fields["conditions"] = conditions
+    fields.update(trigger)
     fields["channel_ids"] = channel_ids
     return fields

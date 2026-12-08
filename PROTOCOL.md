@@ -256,7 +256,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 |---|---|---|---|
 | `sos` | `critical` | 患者长按物理 SOS 键 | `{"trigger": "key1_long"}` |
 | `fall` | `critical` | MPU6050 三阶段跌倒状态机确认 | `impact_g`, `tilt_before_deg`, `tilt_after_deg`, `still_sec`, `confidence`, `acc_fs`, `acc_mag_g`(25Hz×4s 合加速度包络) |
-| `tachy` | `high` | 心动过速（端侧或云端复核） | `{"thr_high": 120}` |
+| `tachy` | `high` | 心动过速（端侧本地判定） | `{"thr_high": 120}` |
 | `brady` | `high` | 心动过缓 | `{"thr_low": 50}` |
 | `arrhythmia` | `warn` | 端侧 R-R 间期突缩/突增初筛疑似早搏/心律不齐 | `{"rr_prev_ms": 820, "rr_curr_ms": 590, "delta_pct": 28.0}` |
 | `lead_off` | `warn` | 导联脱落 / 无有效信号 | `{"sqi": 5}` |
@@ -266,6 +266,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 | `env_pressure` | `info` / `warn` | 气压骤变预警 | `{"press_hpa": 996.5, "delta_1h_hpa": -4.2}` |
 
 - `state`: `"on"`（事件开始 / 瞬时事件）、`"off"`（持续性事件解除）。
+- **临床与环境告警以设备本地判定为准**：云端不复核 `ECG_LIVE` 中的心率 / 心律 / 信号质量，也不会凭空生成 `tachy` / `brady` / `lead_off`；只有本表 `EVENT` 帧才会进入事件历史。唯一的云端生成事件是设备离线守卫（`kind="offline"`, `source="offline"`，见 API_CONTRACT §4）。
 - 云端对瞬时事件（如 `symptom`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。
 
 **静音状态上报（不属于事件历史）：**
