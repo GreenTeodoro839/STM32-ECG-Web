@@ -623,6 +623,162 @@ async def test_ack_sos_sends_sos_ack_command(gateway, manager, store, client, au
 
 
 # ---------------------------------------------------------------------------
+# SOS acknowledgement retry after a link drop
+# ---------------------------------------------------------------------------
+async def test_same_boot_reconnect_resends_acked_sos(
+    gateway, manager, store, client, auth_headers
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 7000
+    dev = await connect_device(gateway, boot_id="boot-sos-retry", tick_ms=tick)
+    try:
+        await send_event(
+            dev,
+            tick,
+            kind="sos",
+            uid="boot-sos-retry-0001",
+            severity="critical",
+            meta={"trigger": "key1_long"},
+            title="患者长按 SOS 急呼",
+        )
+        await wait_until(
+            lambda: manager.get("ecg-01").active_events,
+            message="SOS event was not stored",
+        )
+        session = manager.get("ecg-01")
+        assert session.sos_active is True
+        stored = store.list_active_events("ecg-01")[0]
+
+        response = await client.post(
+            f"/api/events/{stored['id']}/ack",
+            json={"ack_by": "值班护士", "note": "已到床旁"},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        first_cmd_id = response.json()["cmd"]["cmd_id"]
+        first = await dev.recv_type(protocol.CMD)
+        assert first.json["op"] == "sos_ack"
+        assert first.json["cmd_id"] == first_cmd_id
+
+        # The link drops before the device answers.  The cloud keeps the event
+        # acknowledged + active while the original command times out.
+        await dev.close()
+        await wait_until(
+            lambda: store.get_cmd(first_cmd_id)["status"] == "timeout",
+            timeout=4.0,
+            message="sos_ack was not marked as timed out",
+        )
+        assert manager.get("ecg-01").sos_active is True
+        assert store.get_event(stored["id"])["ack_at_ms"] is not None
+    finally:
+        await dev.close()
+
+    # Same boot_id reconnect: post_hello must resend sos_ack even though the
+    # desired configuration is already reported as current.
+    reconnected = await connect_device(
+        gateway, boot_id="boot-sos-retry", tick_ms=tick + 500
+    )
+    try:
+        resent = await reconnected.recv_type(protocol.CMD)
+        body = resent.json
+        assert body["op"] == "sos_ack"
+        assert body["params"]["ack_by"] == "值班护士"
+        assert body["params"]["note"] == "已到床旁"
+        row = store.get_cmd(body["cmd_id"])
+        assert row["operator"] == "值班护士"
+        assert row["message"] == "auto sos acknowledge sync"
+
+        await reconnected.send_json(
+            protocol.CMD_ACK,
+            {
+                "cmd_id": body["cmd_id"],
+                "ok": True,
+                "cfg_ver": 1,
+                "saved_eeprom": False,
+                "message": "sos cleared",
+            },
+        )
+        await wait_until(lambda: store.get_cmd(body["cmd_id"])["status"] == "acked")
+
+        await send_event(
+            reconnected,
+            tick + 1500,
+            kind="sos",
+            uid="boot-sos-retry-0001",
+            state="off",
+            severity="info",
+            meta={},
+            title="SOS 已解除",
+        )
+        await wait_until(lambda: manager.get("ecg-01").sos_active is False)
+        closed = store.get_event(stored["id"])
+        assert closed["state"] == "off"
+        assert closed["t_end_ms"] is not None
+        assert manager.get("ecg-01").active_events == {}
+    finally:
+        await reconnected.close()
+
+
+async def test_reboot_never_resends_acked_sos(
+    gateway, manager, store, client, auth_headers
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 9000
+    dev = await connect_device(gateway, boot_id="boot-sos-reboot", tick_ms=tick)
+    try:
+        await send_event(
+            dev,
+            tick,
+            kind="sos",
+            uid="boot-sos-reboot-0001",
+            severity="critical",
+            meta={"trigger": "key1_long"},
+            title="患者长按 SOS 急呼",
+        )
+        await wait_until(
+            lambda: manager.get("ecg-01").active_events,
+            message="SOS event was not stored",
+        )
+        stored = store.list_active_events("ecg-01")[0]
+        response = await client.post(
+            f"/api/events/{stored['id']}/ack",
+            json={"ack_by": "值班护士", "note": "已到床旁"},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        first = await dev.recv_type(protocol.CMD)
+        assert first.json["op"] == "sos_ack"
+    finally:
+        await dev.close()
+
+    # A new boot_id is a real reboot: attach() closes the old event and clears
+    # active_events, so post_hello must not replay the acknowledgement.
+    rebooted = await connect_device(
+        gateway, boot_id="boot-sos-rebooted", tick_ms=300
+    )
+    try:
+        closed = store.get_event(stored["id"])
+        assert closed["state"] == "off"
+        assert closed["t_end_ms"] is not None
+        session = manager.get("ecg-01")
+        assert session.boot_id == "boot-sos-rebooted"
+        assert session.active_events == {}
+        assert session.sos_active is False
+        with pytest.raises(asyncio.TimeoutError):
+            await rebooted.recv_type(protocol.CMD, timeout=0.6)
+        auto = [
+            cmd
+            for cmd in store.list_cmds("ecg-01")
+            if cmd["message"] == "auto sos acknowledge sync"
+        ]
+        assert auto == []
+    finally:
+        await rebooted.close()
+
+
+# ---------------------------------------------------------------------------
 # boot_id continuity: reconnect on 4G, then reboot
 # ---------------------------------------------------------------------------
 async def test_same_boot_id_reconnects_without_resetting_timeline(gateway, manager, store):

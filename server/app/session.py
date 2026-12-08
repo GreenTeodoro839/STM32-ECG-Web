@@ -1064,6 +1064,16 @@ class SessionManager:
         }
 
     async def post_hello(self, session: DeviceSession) -> None:
+        """Post-HELLO recovery steps.
+
+        Configuration sync and the pending SOS acknowledgement retry are
+        independent: a device whose configuration is already up to date must
+        still receive a ``sos_ack`` it missed during a link drop.
+        """
+        await self._sync_config_after_hello(session)
+        await self._resend_acked_sos_after_hello(session)
+
+    async def _sync_config_after_hello(self, session: DeviceSession) -> None:
         desired = session.desired_config or default_config()
         desired_ver = int(desired.get("cfg_ver") or 1)
         reported_ver = int((session.reported_config or {}).get("cfg_ver") or 0)
@@ -1080,6 +1090,44 @@ class SessionManager:
             dict(desired),
             operator="system",
             message="auto config sync",
+        )
+
+    async def _resend_acked_sos_after_hello(self, session: DeviceSession) -> None:
+        """Re-send ``sos_ack`` for an active SOS the cloud already acknowledged.
+
+        A link drop can swallow the original ``sos_ack``: the event is stored
+        as acknowledged while the device stays in its local SOS alarm.  On a
+        same-``boot_id`` reconnect the active event still lives in
+        ``active_events``, so a retry closes the loop.  A real reboot clears
+        ``active_events`` in :meth:`attach` (``boot_changed``), which keeps this
+        retry from ever reaching a restarted device.
+        """
+        candidate: dict[str, Any] | None = None
+        for row in session.active_events.values():
+            if (
+                row.get("kind") != "sos"
+                or row.get("state") != "on"
+                or row.get("t_end_ms") is not None
+                or row.get("ack_at_ms") is None
+            ):
+                continue
+            if candidate is None or int(row.get("ack_at_ms") or 0) > int(
+                candidate.get("ack_at_ms") or 0
+            ):
+                candidate = row
+        if candidate is None:
+            return
+        for entry in session.pending_cmds.values():
+            if entry.get("op") == "sos_ack":
+                return
+        ack_by = str(candidate.get("ack_by") or "system")
+        ack_note = str(candidate.get("ack_note") or "").strip()
+        await self.send_command(
+            session.device_id,
+            "sos_ack",
+            {"ack_by": ack_by, "note": ack_note or "医护已响应"},
+            operator=ack_by,
+            message="auto sos acknowledge sync",
         )
 
     async def detach(self, conn: Any) -> None:

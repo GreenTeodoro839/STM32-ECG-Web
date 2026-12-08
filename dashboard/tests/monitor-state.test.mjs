@@ -39,7 +39,7 @@ function monitor(initial = device()) {
     constructor(tag = 'div') {
       this.tagName = tag.toUpperCase(); this.textContent = ''; this._html = '';
       this.value = ''; this.children = []; this.isConnected = true;
-      this.style = {}; this.attributes = new Map(); this.htmlWrites = 0;
+      this.style = {}; this.attributes = new Map(); this.dataset = {}; this.appended = []; this.htmlWrites = 0;
       const classes = new Set();
       this.classList = {
         toggle(name, force) { const enabled = force ?? !classes.has(name); if (enabled) classes.add(name); else classes.delete(name); return enabled; },
@@ -55,7 +55,10 @@ function monitor(initial = device()) {
     get options() { return this.children; }
     replaceChildren(...children) { this.children = children; if (this.id === 'modal-root') installModal(''); }
     setAttribute(name, value) { this.attributes.set(name, value); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
     removeAttribute(name) { this.attributes.delete(name); }
+    append(child) { this.appended.push(child); }
+    addEventListener() {}
     querySelector() { return null; }
     querySelectorAll() { return []; }
     focus() { document.activeElement = this; }
@@ -127,13 +130,15 @@ function monitor(initial = device()) {
     icon: () => '', sparkline: () => '', trendChart: () => '', renderHistory: () => '', mountHistory: () => null,
     createNotificationUI: () => ({ reset() {}, destroy() {} }),
   });
-  vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, refreshBackground, renderPage, expandWave, closeModal };`, context);
+  vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);
   const app = context.appTest;
   const client = {
-    mode: 'live',
+    mode: 'live', commands: [],
     async getDevice(id) { return copy(app.state.devices.find(row => row.device_id === id)); },
     async getDevices() { return copy(app.state.devices); },
     async getVitals() { return []; }, async getEvents() { return []; },
+    async getReplay() { return { samples: [], fs: 250 }; },
+    async command(id, op, params) { this.commands.push({ id, op, params }); return { status: 'pending', op, params }; },
     subscribe(id, handlers) { const subscription = { id, ...handlers, stopped: false }; subscriptions.push(subscription); return () => { subscription.stopped = true; }; },
   };
   Object.assign(app.state, { client, device: copy(initial), devices: [copy(initial)], loading: false, connection: 'connected', deviceEpoch: 1 });
@@ -345,4 +350,69 @@ test('mute telemetry exposes the header mute control and clears it after unmute'
   h.message({ type: 'telemetry', device: device({ mute_active: false, mute_since_ms: null, mute_source: null }) });
   assert.equal(chip.classList.contains('hidden'), true);
   assert.match(h.id('mute-status-live').textContent, /解除静音/);
+});
+
+const sosEvent = (extra = {}) => ({
+  id: 7, device_id: 'ecg-01', kind: 'sos', severity: 'critical', title: '患者长按 SOS 急呼',
+  state: 'on', t_end_ms: null, t_start_ms: 90000, ack_at_ms: 95000,
+  ack_by: '值班护士', ack_note: '已到床旁', has_wave: false, meta: {}, ...extra,
+});
+const resendButton = html => html.match(/<button[^>]*data-action="resend-sos-ack"[^>]*>/)[0];
+
+test('an acknowledged but still active SOS offers a working resend control', async () => {
+  const h = monitor();
+  h.state.events = [sosEvent()];
+  await h.openEvent(7);
+  const html = h.id('modal-root').innerHTML;
+  assert.match(html, /设备端尚未解除 SOS/);
+  assert.match(html, /重新下发 SOS 响应/);
+  assert.ok(!resendButton(html).includes('disabled'));
+
+  const button = h.document.createElement('button');
+  button.dataset.id = '7'; button.isConnected = true; button.innerHTML = '重新下发';
+  await h.resendSosAck(button);
+  assert.equal(h.client.commands.length, 1);
+  const [sent] = h.client.commands;
+  assert.equal(sent.id, 'ecg-01');
+  assert.equal(sent.op, 'sos_ack');
+  assert.equal(sent.params.ack_by, '值班护士');
+  assert.equal(sent.params.note, '已到床旁');
+  assert.match(h.id('toast-root').appended.at(-1)._html, /已重新下发/);
+});
+
+test('the SOS resend control is disabled without an online device or manage rights', async () => {
+  const h = monitor(device({ online: false }));
+  h.state.events = [sosEvent()];
+  await h.openEvent(7);
+  let html = h.id('modal-root').innerHTML;
+  assert.match(html, /设备当前离线/);
+  assert.ok(resendButton(html).includes('disabled'));
+
+  const button = h.document.createElement('button');
+  button.dataset.id = '7'; button.isConnected = true; button.innerHTML = '重新下发';
+  await h.resendSosAck(button);
+  assert.equal(h.client.commands.length, 0);
+  assert.match(h.id('toast-root').appended.at(-1)._html, /设备离线/);
+
+  h.state.device.online = true; h.state.device.my_role = 'viewer';
+  await h.openEvent(7);
+  html = h.id('modal-root').innerHTML;
+  assert.match(html, /仅有查看权限/);
+  assert.ok(resendButton(html).includes('disabled'));
+  await h.resendSosAck(button);
+  assert.equal(h.client.commands.length, 0);
+  assert.match(h.id('toast-root').appended.at(-1)._html, /仅有查看权限/);
+});
+
+test('the resend control only appears for acknowledged, still-active SOS events', async () => {
+  const h = monitor();
+  h.state.events = [sosEvent({ state: 'off', t_end_ms: 96000 })];
+  await h.openEvent(7);
+  assert.equal(h.id('modal-root').innerHTML.includes('resend-sos-ack'), false);
+
+  h.state.events = [sosEvent({ ack_at_ms: null, ack_by: null, ack_note: null })];
+  await h.openEvent(7);
+  const html = h.id('modal-root').innerHTML;
+  assert.equal(html.includes('resend-sos-ack'), false);
+  assert.match(html, /确认事件/);
 });

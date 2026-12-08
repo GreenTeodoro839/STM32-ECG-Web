@@ -408,10 +408,20 @@ function expandWave() {
   updateLive();
 }
 
+function sosResendBlock(event, active) {
+  if (!(event.kind === 'sos' && active && event.ack_at_ms)) return '';
+  const online = Boolean(state.device?.online), allowed = manage();
+  const hint = !online
+    ? '设备当前离线，无法重新下发 SOS 响应。设备重新连接后会自动补发。'
+    : !allowed
+      ? '当前设备仅有查看权限，无法重新下发 SOS 响应。'
+      : '事件已确认，但设备端尚未解除 SOS。若设备未收到确认响应，可重新下发。';
+  return `<div class="form-info mt-20" id="sos-resend"><div class="inline" style="gap:8px;align-items:flex-start">${icon('info',15)}<span>${esc(hint)}</span></div><div class="inline mt-20"><button class="btn" data-action="resend-sos-ack" data-id="${event.id}" ${online&&allowed?'':'disabled'}>${icon('refresh',15)}重新下发 SOS 响应</button></div></div>`;
+}
 async function openEvent(id) {
   const event=state.events.find(e=>e.id===Number(id));if(!event)return;
   const active=event.state==='on'&&!event.t_end_ms;
-  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${event.source==='rule'?'规则引擎':'设备上报'}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div></div>${event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>`:`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`}`,'wide',()=>{
+  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${event.source==='rule'?'规则引擎':'设备上报'}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div></div>${event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>${sosResendBlock(event,active)}`:`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`}`,'wide',()=>{
     bindForm('#ack-form',async data=>{const formElement=$('#ack-form');const result=await state.client.ackEvent(event.id,{note:data.note.trim()});if(!formElement?.isConnected)return;mergeEvent(result.event);closeModal();renderPage();toast(result.cmd?.status==='pending'?'事件已确认，SOS 安抚指令等待设备应答。':'事件已确认。');});
   });
   const target=$('#event-replay');
@@ -420,6 +430,22 @@ async function openEvent(id) {
     target.innerHTML=`<div class="wave-wrap"><canvas id="replay-canvas" role="img" aria-label="事件波形片段，采集电压，单位伏"></canvas></div><div class="wave-footer"><span>${val(replay.fs)} Hz · ${val(replay.samples.length/replay.fs,1)} 秒片段</span><span>电压 V · 相对时间轴</span></div>`;
     state.modalChart=new ECGChart($('#replay-canvas'),{live:false});state.modalChart.setReplay(replay);
   }catch(e){if(target.isConnected)target.innerHTML=empty('波形载入失败',errorText(e),'','alert',true);}
+}
+async function resendSosAck(button) {
+  const event=state.events.find(e=>e.id===Number(button.dataset.id));
+  const deviceId=event?.device_id||state.device?.device_id;
+  if(!event||!deviceId)return;
+  if(event.state!=='on'||event.t_end_ms){toast('事件已结束，无需重新下发 SOS 响应。');return;}
+  if(!manage()){toast('当前设备仅有查看权限，无法重新下发 SOS 响应。',true);return;}
+  if(!state.device?.online){toast('设备离线，无法重新下发 SOS 响应。请在设备重新连接后再试。',true);return;}
+  if(button.getAttribute('aria-busy')==='true')return;
+  button.setAttribute('aria-busy','true');button.disabled=true;const label=button.innerHTML;button.textContent='正在下发…';
+  try{
+    const cmd=await state.client.command(deviceId,'sos_ack',{ack_by:event.ack_by||state.user?.display_name||'值班人员',note:event.ack_note||'医护已响应'});
+    const failed=['failed','offline','timeout'].includes(cmd.status);
+    toast(failed?`SOS 响应重新下发失败：${commandStates[cmd.status]||'指令未下发'}。`:'SOS 响应已重新下发，等待设备应答。',failed);
+  }catch(e){toast(errorText(e),true);}
+  finally{if(button.isConnected){button.disabled=false;button.innerHTML=label;button.removeAttribute('aria-busy');}}
 }
 async function openRulePresets() {
   showModal('选择报警规则预设',`<p class="modal-description">先选择一个预设，再调整触发条件。规则仅对当前设备生效。</p><div id="preset-list">${empty('正在加载预设','请稍候…','','settings',true)}</div>`,'wide');
@@ -591,6 +617,7 @@ async function handleAction(event) {
     else if(action==='event-filter'){state.eventFilter=target.dataset.filter;state.eventPage=1;renderPage();}
     else if(action==='severity'){state.severity=target.value;state.eventPage=1;renderPage();}
     else if(action==='event-detail')await openEvent(target.dataset.id);
+    else if(action==='resend-sos-ack')await resendSosAck(target);
     else if(action==='rule-presets')await openRulePresets();
     else if(action==='use-preset')openRuleEditor(state.presets[Number(target.dataset.index)]);
     else if(action==='edit-rule'){const r=state.rules.find(r=>r.id===Number(target.dataset.id));if(r&&!ruleBusy(r))openRuleEditor(r);}
