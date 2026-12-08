@@ -53,6 +53,14 @@ CAPTURE_STALE_MS = 15_000
 FILL_SAMPLE = 2048
 WS_QUEUE_MAX = 512
 
+#: A 10 s / 250 Hz event wave is 2500 samples.  We only persist a wave once
+#: at least this fraction is covered by real samples; anything sparser would
+#: be a misleading 2048-filled flat line.  The small tolerance covers an ADC
+#: block landing exactly on a window edge.
+WAVE_COVERAGE_THRESHOLD = 0.99
+#: Firmware merges at most four 200 ms blocks into one ECG_BACKFILL frame.
+BACKFILL_MAX_BLOCKS = 4
+
 #: Fire-and-forget commands: forwarded to the device, never written to cmd_logs.
 TRANSIENT_COMMANDS = frozenset({"mute", "unmute"})
 
@@ -161,9 +169,18 @@ class WaveCapture:
         "buf",
         "filled",
         "last_sample_wall",
+        "historical",
     )
 
-    def __init__(self, event_id: int, t_start_ms: int, half_window_s: float, fs: int):
+    def __init__(
+        self,
+        event_id: int,
+        t_start_ms: int,
+        half_window_s: float,
+        fs: int,
+        *,
+        historical: bool = False,
+    ):
         self.event_id = int(event_id)
         self.t_start_ms = int(t_start_ms)
         half_ms = int(round(half_window_s * 1000))
@@ -174,6 +191,10 @@ class WaveCapture:
         self.buf: list[int | None] = [None] * self.total
         self.filled = 0
         self.last_sample_wall: float | None = None
+        # Historical captures only become ready on completion or when the
+        # backfill round ends; they must never be killed by wall-clock
+        # staleness or by live-frame progress in another time range.
+        self.historical = bool(historical)
 
     def add(self, start_wall_ms: int | float, fs: int, samples: Iterable[int]) -> float | None:
         samples_list = list(samples)
@@ -202,12 +223,63 @@ class WaveCapture:
     def complete(self) -> bool:
         return self.filled >= self.total
 
+    @property
+    def coverage(self) -> float:
+        return self.filled / float(self.total) if self.total else 0.0
+
     def to_bytes(self) -> bytes:
         values = [
             FILL_SAMPLE if value is None else max(0, min(0xFFFF, int(value)))
             for value in self.buf
         ]
         return struct.pack(f"<{len(values)}H", *values)
+
+
+def samples_to_blob(samples: Iterable[int]) -> bytes:
+    """Pack ADC samples as the uint16 LE representation used on the wire/DB."""
+    values = [max(0, min(0xFFFF, int(value))) for value in samples]
+    return struct.pack(f"<{len(values)}H", *values)
+
+
+def samples_from_blob(blob: bytes | bytearray | memoryview | None) -> list[int]:
+    data = bytes(blob or b"")
+    count = len(data) // 2
+    if count <= 0:
+        return []
+    return list(struct.unpack(f"<{count}H", data[: count * 2]))
+
+
+def build_wave(
+    sources: Iterable[tuple[int | float, int, Iterable[int]]],
+    t_start_ms: int,
+    half_window_s: float,
+    fs: int,
+    *,
+    historical: bool,
+    now_ms: int,
+) -> tuple[bytes | None, int, int]:
+    """Assemble a ±half-window wave from ``(wall_ms, fs, samples)`` sources.
+
+    Returns ``(wave_bytes, filled, total)``.  A wave is only returned when it
+    is complete, or when the window has already ended and coverage reaches
+    :data:`WAVE_COVERAGE_THRESHOLD`.  Live windows that are still open never
+    return a 99%-filled buffer: the missing tail may still arrive, and writing
+    it as 2048 fill would permanently poison the event record.
+    """
+    capture = WaveCapture(
+        0, t_start_ms, half_window_s, fs, historical=historical
+    )
+    for wall_ms, source_fs, samples in sources:
+        capture.add(wall_ms, source_fs, samples)
+    if capture.filled <= 0:
+        return None, capture.filled, capture.total
+    if capture.complete:
+        return capture.to_bytes(), capture.filled, capture.total
+    half_ms = int(round(half_window_s * 1000))
+    window_ended = int(t_start_ms) + half_ms <= int(now_ms)
+    if window_ended and capture.coverage >= WAVE_COVERAGE_THRESHOLD:
+        return capture.to_bytes(), capture.filled, capture.total
+    return None, capture.filled, capture.total
 
 
 @dataclass
@@ -222,6 +294,7 @@ class BackfillState:
     last_batch_id: int | None = None
     started_ms: int | None = None
     logged_start: bool = False
+    logged_complete: bool = False
 
     def reset(self) -> None:
         self.syncing = False
@@ -234,6 +307,7 @@ class BackfillState:
         self.last_batch_id = None
         self.started_ms = None
         self.logged_start = False
+        self.logged_complete = False
 
 
 @dataclass
@@ -356,6 +430,9 @@ class DeviceSession:
         self.mute_source: str | None = None
         self.recent_hr: deque[tuple[int, int]] = deque()
         self.captures: dict[int, WaveCapture] = {}
+        #: Events whose ±5 s window is not fully covered yet.  Retried after
+        #: every live/backfill frame and at replay time.
+        self.pending_wave_events: set[int] = set()
         self.cloud: dict[str, CloudWatch] = {
             "tachy": CloudWatch("tachy"),
             "brady": CloudWatch("brady"),
@@ -373,6 +450,7 @@ class DeviceSession:
         self.boot_id = boot_id
         self.ring.clear()
         self.captures.clear()
+        self.pending_wave_events.clear()
         self.active_events.clear()
         self.evaluator.reset()
         self.sos_active = False
@@ -491,6 +569,32 @@ class DeviceSession:
             )
         return result
 
+    async def _prefill_capture(self, capture: WaveCapture) -> None:
+        """Seed a capture from persisted blocks plus the in-memory live ring.
+
+        ECG_BACKFILL frames are persisted before they are fed to captures, so
+        the database is the authoritative history.  The ring still matters for
+        the newest live blocks and for the instant an event is inserted.
+        """
+        try:
+            rows = await asyncio.to_thread(
+                self.manager.store.list_ecg_blocks,
+                self.device_id,
+                capture.start_ms,
+                capture.end_ms,
+            )
+        except Exception:  # pragma: no cover - DB failure must not kill the stream
+            logger.exception("failed to prefill wave capture for %s", self.device_id)
+            rows = []
+        for row in rows:
+            capture.add(
+                int(row["wall_ms"]),
+                int(row["fs"]),
+                samples_from_blob(row["samples"]),
+            )
+        for block in list(self.ring):
+            capture.add(block.wall_ms, block.fs, block.samples)
+
     async def start_capture(
         self,
         row: dict[str, Any],
@@ -506,20 +610,90 @@ class DeviceSession:
             return
         if t_start_ms is None:
             t_start_ms = int(row.get("t_start_ms") or self.manager.now_ms())
+        half_ms = int(round(self.manager.settings.wave_half_window_s * 1000))
+        historical = int(t_start_ms) + half_ms <= self.manager.now_ms()
+        if historical:
+            # A historical event is normally fully covered by ecg_blocks (or
+            # will be as BACKFILL frames arrive).  Try the immediate assembly
+            # first, which also handles EVENT arriving after all backfill.
+            if await self.ensure_event_wave(row, force=force):
+                return
         capture = WaveCapture(
             event_id,
             int(t_start_ms),
             self.manager.settings.wave_half_window_s,
             self.fs,
+            historical=historical,
         )
         self.captures[event_id] = capture
-        for block in list(self.ring):
-            capture.add(block.wall_ms, block.fs, block.samples)
+        await self._prefill_capture(capture)
         await self.finalize_ready_captures()
 
-    async def feed_wave(self, wall_ms: int, fs: int, samples: Iterable[int]) -> None:
+    async def ensure_event_wave(
+        self, row: dict[str, Any], *, force: bool = False
+    ) -> bool:
+        """Try to build and persist an event's wave from DB + live ring."""
+        kind = str(row.get("kind") or "")
+        if not force and kind not in WAVE_KINDS and str(row.get("source")) != "rule":
+            return False
+        event_id = int(row.get("id") or 0)
+        if event_id <= 0:
+            return False
+        active = self.active_events.get(event_id)
+        previous = active.get("has_wave") if active is not None else None
+        if active is not None:
+            # See finalize_ready_captures(): the BLOB may become visible to
+            # readers while the worker thread is still returning.
+            active["has_wave"] = True
+        try:
+            ok = await self.manager.assemble_event_wave(
+                self.device_id,
+                row,
+                ring_blocks=list(self.ring),
+                force=force,
+            )
+        except Exception:  # pragma: no cover - keep the stream alive, retry later
+            logger.exception("wave assembly failed for event %s", event_id)
+            if active is not None:
+                active["has_wave"] = previous
+            self.pending_wave_events.add(event_id)
+            return False
+        if ok:
+            self.pending_wave_events.discard(event_id)
+            self.captures.pop(event_id, None)
+            row["has_wave"] = True
+            if active is not None:
+                active["has_wave"] = True
+        else:
+            if active is not None:
+                active["has_wave"] = previous
+            self.pending_wave_events.add(event_id)
+        return ok
+
+    async def ensure_pending_waves(self) -> None:
+        """Retry incomplete event waves; cheap when nothing is pending."""
+        if not self.pending_wave_events:
+            return
+        for event_id in list(self.pending_wave_events):
+            row = await asyncio.to_thread(
+                self.manager.store.get_event, int(event_id)
+            )
+            if row is None or row.get("has_wave"):
+                self.pending_wave_events.discard(event_id)
+                self.captures.pop(event_id, None)
+                continue
+            await self.ensure_event_wave(row)
+
+    async def feed_wave(
+        self,
+        wall_ms: int,
+        fs: int,
+        samples: Iterable[int],
+        *,
+        source: str = "live",
+    ) -> None:
         samples = list(samples)
-        if samples:
+        if samples and source == "live":
             last_wall = float(wall_ms) + (len(samples) - 1) * 1000.0 / max(1, fs)
             if self.last_sample_wall_ms is None or last_wall > self.last_sample_wall_ms:
                 self.last_sample_wall_ms = last_wall
@@ -530,40 +704,92 @@ class DeviceSession:
             capture.add(wall_ms, fs, samples)
         await self.finalize_ready_captures()
 
-    async def finalize_ready_captures(self, *, force: bool = False) -> None:
+    def _capture_ready(
+        self,
+        capture: WaveCapture,
+        *,
+        now: int,
+        grace: int,
+        force: bool,
+        backfill_done: bool,
+    ) -> bool:
+        if capture.complete:
+            return True
+        if capture.historical:
+            # Never use wall-clock staleness or progress from live frames in
+            # another time range.  Wait for the backfill round to finish, then
+            # accept a wave only if it passed the coverage threshold.
+            if force:
+                return True
+            return backfill_done and capture.coverage >= WAVE_COVERAGE_THRESHOLD
+        stale = now >= capture.end_ms + CAPTURE_STALE_MS
+        progress = self.last_sample_wall_ms
+        if capture.last_sample_wall is not None and (
+            progress is None or capture.last_sample_wall > progress
+        ):
+            progress = capture.last_sample_wall
+        reached_end = progress is not None and progress >= capture.end_ms + grace
+        return force or reached_end or stale
+
+    async def finalize_ready_captures(
+        self, *, force: bool = False, backfill_done: bool = False
+    ) -> None:
         if not self.captures:
             return
         now = self.manager.now_ms()
         grace = self.manager.settings.wave_finalize_grace_ms
         ready: list[WaveCapture] = []
         for capture in list(self.captures.values()):
-            stale = now >= capture.end_ms + CAPTURE_STALE_MS
-            progress = self.last_sample_wall_ms
-            if capture.last_sample_wall is not None and (
-                progress is None or capture.last_sample_wall > progress
+            if self._capture_ready(
+                capture,
+                now=now,
+                grace=grace,
+                force=force,
+                backfill_done=backfill_done,
             ):
-                progress = capture.last_sample_wall
-            reached_end = progress is not None and progress >= capture.end_ms + grace
-            if force or capture.complete or reached_end or stale:
                 ready.append(capture)
         for capture in ready:
             self.captures.pop(capture.event_id, None)
-            if capture.filled <= 0:
+            # A partial buffer is never written: filling the holes with 2048
+            # would look like a valid 10 s wave and block later repair.
+            if capture.coverage < WAVE_COVERAGE_THRESHOLD:
+                self.pending_wave_events.add(capture.event_id)
                 continue
             wave = capture.to_bytes()
+            active = self.active_events.get(capture.event_id)
+            previous = active.get("has_wave") if active is not None else None
+            if active is not None:
+                # Keep the in-memory row in step with the BLOB even while the
+                # worker thread is committing; a WS/API reader must never see
+                # "wave exists in DB but not in the active snapshot".
+                active["has_wave"] = True
             try:
-                await asyncio.to_thread(
+                wrote = await asyncio.to_thread(
                     self.manager.store.update_event_wave,
                     capture.event_id,
                     capture.fs,
                     wave,
                 )
             except Exception:  # pragma: no cover - DB failure should not kill stream
-                logger.exception("failed to persist event wave for %s", capture.event_id)
+                logger.exception(
+                    "failed to persist event wave for %s", capture.event_id
+                )
+                if active is not None:
+                    active["has_wave"] = previous
+                self.pending_wave_events.add(capture.event_id)
                 continue
-            row = self.active_events.get(capture.event_id)
-            if row is not None:
-                row["has_wave"] = True
+            if not wrote:
+                # Another path (or a replay request) may already have stored
+                # the wave; only leave it pending when the row is truly empty.
+                existing = await asyncio.to_thread(
+                    self.manager.store.get_event_wave, capture.event_id
+                )
+                if existing is None:
+                    if active is not None:
+                        active["has_wave"] = previous
+                    self.pending_wave_events.add(capture.event_id)
+                    continue
+            self.pending_wave_events.discard(capture.event_id)
 
     def hr_range(self, center_ms: int) -> tuple[int | None, int | None]:
         values = [
@@ -661,6 +887,7 @@ class SessionManager:
         self._cmd_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._background: set[asyncio.Task] = set()
         self._transient_cmd_seq = 0
+        self._last_prune_ms = 0
         #: 6-digit pairing code -> in-memory pairing state (never persisted).
         self.pairings: dict[str, PairingSession] = {}
 
@@ -778,6 +1005,29 @@ class SessionManager:
         session.bed_name = row.get("bed_name") or default_bed_name(device_id)
         session.patient_note = row.get("patient_note") or ""
         session.created_at_ms = int(row.get("created_at_ms") or 0)
+        # Restore the identity/timeline facts persisted by a previous HELLO.
+        # Without boot_id a same-boot reconnect after a service restart looks
+        # like a first boot and would wipe active_events/captures.
+        session.boot_id = str(row.get("boot_id") or "") or None
+        session.fw = str(row.get("fw") or "") or None
+        try:
+            session.fs = max(1, int(row.get("fs") or 250))
+        except (TypeError, ValueError):
+            session.fs = 250
+        try:
+            session.n = max(1, int(row.get("n") or 50))
+        except (TypeError, ValueError):
+            session.n = 50
+        capabilities_raw = row.get("capabilities_json")
+        if capabilities_raw:
+            try:
+                parsed = json.loads(capabilities_raw)
+            except (TypeError, ValueError):
+                parsed = []
+            if isinstance(parsed, list):
+                session.capabilities = [
+                    str(item) for item in parsed if isinstance(item, str)
+                ]
         session.iotda_configured = iotda_configured(row)
         owner_id = row.get("owner_user_id")
         if owner_id is not None:
@@ -1082,6 +1332,104 @@ class SessionManager:
         if expected is None:
             return False
         return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+    # ------------------------------------------------------------------ #
+    # event waveform assembly
+    # ------------------------------------------------------------------ #
+    async def assemble_event_wave(
+        self,
+        device_id: str,
+        row: dict[str, Any],
+        *,
+        ring_blocks: Iterable[WaveBlock] = (),
+        force: bool = False,
+    ) -> bool:
+        """Build ``events.wave`` from persisted blocks plus the live ring.
+
+        This is the single source of truth for both historical and live event
+        waves.  It is safe to call repeatedly: the store only fills a NULL
+        wave, and the ±5 s window is clipped from whatever blocks exist.
+        """
+        kind = str(row.get("kind") or "")
+        source = str(row.get("source") or "")
+        if not force and kind not in WAVE_KINDS and source != "rule":
+            return False
+        event_id = int(row.get("id") or 0)
+        if event_id <= 0:
+            return False
+        # Do not trust ``row["has_wave"]`` here: callers may optimistically
+        # flip the active-event dict while a previous assembly is in flight,
+        # and that dict can be the same object as ``row``.  The BLOB is the
+        # only authoritative answer.
+        try:
+            if await asyncio.to_thread(self.store.get_event_wave, event_id) is not None:
+                return True
+        except Exception:  # pragma: no cover - retry via pending_wave_events
+            logger.exception("failed to read existing wave for %s", event_id)
+            return False
+        t_start_ms = int(row.get("t_start_ms") or 0)
+        if t_start_ms <= 0:
+            return False
+        fs = max(1, int(row.get("fs") or 250))
+        half_window_s = self.settings.wave_half_window_s
+        half_ms = int(round(half_window_s * 1000))
+        start_ms = t_start_ms - half_ms
+        end_ms = t_start_ms + half_ms
+        try:
+            blocks = await asyncio.to_thread(
+                self.store.list_ecg_blocks, device_id, start_ms, end_ms
+            )
+        except Exception:  # pragma: no cover - DB failure must not kill the stream
+            logger.exception("failed to load ECG blocks for %s", device_id)
+            return False
+        sources: list[tuple[int | float, int, Iterable[int]]] = [
+            (
+                int(block["wall_ms"]),
+                int(block["fs"]),
+                samples_from_blob(block["samples"]),
+            )
+            for block in blocks
+        ]
+        for block in ring_blocks:
+            sources.append((block.wall_ms, block.fs, block.samples))
+        now = self.now_ms()
+        wave, filled, total = build_wave(
+            sources,
+            t_start_ms,
+            half_window_s,
+            fs,
+            historical=t_start_ms + half_ms <= now,
+            now_ms=now,
+        )
+        if wave is None:
+            logger.debug(
+                "event %s wave incomplete: %d/%d samples", event_id, filled, total
+            )
+            return False
+        try:
+            wrote = await asyncio.to_thread(
+                self.store.update_event_wave, event_id, fs, wave
+            )
+            if not wrote:
+                # A concurrent assembly or the replay path may have won the race.
+                existing = await asyncio.to_thread(
+                    self.store.get_event_wave, event_id
+                )
+                wrote = existing is not None
+        except Exception:  # pragma: no cover - retry via pending_wave_events
+            logger.exception("failed to persist assembled wave for %s", event_id)
+            return False
+        return wrote
+
+    async def ensure_event_wave_by_id(self, device_id: str, event_id: int) -> bool:
+        """Replay-path helper: assemble a missing wave on demand."""
+        row = await asyncio.to_thread(self.store.get_event, int(event_id))
+        if row is None:
+            return False
+        session = self.sessions.get(device_id)
+        if session is not None:
+            return await session.ensure_event_wave(row)
+        return await self.assemble_event_wave(device_id, row)
 
     # ------------------------------------------------------------------ #
     # snapshots
@@ -1399,7 +1747,7 @@ class SessionManager:
     ) -> None:
         now = self.now_ms()
         session.add_clock_sample(now, frame.tick_ms)
-        wall_ms = session.wall_ms_for_tick(frame.tick_ms)
+        completion_wall_ms = session.wall_ms_for_tick(frame.tick_ms)
         samples = [int(value) for value in data.get("samples") or []]
         if not samples:
             return
@@ -1407,6 +1755,12 @@ class SessionManager:
         sample_count = int(data.get("sample_count") or len(samples))
         block_seq = int(data.get("block_seq") or 0)
         t0 = block_seq * (sample_count or len(samples)) / float(fs)
+        duration_ms = len(samples) * 1000.0 / fs
+        # Firmware stamps ECG_LIVE with the block's *completion* tick.  The
+        # waveform store/ring use the first sample's wall time so that a block
+        # ending at the event instant is positioned before, not after, the
+        # event marker.
+        sample_wall_ms = completion_wall_ms - int(round(duration_ms))
 
         hr = int(data.get("hr") or 0)
         rr_ms = int(data.get("rr_ms") or 0)
@@ -1429,9 +1783,29 @@ class SessionManager:
             ecg_flags & protocol.ECG_FLAG_MOTION
         ) or int(session.imu.get("motion_score") or 0) >= 60
         session.last_block_seq = block_seq
-        session.remember_hr(wall_ms, hr)
-        session.append_live_block(t0, fs, samples, wall_ms)
-        await session.feed_wave(wall_ms, fs, samples)
+        session.remember_hr(completion_wall_ms, hr)
+        try:
+            await asyncio.to_thread(
+                self.store.insert_ecg_blocks,
+                [
+                    {
+                        "device_id": session.device_id,
+                        "boot_id": session.boot_id or "",
+                        "batch_id": 0,
+                        "block_seq": block_seq,
+                        "wall_ms": sample_wall_ms,
+                        "fs": fs,
+                        "samples": samples_to_blob(samples),
+                        "source": "live",
+                        "created_at_ms": now,
+                    }
+                ],
+            )
+        except Exception:  # pragma: no cover - live streaming must survive DB hiccups
+            logger.exception("failed to persist live ECG block for %s", session.device_id)
+        session.append_live_block(t0, fs, samples, sample_wall_ms)
+        await session.feed_wave(sample_wall_ms, fs, samples, source="live")
+        await session.ensure_pending_waves()
 
         block_message = {
             "type": "ecg",
@@ -1461,7 +1835,7 @@ class SessionManager:
         }
         self.broadcaster.publish_ward(ward_message)
 
-        second = (wall_ms // 1000) * 1000
+        second = (completion_wall_ms // 1000) * 1000
         if session.last_live_vital_sec != second:
             session.last_live_vital_sec = second
             row = session.vitals_row(
@@ -1476,7 +1850,7 @@ class SessionManager:
                 await asyncio.to_thread(self.store.insert_vitals, [row])
             except Exception:  # pragma: no cover
                 logger.exception("failed to persist live vitals")
-            await self._evaluate_cloud_alarms(session, wall_ms, data)
+            await self._evaluate_cloud_alarms(session, completion_wall_ms, data)
         await session.evaluator.evaluate(now)
 
     # ------------------------------------------------------------------ #
@@ -1628,6 +2002,12 @@ class SessionManager:
             if existing.get("state") == "on" and existing.get("t_end_ms") is None:
                 session.active_events[int(existing["id"])] = existing
                 session.recompute_alarms()
+            if not existing.get("has_wave"):
+                # A retransmission is also a chance to repair a wave that was
+                # missed on the first delivery.
+                await session.start_capture(
+                    existing, int(existing.get("t_start_ms") or t_start)
+                )
             return
 
         hr_min, hr_max = session.hr_range(t_start)
@@ -1707,6 +2087,8 @@ class SessionManager:
         title: str,
         meta: dict[str, Any],
     ) -> None:
+        if t_start <= 0:
+            t_start = int(now)
         row = await asyncio.to_thread(self.store.get_event_by_uid, event_uid)
         if row is None:
             active = sorted(
@@ -1719,6 +2101,10 @@ class SessionManager:
             )
             row = active[-1] if active else None
         if row is None:
+            # An off-only event (the on event was lost or pruned from q_evt)
+            # has no known onset; use the off transition itself so the record
+            # is not stretched to the reconnect wall clock.
+            end_ms = int(t_start)
             try:
                 row = await asyncio.to_thread(
                     self.store.insert_event,
@@ -1731,7 +2117,7 @@ class SessionManager:
                         "state": "off",
                         "source": "edge",
                         "t_start_ms": int(t_start),
-                        "t_end_ms": int(now),
+                        "t_end_ms": end_ms,
                         "meta": meta,
                         "fs": session.fs,
                     },
@@ -1740,17 +2126,26 @@ class SessionManager:
                 logger.exception("failed to insert off event %s", event_uid)
                 return
         else:
+            event_start = int(row.get("t_start_ms") or t_start)
+            end_ms = max(event_start, int(t_start))
             await asyncio.to_thread(
                 self.store.update_event_fields,
                 int(row["id"]),
                 state="off",
-                t_end_ms=int(now),
+                t_end_ms=end_ms,
             )
             row = dict(row)
             row["state"] = "off"
-            row["t_end_ms"] = int(now)
+            row["t_end_ms"] = end_ms
         session.active_events.pop(int(row["id"]), None)
         session.recompute_alarms()
+        if kind in WAVE_KINDS and not row.get("has_wave"):
+            # For an on/off pair this centres on the onset; for an off-only
+            # row it centres on the off transition.  Historical mode reads
+            # the persisted blocks and will not write a partial wave.
+            await session.start_capture(
+                row, int(row.get("t_start_ms") or t_start)
+            )
         self._broadcast_event(session, "off", row)
         self._broadcast_telemetry(session)
 
@@ -1924,66 +2319,69 @@ class SessionManager:
         now = self.now_ms()
         session.add_clock_sample(now, frame.tick_ms)
         batch_id = int(data.get("batch_id") or 0)
-        # A retransmission keeps the same batch_id (PROTOCOL §4.3).  Acknowledge
-        # it again but do not double-count progress or duplicate rows.
-        if batch_id in session.seen_backfill_batches:
-            return batch_id
-        session.seen_backfill_batches.add(batch_id)
-        session.backfill_batch_order.append(batch_id)
-        while len(session.backfill_batch_order) > 8192:
-            session.seen_backfill_batches.discard(
-                session.backfill_batch_order.popleft()
-            )
-        samples = [int(value) for value in data.get("samples") or []]
+        duplicate = batch_id in session.seen_backfill_batches
+        samples = [int(value) & 0xFFFF for value in data.get("samples") or []]
         remain = max(0, int(data.get("remain_blocks") or 0))
         orig_wall = session.wall_ms_for_tick(int(data.get("orig_tick_ms") or 0))
         fs = max(1, int(session.fs or 250))
-        duration_ms = int(len(samples) * 1000 / fs) if samples else 0
+        total_samples = len(samples)
+        duration_ms = total_samples * 1000.0 / fs
+        first_seq = int(data.get("block_seq") or 0)
 
-        state = session.backfill
-        if not state.syncing:
-            state.reset()
-            state.syncing = True
-            state.started_ms = now
-            state.synced = 0
-            state.filled_from_ms = orig_wall
-        if not state.logged_start:
-            state.logged_start = True
-            try:
-                await asyncio.to_thread(
-                    self.store.insert_link_log,
-                    session.device_id,
-                    ts_ms=now,
-                    event="backfill_start",
-                    batch_id=batch_id,
-                    pending_blocks=state.synced + remain + 1,
-                    detail={"boot_id": session.boot_id, "first_wall_ms": orig_wall},
-                )
-            except Exception:  # pragma: no cover
-                logger.exception("failed to log backfill start")
-        state.synced += 1
-        state.pending = remain
-        state.total = state.synced + remain
-        state.last_batch_id = batch_id
-        state.sync_pct = (
-            round(state.synced * 100.0 / state.total, 1) if state.total else 100.0
-        )
-        if state.filled_from_ms is None or orig_wall < state.filled_from_ms:
-            state.filled_from_ms = orig_wall
-        end_wall = orig_wall + duration_ms
-        if state.filled_to_ms is None or end_wall > state.filled_to_ms:
-            state.filled_to_ms = end_wall
+        # BACKFILL carries the completion tick of its first block.  Split a
+        # multi-block frame back into its original blocks when the payload is
+        # an unambiguous multiple of HELLO n (firmware packs at most four
+        # 50-sample blocks).  Each row stores the *first sample* wall time.
+        per_block = max(1, int(session.n or 50))
+        if (
+            total_samples > per_block
+            and total_samples <= per_block * BACKFILL_MAX_BLOCKS
+            and total_samples % per_block == 0
+        ):
+            block_count = total_samples // per_block
+            block_duration_ms = per_block * 1000.0 / fs
+        else:
+            block_count = 1
+            block_duration_ms = duration_ms
+        first_wall = orig_wall - int(round(block_duration_ms))
+        end_wall = first_wall + int(round(duration_ms))
 
-        session.sdram["pending_blocks"] = remain
-        session.sdram["syncing"] = remain > 0
-        session.sdram["sync_pct"] = state.sync_pct if remain > 0 else 100.0
+        block_rows: list[dict[str, Any]] = []
+        for index in range(block_count if total_samples else 0):
+            if block_count == 1:
+                chunk = samples
+                wall_ms = first_wall
+            else:
+                chunk = samples[
+                    index * per_block : (index + 1) * per_block
+                ]
+                wall_ms = first_wall + int(round(index * block_duration_ms))
+            block_rows.append(
+                {
+                    "device_id": session.device_id,
+                    "boot_id": session.boot_id or "",
+                    "batch_id": batch_id,
+                    "block_seq": first_seq + index,
+                    "wall_ms": wall_ms,
+                    "fs": fs,
+                    "samples": samples_to_blob(chunk),
+                    "source": "backfill",
+                    "created_at_ms": now,
+                }
+            )
+
+        # Persist before acknowledging.  INSERT OR IGNORE makes retransmitted
+        # batches harmless; a database failure must propagate so the gateway
+        # withholds BACKFILL_ACK and the device retries.
+        if block_rows:
+            await asyncio.to_thread(self.store.insert_ecg_blocks, block_rows)
 
         hr = int(data.get("hr") or 0)
         rr_ms = int(data.get("rr_ms") or 0)
         sqi = int(data.get("sqi") or 0)
         rhythm_code = int(data.get("rhythm_code") or 0)
-        second = (orig_wall // 1000) * 1000
-        row = session.vitals_row(
+        second = (first_wall // 1000) * 1000
+        vitals = session.vitals_row(
             second,
             "backfill",
             hr=hr,
@@ -1991,52 +2389,128 @@ class SessionManager:
             sqi=sqi,
             rhythm_code=rhythm_code,
         )
-        try:
-            await asyncio.to_thread(self.store.insert_vitals, [row])
-        except Exception:  # pragma: no cover
-            logger.exception("failed to persist backfill vitals")
+        await asyncio.to_thread(self.store.insert_vitals, [vitals])
 
-        # Fill any event wave that overlaps this historical window.
+        if not duplicate:
+            session.seen_backfill_batches.add(batch_id)
+            session.backfill_batch_order.append(batch_id)
+            while len(session.backfill_batch_order) > 8192:
+                session.seen_backfill_batches.discard(
+                    session.backfill_batch_order.popleft()
+                )
+
+            state = session.backfill
+            if not state.syncing:
+                state.reset()
+                state.syncing = True
+                state.started_ms = now
+                state.synced = 0
+                state.filled_from_ms = first_wall
+            if not state.logged_start:
+                state.logged_start = True
+                try:
+                    await asyncio.to_thread(
+                        self.store.insert_link_log,
+                        session.device_id,
+                        ts_ms=now,
+                        event="backfill_start",
+                        batch_id=batch_id,
+                        pending_blocks=state.synced + remain + 1,
+                        detail={
+                            "boot_id": session.boot_id,
+                            "first_wall_ms": first_wall,
+                        },
+                    )
+                except Exception:  # pragma: no cover
+                    logger.exception("failed to log backfill start")
+            state.synced += 1
+            state.pending = remain
+            state.total = state.synced + remain
+            state.last_batch_id = batch_id
+            state.sync_pct = (
+                round(state.synced * 100.0 / state.total, 1)
+                if state.total
+                else 100.0
+            )
+            if state.filled_from_ms is None or first_wall < state.filled_from_ms:
+                state.filled_from_ms = first_wall
+            if state.filled_to_ms is None or end_wall > state.filled_to_ms:
+                state.filled_to_ms = end_wall
+
+            session.sdram["pending_blocks"] = remain
+            session.sdram["syncing"] = remain > 0
+            session.sdram["sync_pct"] = state.sync_pct if remain > 0 else 100.0
+
+        # Repair every event that overlaps this frame, even for a duplicate
+        # batch: the first delivery may have failed after the samples were
+        # decoded but before the wave was assembled.
+        await session.ensure_pending_waves()
+        half_ms = int(self.settings.wave_half_window_s * 1000)
         try:
             needing = await asyncio.to_thread(
                 self.store.list_events_needing_wave,
                 session.device_id,
-                orig_wall - int(self.settings.wave_half_window_s * 1000) - 1000,
-                end_wall + int(self.settings.wave_half_window_s * 1000) + 1000,
+                first_wall - half_ms - 1000,
+                end_wall + half_ms + 1000,
             )
         except Exception:  # pragma: no cover
             needing = []
         for event_row in needing:
-            event_id = int(event_row.get("id") or 0)
-            if event_id and event_id not in session.captures:
-                await session.start_capture(
-                    event_row,
-                    int(event_row.get("t_start_ms") or 0),
-                    force=event_row.get("source") == "rule",
-                )
-        await session.feed_wave(orig_wall, fs, samples)
+            await session.start_capture(
+                event_row,
+                int(event_row.get("t_start_ms") or 0),
+                force=event_row.get("source") == "rule",
+            )
+        await session.feed_wave(first_wall, fs, samples, source="backfill")
 
-        self._broadcast_backfill_progress(session, done=remain == 0)
-        if remain == 0:
+        if not duplicate:
+            self._broadcast_backfill_progress(session, done=remain == 0)
+        state = session.backfill
+        if remain == 0 and (
+            not duplicate or state.last_batch_id == batch_id
+        ):
             state.syncing = False
+            # Backfill is exhausted: make one final pass over every event in
+            # the range that this round could possibly cover.  Events outside
+            # the received range cannot be repaired by this round and stay
+            # pending rather than being filled with a fake flat line.
             try:
-                await asyncio.to_thread(
-                    self.store.insert_link_log,
+                missing = await asyncio.to_thread(
+                    self.store.list_events_needing_wave,
                     session.device_id,
-                    ts_ms=now,
-                    event="backfill_complete",
-                    batch_id=batch_id,
-                    blocks=state.synced,
-                    pending_blocks=0,
-                    detail={
-                        "boot_id": session.boot_id,
-                        "filled_from_ms": state.filled_from_ms,
-                        "filled_to_ms": state.filled_to_ms,
-                        "sync_pct": 100.0,
-                    },
+                    int(state.filled_from_ms or first_wall) - half_ms - 1000,
+                    int(state.filled_to_ms or end_wall) + half_ms + 1000,
+                    1000,
                 )
             except Exception:  # pragma: no cover
-                logger.exception("failed to log backfill completion")
+                missing = []
+            for event_row in missing:
+                await session.ensure_event_wave(
+                    event_row,
+                    force=event_row.get("source") == "rule",
+                )
+            await session.finalize_ready_captures(backfill_done=True)
+            await session.ensure_pending_waves()
+            if not state.logged_complete:
+                state.logged_complete = True
+                try:
+                    await asyncio.to_thread(
+                        self.store.insert_link_log,
+                        session.device_id,
+                        ts_ms=now,
+                        event="backfill_complete",
+                        batch_id=batch_id,
+                        blocks=state.synced,
+                        pending_blocks=0,
+                        detail={
+                            "boot_id": session.boot_id,
+                            "filled_from_ms": state.filled_from_ms,
+                            "filled_to_ms": state.filled_to_ms,
+                            "sync_pct": 100.0,
+                        },
+                    )
+                except Exception:  # pragma: no cover
+                    logger.exception("failed to log backfill completion")
             session.sdram["pending_blocks"] = 0
             session.sdram["sync_pct"] = 100.0
             session.sdram["syncing"] = False
@@ -2322,6 +2796,8 @@ class SessionManager:
             with contextlib.suppress(Exception):
                 await session.finalize_ready_captures()
             with contextlib.suppress(Exception):
+                await session.ensure_pending_waves()
+            with contextlib.suppress(Exception):
                 await session.evaluator.evaluate(now)
             if (
                 session.online
@@ -2352,6 +2828,34 @@ class SessionManager:
                             session.device_id,
                             now,
                         )
+        prune_interval_ms = int(self.settings.wave_prune_interval_s * 1000)
+        if now - self._last_prune_ms >= prune_interval_ms:
+            self._last_prune_ms = now
+            try:
+                has_pending = any(
+                    session.pending_wave_events
+                    for session in self.sessions.values()
+                )
+                if not has_pending:
+                    # Keep live blocks for offline devices: they are the only
+                    # copy of the left half of a disconnect-seam event until
+                    # the device reconnects and assembles its waves.
+                    for session in self.sessions.values():
+                        if not session.online:
+                            continue
+                        await asyncio.to_thread(
+                            self.store.prune_ecg_blocks,
+                            now - int(self.settings.wave_live_retention_s * 1000),
+                            source="live",
+                            device_id=session.device_id,
+                        )
+                await asyncio.to_thread(
+                    self.store.prune_ecg_blocks,
+                    now - int(self.settings.wave_block_retention_s * 1000),
+                    source="backfill",
+                )
+            except Exception:  # pragma: no cover - retention must not stop heartbeats
+                logger.exception("failed to prune ECG blocks")
         self.broadcaster.publish_ward(
             {"type": "ward_telemetry", "devices": self.snapshots()}
         )

@@ -120,6 +120,12 @@ class Settings:
     pair_timeout_s: float = 10.0
     wave_half_window_s: float = 5.0
     wave_finalize_grace_ms: int = 800
+    #: Live blocks are kept briefly so events straddling the disconnect seam
+    #: can still see their pre-outage half; backfill blocks are retained long
+    #: enough to repair late events (defaults: 15 min / 72 h).
+    wave_live_retention_s: float = 15 * 60.0
+    wave_block_retention_s: float = 72 * 3600.0
+    wave_prune_interval_s: float = 60.0
     heartbeat_interval_s: float = 1.0
     touch_interval_s: float = 10.0
     cors_origins: list[str] = field(default_factory=lambda: ["*"])
@@ -183,6 +189,13 @@ class Settings:
             pair_timeout_s=get_float("ECG_PAIR_TIMEOUT_S", 10.0),
             wave_half_window_s=get_float("ECG_WAVE_HALF_WINDOW_S", 5.0),
             wave_finalize_grace_ms=get_int("ECG_WAVE_FINALIZE_GRACE_MS", 800),
+            wave_live_retention_s=get_float(
+                "ECG_WAVE_LIVE_RETENTION_S", 15 * 60.0
+            ),
+            wave_block_retention_s=get_float(
+                "ECG_WAVE_BLOCK_RETENTION_S", 72 * 3600.0
+            ),
+            wave_prune_interval_s=get_float("ECG_WAVE_PRUNE_INTERVAL_S", 60.0),
             heartbeat_interval_s=get_float("ECG_HEARTBEAT_INTERVAL_S", 1.0),
             touch_interval_s=get_float("ECG_TOUCH_INTERVAL_S", 10.0),
             cors_origins=origins or ["*"],

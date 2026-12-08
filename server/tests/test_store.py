@@ -168,6 +168,67 @@ def test_events_needing_wave_detection(db: Store):
     assert db.list_events_needing_wave("ecg-01", 5_000, 15_000) == []
 
 
+def test_ecg_blocks_are_idempotent_and_prunable(db: Store):
+    base = 1_700_000_000_000
+    row = {
+        "device_id": "ecg-01",
+        "boot_id": "boot-a",
+        "batch_id": 1,
+        "block_seq": 10,
+        "wall_ms": base,
+        "fs": 250,
+        "samples": struct.pack("<2H", 1, 2),
+        "source": "live",
+        "created_at_ms": 1_000,
+    }
+    db.insert_ecg_blocks([row, dict(row)])
+    assert db.count_ecg_blocks("ecg-01") == 1
+
+    # A block starting before the requested window is still returned: the
+    # assembler needs it for the leading edge.
+    blocks = db.list_ecg_blocks("ecg-01", base + 500, base + 2_000)
+    assert [block["block_seq"] for block in blocks] == [10]
+    assert blocks[0]["samples"] == struct.pack("<2H", 1, 2)
+
+    backfill = {
+        **row,
+        "boot_id": "boot-a",
+        "batch_id": 2,
+        "block_seq": 11,
+        "wall_ms": base + 200,
+        "source": "backfill",
+        "created_at_ms": 2_000,
+    }
+    db.insert_ecg_blocks([backfill])
+    db.prune_ecg_blocks(1_500, source="live")
+    assert db.count_ecg_blocks("ecg-01") == 1
+    assert db.list_ecg_blocks("ecg-01", base, base + 1_000)[0]["source"] == "backfill"
+    db.prune_ecg_blocks(3_000)
+    assert db.count_ecg_blocks("ecg-01") == 0
+
+
+def test_update_event_wave_never_overwrites_complete(db: Store):
+    db.ensure_device("ecg-01", "01床", default_config())
+    event = db.insert_event(
+        _event(
+            event_uid="boot-wave-0001",
+            kind="fall",
+            severity="critical",
+            t_start_ms=10_000,
+            meta={},
+            acc_fs=None,
+            acc_mag_g=None,
+        )
+    )
+    first = struct.pack("<2H", 1, 2)
+    second = struct.pack("<2H", 3, 4)
+    assert db.update_event_wave(event["id"], 250, first) is True
+    assert db.update_event_wave(event["id"], 250, second) is False
+    assert db.get_event_wave(event["id"]) == first
+    assert db.update_event_wave(event["id"], 250, second, overwrite=True) is True
+    assert db.get_event_wave(event["id"]) == second
+
+
 def test_command_audit_roundtrip(db: Store):
     db.ensure_device("ecg-01", "01床", default_config())
     row = db.create_cmd(

@@ -189,6 +189,27 @@ class Store:
                 except Exception:
                     pass
 
+    def _execute_rowcount(self, sql: str, params: Iterable[Any] = ()) -> int:
+        """Execute a statement and return the number of affected rows."""
+        with self._lock:
+            self._ensure_alive()
+            cursor = self._conn.cursor()
+            try:
+                cursor.execute(self._adapt(sql), tuple(params))
+                count = int(getattr(cursor, "rowcount", 0) or 0)
+                if self.dialect == "sqlite":
+                    self._conn.commit()
+                return count
+            except Exception:
+                if self.dialect == "sqlite":
+                    self._conn.rollback()
+                raise
+            finally:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+
     def _query(self, sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
         with self._lock:
             self._ensure_alive()
@@ -301,6 +322,23 @@ class Store:
                 ack_note VARCHAR(512),
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
+            ){self._suffix}
+            """
+        )
+        self._execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS ecg_blocks (
+                id {self._pk},
+                device_id VARCHAR(64) NOT NULL,
+                boot_id VARCHAR(64) NOT NULL DEFAULT '',
+                batch_id BIGINT NOT NULL DEFAULT 0,
+                block_seq BIGINT NOT NULL,
+                wall_ms BIGINT NOT NULL,
+                fs INTEGER NOT NULL,
+                samples BLOB NOT NULL,
+                source VARCHAR(16) NOT NULL DEFAULT 'live',
+                created_at_ms BIGINT NOT NULL DEFAULT 0,
+                UNIQUE (device_id, boot_id, block_seq)
             ){self._suffix}
             """
         )
@@ -445,6 +483,8 @@ class Store:
             ("idx_vitals_device_t", "vitals_ts", "device_id, t_ms"),
             ("idx_events_device_t", "events", "device_id, t_start_ms"),
             ("idx_events_active", "events", "device_id, state, t_end_ms"),
+            ("idx_ecg_blocks_device_wall", "ecg_blocks", "device_id, wall_ms"),
+            ("idx_ecg_blocks_prune", "ecg_blocks", "source, created_at_ms"),
             ("idx_cmd_device", "cmd_logs", "device_id, cmd_id"),
             ("idx_link_device", "link_logs", "device_id, ts_ms"),
             ("idx_devices_owner", "devices", "owner_user_id"),
@@ -741,6 +781,114 @@ class Store:
         return rows
 
     # ------------------------------------------------------------------ #
+    # ECG waveform blocks
+    # ------------------------------------------------------------------ #
+    def insert_ecg_blocks(self, rows: Iterable[dict[str, Any]]) -> int:
+        """Persist decoded ECG blocks idempotently.
+
+        ``samples`` is the uint16 little-endian payload stored as a BLOB.
+        ``(device_id, boot_id, block_seq)`` is the idempotency key: a
+        retransmitted BACKFILL frame or a duplicate live block is ignored
+        rather than appended twice.
+        """
+        now = _now_ms()
+        values = []
+        for row in rows:
+            samples = row.get("samples") or b""
+            if isinstance(samples, memoryview):
+                samples = samples.tobytes()
+            elif isinstance(samples, bytearray):
+                samples = bytes(samples)
+            if not isinstance(samples, bytes):
+                raise TypeError("ecg block samples must be bytes")
+            if len(samples) % 2:
+                raise ValueError("ecg block samples must contain uint16 values")
+            values.append(
+                (
+                    str(row.get("device_id") or ""),
+                    str(row.get("boot_id") or ""),
+                    int(row.get("batch_id") or 0),
+                    int(row.get("block_seq") or 0),
+                    int(row.get("wall_ms") or 0),
+                    int(row.get("fs") or 250),
+                    samples,
+                    str(row.get("source") or "backfill"),
+                    int(row.get("created_at_ms") or now),
+                )
+            )
+        if not values:
+            return 0
+        sql = (
+            f"{self._ignore} INTO ecg_blocks "
+            "(device_id, boot_id, batch_id, block_seq, wall_ms, fs, "
+            "samples, source, created_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        self._executemany(sql, values)
+        return len(values)
+
+    def list_ecg_blocks(
+        self, device_id: str, start_ms: int, end_ms: int
+    ) -> list[dict[str, Any]]:
+        """Return blocks that can contribute samples to ``[start_ms, end_ms]``.
+
+        A block is anchored at its first sample; one block may start before
+        ``start_ms`` but still overlap the requested window.  ``LOOKBACK_MS``
+        is deliberately larger than the longest supported frame (four
+        200 ms blocks at 250 Hz) so the assembler never loses an edge.
+        """
+        lookback_ms = 5_000
+        rows = self._query(
+            """
+            SELECT device_id, boot_id, batch_id, block_seq, wall_ms, fs,
+                   samples, source, created_at_ms
+            FROM ecg_blocks
+            WHERE device_id = ? AND wall_ms >= ? AND wall_ms <= ?
+            ORDER BY wall_ms ASC, id ASC
+            """,
+            (device_id, int(start_ms) - lookback_ms, int(end_ms)),
+        )
+        for row in rows:
+            samples = row.get("samples")
+            if isinstance(samples, memoryview):
+                samples = samples.tobytes()
+            elif isinstance(samples, bytearray):
+                samples = bytes(samples)
+            row["samples"] = bytes(samples or b"")
+        return rows
+
+    def prune_ecg_blocks(
+        self,
+        before_ms: int,
+        *,
+        source: str | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        """Drop blocks received before ``before_ms`` (retention policy)."""
+        clauses = ["created_at_ms < ?"]
+        params: list[Any] = [int(before_ms)]
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(str(source))
+        if device_id is not None:
+            clauses.append("device_id = ?")
+            params.append(str(device_id))
+        self._execute(
+            f"DELETE FROM ecg_blocks WHERE {' AND '.join(clauses)}", params
+        )
+
+    def count_ecg_blocks(self, device_id: str | None = None) -> int:
+        """Small diagnostic helper used by tests and the store health views."""
+        if device_id is None:
+            row = self._query_one("SELECT COUNT(*) AS n FROM ecg_blocks")
+        else:
+            row = self._query_one(
+                "SELECT COUNT(*) AS n FROM ecg_blocks WHERE device_id = ?",
+                (device_id,),
+            )
+        return int((row or {}).get("n") or 0)
+
+    # ------------------------------------------------------------------ #
     # events
     # ------------------------------------------------------------------ #
     def insert_event(self, fields: dict[str, Any]) -> dict[str, Any]:
@@ -832,8 +980,28 @@ class Store:
         params = list(updates.values()) + [int(event_id)]
         self._execute(f"UPDATE events SET {assignments} WHERE id = ?", params)
 
-    def update_event_wave(self, event_id: int, fs: int, wave: bytes) -> None:
-        self.update_event_fields(event_id, fs=int(fs), wave=wave)
+    def update_event_wave(
+        self, event_id: int, fs: int, wave: bytes, *, overwrite: bool = False
+    ) -> bool:
+        """Persist an event waveform.
+
+        By default an existing waveform is never replaced: callers only write
+        a wave once it has passed the coverage threshold, so a later partial
+        or retransmitted copy must not clobber it.  ``overwrite=True`` exists
+        for explicit repair tooling.
+        """
+        sql = (
+            "UPDATE events SET fs = ?, wave = ?, updated_at_ms = ? "
+            "WHERE id = ?"
+        )
+        if not overwrite:
+            sql += " AND wave IS NULL"
+        return (
+            self._execute_rowcount(
+                sql, (int(fs), bytes(wave), _now_ms(), int(event_id))
+            )
+            > 0
+        )
 
     def close_event(self, event_id: int, t_end_ms: int, state: str = "off") -> None:
         self.update_event_fields(event_id, t_end_ms=int(t_end_ms), state=state)
@@ -902,18 +1070,40 @@ class Store:
         return self._query(sql, params)
 
     def list_events_needing_wave(
-        self, device_id: str, from_ms: int, to_ms: int
+        self,
+        device_id: str,
+        from_ms: int | None = None,
+        to_ms: int | None = None,
+        limit: int | None = None,
     ) -> list[dict[str, Any]]:
+        """Events that still have no waveform, optionally time-bounded.
+
+        ``WAVE_KINDS`` covers the built-in event kinds; ``source='rule'`` is
+        included because rule events deliberately force a capture even when
+        their kind is not one of the built-ins.
+        """
         kinds = sorted(WAVE_KINDS)
         placeholders = ", ".join("?" for _ in kinds)
+        clauses = [
+            "device_id = ?",
+            "wave IS NULL",
+            f"(kind IN ({placeholders}) OR source = 'rule')",
+        ]
+        params: list[Any] = [device_id, *kinds]
+        if from_ms is not None:
+            clauses.append("t_start_ms >= ?")
+            params.append(int(from_ms))
+        if to_ms is not None:
+            clauses.append("t_start_ms <= ?")
+            params.append(int(to_ms))
         sql = (
             f"SELECT {EVENT_COLUMNS} FROM events "
-            f"WHERE device_id = ? AND wave IS NULL "
-            f"AND (kind IN ({placeholders}) OR source = 'rule') "
-            "AND t_start_ms >= ? AND t_start_ms <= ? "
+            f"WHERE {' AND '.join(clauses)} "
             "ORDER BY t_start_ms ASC"
         )
-        params: list[Any] = [device_id, *kinds, int(from_ms), int(to_ms)]
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(max(1, int(limit)))
         return self._query(sql, params)
 
     # ------------------------------------------------------------------ #

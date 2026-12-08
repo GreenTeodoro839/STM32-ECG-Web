@@ -9,6 +9,7 @@ from httpx import ASGITransport, AsyncClient
 
 from app import protocol
 from app.api import create_app
+from app.session import SessionManager
 from tests.support import FakeClock, TcpDevice, build_settings, queue_message, wait_until
 
 
@@ -77,6 +78,41 @@ async def connect_device(gateway, **hello_kwargs) -> TcpDevice:
     hello_kwargs.setdefault("tick_ms", 1000)
     await dev.hello(**hello_kwargs)
     return dev
+
+
+async def send_backfill(
+    dev: TcpDevice,
+    *,
+    batch_id: int,
+    block_seq: int,
+    orig_tick_ms: int,
+    remain_blocks: int,
+    samples: list[int],
+    tick_ms: int | None = None,
+    hr: int = 70,
+    fs: int = 250,
+) -> None:
+    payload = protocol.encode_ecg_backfill(
+        batch_id=batch_id,
+        block_seq=block_seq,
+        orig_tick_ms=orig_tick_ms,
+        remain_blocks=remain_blocks,
+        hr=hr,
+        rhythm_code=1,
+        sqi=95,
+        ecg_flags=0x04,
+        rr_ms=800,
+        beat_count=1,
+        samples=samples,
+    )
+    await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick_ms)
+    ack = await dev.recv_type(protocol.BACKFILL_ACK)
+    assert ack.json == {"batch_id": batch_id, "ok": True}
+
+
+def _off_event_row(store, event_uid: str):
+    row = store.get_event_by_uid(event_uid)
+    return row if row is not None and row.get("state") == "off" else None
 
 
 async def wait_cmd_update(queue, cmd_id: int, status: str, timeout: float = 4.0) -> dict:
@@ -983,6 +1019,502 @@ async def test_backfill_fills_missing_event_wave(gateway, manager, store):
         samples = struct.unpack(f"<{len(wave) // 2}H", wave)
         assert len(samples) == 2500
         assert samples.count(3000) > 2000
+    finally:
+        await dev.close()
+
+
+# ---------------------------------------------------------------------------
+# Historical / seam / late-event waveform assembly (scheme A regressions)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["tachy", "brady", "sos"])
+async def test_historical_outage_event_wave_is_complete(
+    gateway, manager, store, kind
+):
+    """EVENT first, then a reconnecting ECG_LIVE, then BACKFILL frames."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    boot_id = f"boot-hist-{kind}"
+    dev = await connect_device(gateway, boot_id=boot_id, tick_ms=tick)
+    try:
+        event_tick = tick - 600_000  # the alarm happened 10 minutes ago
+        await send_event(
+            dev,
+            event_tick,
+            kind=kind,
+            uid=f"{boot_id}-0001",
+            severity="critical" if kind == "sos" else "high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind=kind, limit=1),
+            message="historical event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        assert stored[0]["t_start_ms"] == event_tick + (clock.now - tick)
+
+        # A live frame after the reconnect advances the wall clock / live
+        # progress in the old implementation and used to kill the capture.
+        clock.advance(200)
+        await send_live(dev, tick + 200, 5000, hr=80)
+
+        for index in range(10):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            await send_backfill(
+                dev,
+                batch_id=1000 + index,
+                block_seq=100 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3000 + index] * 250,
+                tick_ms=tick,
+            )
+
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="historical event wave was not assembled",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert len(values) == 2500
+        assert all(value != 2048 for value in values)
+    finally:
+        await dev.close()
+
+
+async def test_event_wave_crosses_live_backfill_seam(gateway, manager, store):
+    """Half the ±5 s window is pre-outage live, half is BACKFILL."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 10_000
+    dev1 = await connect_device(gateway, boot_id="boot-seam", tick_ms=tick)
+    event_tick = 15_000
+    try:
+        for index in range(25):
+            clock.advance(200)
+            await send_live(
+                dev1,
+                10_200 + index * 200,
+                index,
+                samples=[1000] * 50,
+            )
+        await wait_until(
+            lambda: store.count_ecg_blocks("ecg-01") == 25,
+            message="pre-outage live blocks were not persisted",
+        )
+    finally:
+        await dev1.close()
+
+    # The device is offline for ten minutes; the same boot id reconnects and
+    # only then delivers the queued EVENT.  Its left half is pre-outage live
+    # data, its right half arrives as BACKFILL.
+    clock.advance(600_000)
+    dev2 = await connect_device(
+        gateway, boot_id="boot-seam", tick_ms=event_tick + 600_000
+    )
+    try:
+        await send_event(
+            dev2,
+            event_tick,
+            kind="tachy",
+            uid="boot-seam-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="seam event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        assert stored[0]["t_start_ms"] == event_tick + (clock.now - (event_tick + 600_000))
+        for index in range(5):
+            first_sample_tick = event_tick + index * 1000
+            await send_backfill(
+                dev2,
+                batch_id=2000 + index,
+                block_seq=100 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=4 - index,
+                samples=[3000] * 250,
+                tick_ms=event_tick + 600_000,
+            )
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="seam event wave was not assembled",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert len(values) == 2500
+        assert values[:1250] == [1000] * 1250
+        assert values[1250:] == [3000] * 1250
+    finally:
+        await dev2.close()
+
+
+async def test_short_outage_residual_ring_does_not_write_partial(
+    gateway, manager, store
+):
+    """One stale ring block must not freeze a 2048-filled wave."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-short", tick_ms=tick)
+    try:
+        event_tick = tick - 6000
+        await send_live(dev, tick - 6000, 0, samples=[1111] * 50)
+        await send_event(
+            dev,
+            event_tick,
+            kind="brady",
+            uid="boot-short-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="brady", limit=1),
+            message="short-outage event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+
+        # This live frame advances last_sample_wall_ms in the old code.
+        clock.advance(200)
+        await send_live(dev, tick + 200, 1, samples=[2222] * 50)
+        await asyncio.sleep(0.15)
+        assert store.get_event_wave(event_id) is None
+
+        for index in range(10):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            await send_backfill(
+                dev,
+                batch_id=3000 + index,
+                block_seq=200 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3000] * 250,
+                tick_ms=tick,
+            )
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="short-outage event wave was not repaired",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert len(values) == 2500
+        assert values.count(3000) > 2400
+        assert values.count(2048) < 100
+    finally:
+        await dev.close()
+
+
+async def test_event_arriving_after_all_backfill_is_assembled(
+    gateway, manager, store
+):
+    """EVENT can be later than every BACKFILL frame; history is in the DB."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-late-event", tick_ms=tick)
+    try:
+        event_tick = tick - 600_000
+        for index in range(10):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            await send_backfill(
+                dev,
+                batch_id=4000 + index,
+                block_seq=300 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3100] * 250,
+                tick_ms=tick,
+            )
+        await send_event(
+            dev,
+            event_tick,
+            kind="tachy",
+            uid="boot-late-event-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="late event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="late event wave was not assembled from ecg_blocks",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert len(values) == 2500
+        assert values == [3100] * 2500
+    finally:
+        await dev.close()
+
+
+async def test_duplicate_backfill_batch_is_idempotent(
+    gateway, manager, store
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-dup", tick_ms=tick)
+    try:
+        event_tick = tick - 600_000
+        await send_event(
+            dev,
+            event_tick,
+            kind="sos",
+            uid="boot-dup-0001",
+            severity="critical",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="sos", limit=1),
+            message="duplicate-batch event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        for index in range(10):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            args = dict(
+                batch_id=5000 + index,
+                block_seq=400 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3200] * 250,
+                tick_ms=tick,
+            )
+            await send_backfill(dev, **args)
+            if index == 0:
+                await send_backfill(dev, **args)
+        session = manager.get("ecg-01")
+        assert session.backfill.synced == 10
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="duplicate batch blocked wave assembly",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert values == [3200] * 2500
+        assert store.count_ecg_blocks("ecg-01") == 10
+    finally:
+        await dev.close()
+
+
+async def test_off_event_uses_historical_transition_time(
+    gateway, manager, store
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-off", tick_ms=tick)
+    try:
+        on_tick = tick - 600_000
+        off_tick = on_tick + 120_000
+        uid = "boot-off-0001"
+        await send_event(
+            dev, on_tick, kind="tachy", uid=uid, severity="high"
+        )
+        await wait_until(
+            lambda: store.get_event_by_uid(uid),
+            message="on event was not stored",
+        )
+        await send_event(
+            dev,
+            off_tick,
+            kind="tachy",
+            uid=uid,
+            state="off",
+            severity="high",
+        )
+        row = await wait_until(
+            lambda: _off_event_row(store, uid),
+            message="off event did not close the alarm",
+        )
+        expected_end = off_tick + (clock.now - tick)
+        assert row["t_end_ms"] == expected_end
+        assert row["t_end_ms"] != manager.now_ms()
+    finally:
+        await dev.close()
+
+
+async def test_server_restart_keeps_active_event_and_repairs_wave(
+    app_env, gateway, manager, store
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    boot_id = "boot-restart"
+    dev1 = await connect_device(gateway, boot_id=boot_id, tick_ms=tick)
+    event_tick = tick - 600_000
+    try:
+        await send_event(
+            dev1,
+            event_tick,
+            kind="tachy",
+            uid="boot-restart-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="restart event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        # First half of the window is persisted before the restart.
+        for index in range(5):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            await send_backfill(
+                dev1,
+                batch_id=6000 + index,
+                block_seq=500 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3300] * 250,
+                tick_ms=tick,
+            )
+    finally:
+        await dev1.close()
+
+    clock.advance(600_000)
+    settings = manager.settings
+    restarted = SessionManager(settings, store)
+    restarted.set_clock(clock)
+    await restarted.initialize()
+    app_env.state.manager = restarted
+    gateway.manager = restarted
+    assert store.get_device("ecg-01")["boot_id"] == boot_id
+    assert event_id in restarted.get("ecg-01").active_events
+
+    dev2 = await connect_device(
+        gateway, boot_id=boot_id, tick_ms=tick + 600_000
+    )
+    try:
+        for index in range(5, 10):
+            first_sample_tick = event_tick - 5000 + index * 1000
+            await send_backfill(
+                dev2,
+                batch_id=6000 + index,
+                block_seq=500 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3300] * 250,
+                tick_ms=tick + 600_000,
+            )
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="wave was not repaired after server restart",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert values == [3300] * 2500
+        assert event_id in restarted.get("ecg-01").active_events
+    finally:
+        await dev2.close()
+
+
+async def test_backfill_multi_block_frame_is_split(gateway, manager, store):
+    """A 4×50-sample frame must become four first-sample-anchored rows."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-split", tick_ms=tick)
+    try:
+        orig_tick = tick - 600_000
+        await send_backfill(
+            dev,
+            batch_id=8000,
+            block_seq=900,
+            orig_tick_ms=orig_tick,
+            remain_blocks=0,
+            samples=[3000] * 200,
+            tick_ms=tick,
+        )
+        rows = store.list_ecg_blocks(
+            "ecg-01", 0, manager.now_ms() + 10**9
+        )
+        assert [row["block_seq"] for row in rows] == [900, 901, 902, 903]
+        assert [len(row["samples"]) // 2 for row in rows] == [50] * 4
+        walls = [row["wall_ms"] for row in rows]
+        assert walls[1] - walls[0] == 200
+        assert walls[2] - walls[1] == 200
+        assert walls[3] - walls[2] == 200
+    finally:
+        await dev.close()
+
+
+async def test_off_only_event_gets_historical_wave(gateway, manager, store):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-off-only", tick_ms=tick)
+    try:
+        off_tick = tick - 600_000
+        uid = "boot-off-only-0001"
+        await send_event(
+            dev,
+            off_tick,
+            kind="tachy",
+            uid=uid,
+            state="off",
+            severity="high",
+        )
+        row = await wait_until(
+            lambda: store.get_event_by_uid(uid),
+            message="off-only event was not stored",
+        )
+        expected = off_tick + (clock.now - tick)
+        assert row["t_start_ms"] == expected
+        assert row["t_end_ms"] == expected
+        event_id = int(row["id"])
+
+        for index in range(10):
+            first_sample_tick = off_tick - 5000 + index * 1000
+            await send_backfill(
+                dev,
+                batch_id=9000 + index,
+                block_seq=1000 + index,
+                orig_tick_ms=first_sample_tick + 1000,
+                remain_blocks=9 - index,
+                samples=[3400] * 250,
+                tick_ms=tick,
+            )
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="off-only event wave was not assembled",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert values == [3400] * 2500
+    finally:
+        await dev.close()
+
+
+async def test_backfill_ack_is_withheld_when_persistence_fails(
+    gateway, manager, store, monkeypatch
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-ack", tick_ms=tick)
+    try:
+        event_tick = tick - 600_000
+        payload = protocol.encode_ecg_backfill(
+            batch_id=9500,
+            block_seq=1500,
+            orig_tick_ms=event_tick,
+            remain_blocks=0,
+            hr=70,
+            rhythm_code=1,
+            sqi=95,
+            ecg_flags=0x04,
+            rr_ms=800,
+            beat_count=1,
+            samples=[3000] * 250,
+        )
+        original = store.insert_ecg_blocks
+
+        def fail_insert(rows):
+            raise RuntimeError("simulated database failure")
+
+        monkeypatch.setattr(store, "insert_ecg_blocks", fail_insert)
+        await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick)
+        with pytest.raises(asyncio.TimeoutError):
+            await dev.recv_type(protocol.BACKFILL_ACK, timeout=0.5)
+        assert 9500 not in manager.get("ecg-01").seen_backfill_batches
+
+        monkeypatch.setattr(store, "insert_ecg_blocks", original)
+        await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick)
+        ack = await dev.recv_type(protocol.BACKFILL_ACK)
+        assert ack.json == {"batch_id": 9500, "ok": True}
+        assert store.count_ecg_blocks("ecg-01") == 1
     finally:
         await dev.close()
 

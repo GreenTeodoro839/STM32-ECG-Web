@@ -333,6 +333,8 @@ class GatewayServer:
                 try:
                     data = protocol.decode_ecg_backfill(frame.payload)
                     batch_id = int(data.get("batch_id") or 0)
+                    # handle_backfill commits ecg_blocks + vitals before
+                    # returning; only then may the device release SDRAM.
                     await self.manager.handle_backfill(session, data, frame)
                     await conn.send_json(
                         protocol.BACKFILL_ACK, {"batch_id": batch_id, "ok": True}

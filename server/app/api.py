@@ -1112,6 +1112,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = store.get_event(int(event_id))
         if row is None or row.get("device_id") != share.get("device_id"):
             raise HTTPException(status_code=404, detail="事件不存在")
+        await manager.ensure_event_wave_by_id(str(row["device_id"]), int(event_id))
+        row = store.get_event(int(event_id)) or row
         return _replay_payload(store, manager, row)
 
     # -- alarm presets / rules ----------------------------------------- #
@@ -1373,7 +1375,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(status_code=404, detail="事件不存在")
         ensure_device_role(store, user, str(row.get("device_id")), "viewer")
-        return _replay_payload(store, _manager(request), row)
+        manager = _manager(request)
+        await manager.ensure_event_wave_by_id(str(row["device_id"]), int(event_id))
+        refreshed = await asyncio.to_thread(store.get_event, int(event_id))
+        return _replay_payload(store, manager, refreshed or row)
 
     @app.post("/api/events/{event_id}/ack")
     async def ack_event(

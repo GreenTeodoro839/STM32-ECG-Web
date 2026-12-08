@@ -292,6 +292,52 @@ async def test_vitals_events_replay_and_ack(client, auth_headers, store):
     assert ack_body["cmd"] is None  # not an SOS
 
 
+async def test_replay_assembles_missing_wave_on_demand(client, store, manager, auth_headers):
+    """GET replay must be able to build a wave from persisted ecg_blocks."""
+    t_start = manager.now_ms() - 60_000
+    event = store.insert_event(
+        {
+            "event_uid": "replay-on-demand",
+            "device_id": "ecg-01",
+            "kind": "tachy",
+            "severity": "high",
+            "title": "心动过速",
+            "state": "off",
+            "source": "edge",
+            "t_start_ms": t_start,
+            "t_end_ms": t_start + 5_000,
+            "fs": 250,
+        }
+    )
+    start = t_start - 5_000
+    rows = []
+    for index in range(10):
+        rows.append(
+            {
+                "device_id": "ecg-01",
+                "boot_id": "boot-replay",
+                "batch_id": 7000 + index,
+                "block_seq": 700 + index,
+                "wall_ms": start + index * 1_000,
+                "fs": 250,
+                "samples": struct.pack("<250H", *([3200] * 250)),
+                "source": "backfill",
+                "created_at_ms": manager.now_ms(),
+            }
+        )
+    store.insert_ecg_blocks(rows)
+    assert store.get_event_wave(event["id"]) is None
+
+    response = await client.get(
+        f"/api/events/{event['id']}/replay", headers=auth_headers
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["samples"]) == 2500
+    assert body["samples"] == [3200] * 2500
+    assert store.get_event_wave(event["id"]) is not None
+
+
 async def test_events_time_filters_and_state(client, store, auth_headers):
     base = 1_700_000_000_000
     store.insert_event(

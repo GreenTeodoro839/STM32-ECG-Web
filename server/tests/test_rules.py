@@ -213,7 +213,19 @@ async def test_rule_event_captures_ten_second_wave(empty_client, empty_app):
     dev = await _connect(empty_app, device_id, token)
     try:
         await _telemetry(dev, motion=5, session=manager.get(device_id))
-        await _live(dev, 0, 110, 1200)
+        # A 10 s event replay needs 5 s of history before the trigger.  Send
+        # non-alarming blocks first so the rule fires on the intended block.
+        seq = 0
+        tick = 1200
+        for _ in range(25):
+            clock.advance(200)
+            tick += 200
+            await _live(dev, seq, 70, tick)
+            seq += 1
+        clock.advance(200)
+        tick += 200
+        await _live(dev, seq, 110, tick)
+        seq += 1
         row = await wait_until(
             lambda: (_rule_events(store, manager, device_id, 10) or [None])[0],
             message="rule event was not created",
@@ -224,20 +236,18 @@ async def test_rule_event_captures_ten_second_wave(empty_client, empty_app):
             lambda: event_id in session.captures,
             message="rule event did not start a 10 s wave capture",
         )
-        seq = 1
-        tick = 1400
         for _ in range(28):
             clock.advance(200)
+            tick += 200
+            current = seq
             await dev.send(
                 protocol.ECG_LIVE, _live_payload(seq, 110), tick_ms=tick
             )
-            current = seq
             await wait_until(
                 lambda: session.last_block_seq == current,
                 message="live frame was not processed",
             )
             seq += 1
-            tick += 200
         await wait_until(
             lambda: store.get_event(event_id)["has_wave"],
             message="rule event wave was never persisted",
