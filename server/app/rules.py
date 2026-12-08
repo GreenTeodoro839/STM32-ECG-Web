@@ -470,14 +470,16 @@ class RuleEvaluator:
             and self.states.get(int(rule["id"]), {}).get("active")
         ]
         now_context = build_metric_context(self.session, now_ms)
-        now_context["offline_s"] = 0.0
         for rule in active:
             state = self.states[int(rule["id"])]
             await self._recover_offline(
                 rule, state, now_ms, now_context, state_label="恢复"
             )
-        # Also close offline events whose rule was deleted or disabled while
-        # the device was away; no notification can be rendered without a rule.
+        await self.close_orphan_offline_events(now_ms)
+
+    async def close_orphan_offline_events(self, now_ms: int) -> None:
+        """Close active offline events whose rule was deleted or disabled."""
+        now_ms = int(now_ms)
         tracked = {
             int(state["event_id"])
             for state in self.states.values()
@@ -581,6 +583,7 @@ class RuleEvaluator:
         event_id = state.get("event_id")
         state["active"] = False
         state["event_id"] = None
+        row: dict[str, Any] | None = None
         if event_id is not None:
             try:
                 await asyncio.to_thread(
@@ -597,10 +600,19 @@ class RuleEvaluator:
                 session.manager.broadcast_event(session, "off", closed)
         if not rule.get("notify_on_recover"):
             return
+        recover_context = dict(context)
+        if float(recover_context.get("offline_s") or 0.0) <= 0.0:
+            reference = int(
+                session.last_frame_ms
+                or (row.get("t_start_ms") if row is not None else 0)
+                or 0
+            )
+            if reference > 0 and now_ms > reference:
+                recover_context["offline_s"] = round((now_ms - reference) / 1000.0, 1)
         _, _, values = render_rule_message(
             session,
             rule,
-            context,
+            recover_context,
             kind="offline",
             state_label=state_label,
             now_ms=now_ms,

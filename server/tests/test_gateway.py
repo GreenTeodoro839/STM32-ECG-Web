@@ -2049,5 +2049,56 @@ async def test_beep_tts_encodes_chinese_as_gbkhex_on_wire(
         raw_gbk = bytes.fromhex(wire_tts[len("GBKHEX:") :])
         assert len(raw_gbk) <= 96
         assert raw_gbk.decode("gbk") == long_text[:48]
+
+        # 4. Pure unencodable emoji -> tts omitted from wire frame (never sends raw UTF-8)
+        resp4 = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "beep", "params": {"pattern": "short", "tts": "😀🎉"}},
+            headers=auth_headers,
+        )
+        assert resp4.status_code == 200
+        frame4 = await dev.recv_type(protocol.CMD)
+        assert "tts" not in frame4.json["params"]
     finally:
         await dev.close()
+
+
+async def test_offline_and_deleted_device_live_ecg_blocks_are_cleaned(
+    gateway, manager, store
+):
+    """P1-1: offline devices still prune old live blocks, and delete_device wipes ecg_blocks."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    dev = await connect_device(gateway, boot_id="boot-prune-off", tick_ms=10_000)
+    await send_live(dev, 10_200, 1, samples=[2100] * 50)
+    await dev.close()
+    await wait_until(
+        lambda: manager.get("ecg-01").online is False,
+        message="device did not disconnect",
+    )
+    assert store.count_ecg_blocks("ecg-01") >= 1
+    # Advance past live retention (15 min) while offline -> heartbeat must still prune.
+    clock.advance(int(manager.settings.wave_live_retention_s * 1000) + 120_000)
+    await manager.heartbeat_tick()
+    assert store.count_ecg_blocks("ecg-01") == 0
+
+    # Re-insert a block and verify delete_device cascades ecg_blocks.
+    store.insert_ecg_blocks(
+        [
+            {
+                "device_id": "ecg-01",
+                "boot_id": "boot-prune-off",
+                "batch_id": 0,
+                "block_seq": 99,
+                "wall_ms": clock.now,
+                "orig_tick_ms": 1000,
+                "fs": 250,
+                "samples": struct.pack("<50H", *([2000] * 50)),
+                "source": "live",
+                "created_at_ms": clock.now,
+            }
+        ]
+    )
+    assert store.count_ecg_blocks("ecg-01") == 1
+    store.delete_device("ecg-01")
+    assert store.count_ecg_blocks("ecg-01") == 0

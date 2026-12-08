@@ -670,3 +670,110 @@ def test_validate_rule_normalises_and_rejects_bad_shapes():
         "event_kinds": [],
         "offline_s": 60,
     }
+
+
+async def test_disabling_offline_rule_closes_active_event_and_recovery_reports_duration(
+    empty_client, empty_app
+):
+    client = empty_client
+    alice, created, clock = await _prepare(
+        client, empty_app, device_id="ecg-offline-edge"
+    )
+    device_id = created["device"]["device_id"]
+    token = created["device_token"]
+
+    server = await AsyncHttpServer().start()
+    try:
+        channel_id = await _channel(client, alice["headers"], server, name="离线通知")
+        rule_payload = {
+            "name": "离线守卫",
+            "preset_key": "link_offline",
+            "enabled": True,
+            "severity": "warn",
+            "trigger_type": "offline",
+            "event_kinds": [],
+            "offline_s": 10,
+            "cooldown_s": 0,
+            "notify_on_recover": True,
+            "title_template": "【#BED_NAME#】离线",
+            "message_template": "#STATE# 已离线 #OFFLINE_S# 秒",
+            "channel_ids": [channel_id],
+        }
+        rule = await _create_rule(client, alice["headers"], device_id, **rule_payload)
+
+        dev = await TcpDevice.connect("127.0.0.1", empty_app.state.gateway.port)
+        await dev.hello(device_id, token, boot_id="boot-off-1", tick_ms=1000)
+        await dev.close()
+        await wait_until(
+            lambda: empty_app.state.manager.get(device_id).online is False,
+            message="device did not go offline",
+        )
+        clock.advance(15_000)
+        await empty_app.state.manager.heartbeat_tick()
+        ev = await wait_until(
+            lambda: (
+                empty_app.state.store.list_events(
+                    device_id=device_id, kind="offline", limit=5
+                )
+                or [None]
+            )[0],
+            message="offline event did not fire",
+        )
+        assert ev["state"] == "on"
+
+        # Disabling the rule immediately closes its active offline event (no orphan hanging).
+        res = await client.put(
+            f"/api/devices/{device_id}/rules/{rule['id']}",
+            json={**rule_payload, "enabled": False},
+            headers=alice["headers"],
+        )
+        assert res.status_code == 200, res.text
+        assert empty_app.state.store.get_event(ev["id"])["state"] == "off"
+        assert empty_app.state.manager.get(device_id).active_events == {}
+
+        # Re-enabling triggers a single fresh offline event, and reconnect reports real offline_s (>0).
+        clock.advance(1000)
+        res = await client.put(
+            f"/api/devices/{device_id}/rules/{rule['id']}",
+            json={**rule_payload, "enabled": True},
+            headers=alice["headers"],
+        )
+        assert res.status_code == 200, res.text
+        await empty_app.state.manager.heartbeat_tick()
+        ev2 = await wait_until(
+            lambda: next(
+                (
+                    row
+                    for row in empty_app.state.store.list_events(
+                        device_id=device_id, kind="offline", limit=5
+                    )
+                    if row["id"] != ev["id"]
+                ),
+                None,
+            ),
+            message="re-enabled offline rule did not fire",
+        )
+        await wait_until(
+            lambda: len(server.requests) >= 2,
+            message="re-enabled offline notification did not send",
+        )
+        clock.advance(10_000)
+        before_calls = len(server.requests)
+        dev2 = await TcpDevice.connect("127.0.0.1", empty_app.state.gateway.port)
+        await dev2.hello(device_id, token, boot_id="boot-off-1", tick_ms=26_000)
+        try:
+            await wait_until(
+                lambda: empty_app.state.store.get_event(ev2["id"])["state"] == "off"
+                and len(server.requests) > before_calls,
+                message="offline recovery notification did not send",
+            )
+            last_query = _queries(server)[-1]
+            rendered = " ".join(
+                value for values in last_query.values() for value in values
+            )
+            assert "恢复" in rendered
+            assert "已离线 0 秒" not in rendered
+        finally:
+            await dev2.close()
+    finally:
+        await server.stop()

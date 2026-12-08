@@ -1416,6 +1416,7 @@ class SessionManager:
             return
         rows = await asyncio.to_thread(self.store.list_enabled_rules, device_id)
         session.evaluator.set_rules(rows)
+        await session.evaluator.close_orphan_offline_events(self.now_ms())
 
     async def register_device(
         self, device_id: str, device_token: str | None = None
@@ -2862,6 +2863,8 @@ class SessionManager:
         wire = dict(params)
         if gbk_chunks:
             wire["tts"] = "GBKHEX:" + b"".join(gbk_chunks).hex().upper()
+        else:
+            wire.pop("tts", None)
         return wire
 
     async def send_command(
@@ -3184,10 +3187,9 @@ class SessionManager:
             try:
                 # Keep live blocks per-device: only a device that still has an
                 # active pending wave (a capture or a retry) needs its seam
-                # history; everyone else is pruned normally.
+                # history; everyone else (including permanently offline devices)
+                # is pruned normally.
                 for session in list(self.sessions.values()):
-                    if not session.online:
-                        continue
                     if session.pending_wave_events or session.captures:
                         continue
                     await asyncio.to_thread(

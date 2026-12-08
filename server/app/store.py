@@ -1439,10 +1439,11 @@ class Store:
         return row.get("username") if row else None
 
     def delete_device(self, device_id: str) -> None:
-        """Delete a device and its RBAC / rule / share side tables."""
+        """Delete a device and its RBAC / rule / share / ECG block tables."""
         self._execute("DELETE FROM device_members WHERE device_id = ?", (device_id,))
         self._execute("DELETE FROM device_shares WHERE device_id = ?", (device_id,))
         self._execute("DELETE FROM alarm_rules WHERE device_id = ?", (device_id,))
+        self._execute("DELETE FROM ecg_blocks WHERE device_id = ?", (device_id,))
         self._execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
 
     def add_member(self, device_id: str, user_id: int, role: str) -> dict[str, Any]:
