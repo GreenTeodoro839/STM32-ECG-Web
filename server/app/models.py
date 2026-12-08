@@ -48,7 +48,6 @@ KIND_LABELS: dict[str, str] = {
     "env_temp": "环境温度异常",
     "env_humi": "环境湿度异常",
     "env_pressure": "气压骤变预警",
-    "local_mute": "本地静音操作",
     "rule": "自定义规则报警",
 }
 
@@ -63,14 +62,17 @@ KIND_DEFAULT_SEVERITY: dict[str, str] = {
     "env_temp": "warn",
     "env_humi": "warn",
     "env_pressure": "info",
-    "local_mute": "info",
     "rule": "warn",
 }
 
-EDGE_EVENT_KINDS = frozenset(KIND_LABELS) - {"rule"}
+#: Device mute reports describe a state, not a clinical event.  The session
+#: tracks the latest report and never persists these frames as event history.
+MUTE_STATE_KINDS = frozenset({"mute"})
+
+EDGE_EVENT_KINDS = frozenset(KIND_LABELS) - {"rule", *MUTE_STATE_KINDS}
 
 #: Events that represent a moment in time; stored as completed immediately.
-INSTANT_KINDS = frozenset({"symptom", "local_mute"})
+INSTANT_KINDS = frozenset({"symptom"})
 
 #: Events for which the cloud cuts ±5 s of ECG (and the 25 Hz fall envelope).
 WAVE_KINDS = frozenset(

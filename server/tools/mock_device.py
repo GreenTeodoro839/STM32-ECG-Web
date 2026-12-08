@@ -409,6 +409,7 @@ class MockDevice:
         }
         self.env_hot = False
         self.mute_until = 0.0
+        self.mute_reported = False
         self.env_event_active = False
         self.event_counter = 0
         self.active_event_uids: dict[str, str] = {}
@@ -633,9 +634,20 @@ class MockDevice:
             print(f"[{self.device_id}] beep pattern={params.get('pattern')} "
                   f"tts={params.get('tts')}")
         elif op == "mute":
+            duration = 60.0
             with contextlib.suppress(TypeError, ValueError):
-                self.mute_until = time.monotonic() + float(params.get("duration_s", 60))
+                duration = float(params.get("duration_s", 60))
+            duration = max(0.0, duration)
+            # duration_s == 0 keeps the device muted until an explicit unmute.
+            self.mute_until = (
+                time.monotonic() + duration if duration > 0 else float("inf")
+            )
+            await self._report_mute(True, "远程静音")
             message = "muted"
+        elif op == "unmute":
+            self.mute_until = 0.0
+            await self._report_mute(False, "远程取消静音")
+            message = "unmuted"
         elif op == "set_dac":
             self.synth.set_dac(bool(params.get("enabled")))
             message = f"dac={'on' if self.synth.dac else 'off'}"
@@ -652,6 +664,18 @@ class MockDevice:
         with contextlib.suppress(ConnectionError, OSError):
             await self._send_json(CMD_ACK, ack)
 
+    async def _report_mute(self, active: bool, title: str) -> None:
+        if not self.ready or active == self.mute_reported:
+            return
+        self.mute_reported = active
+        await self.send_instant_event(
+            "mute",
+            "info",
+            title,
+            {"source": "remote_cmd"},
+            state="on" if active else "off",
+        )
+
     # ------------------------------------------------------------------ #
     # periodic outbound loops
     # ------------------------------------------------------------------ #
@@ -665,8 +689,11 @@ class MockDevice:
                 flags |= 0x20 | 0x02
             if self.sdram_buffer:
                 flags |= 0x40
-            if self.mute_until > time.monotonic():
+            now = time.monotonic()
+            if self.mute_until > now:
                 flags &= ~0x02
+            elif self.mute_reported and self.ready:
+                await self._report_mute(False, "远程静音结束")
             block_flags = flags
             if not self.ready or not self.connected:
                 self.sdram_buffer.append(
@@ -770,6 +797,7 @@ class MockDevice:
         title: str,
         meta: dict[str, Any] | None = None,
         hr: int | None = None,
+        state: str = "on",
     ) -> None:
         if not self.ready:
             print(f"[{self.device_id}] event {kind} skipped (offline)")
@@ -778,7 +806,7 @@ class MockDevice:
             "event_uid": self._next_event_uid(),
             "kind": kind,
             "severity": severity,
-            "state": "on",
+            "state": state,
             "orig_tick_ms": self.tick_ms(),
             "hr": int(hr if hr is not None else self.synth.hr),
             "title": title,

@@ -188,7 +188,7 @@ class AckBody(BaseModel):
 
 
 class CmdBody(BaseModel):
-    op: Literal["beep", "mute", "sos_ack", "set_dac"]
+    op: Literal["beep", "mute", "unmute", "sos_ack", "set_dac"]
     params: dict[str, Any] = Field(default_factory=dict)
 
 

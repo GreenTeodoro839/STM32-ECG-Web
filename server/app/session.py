@@ -26,6 +26,7 @@ from .config import Settings, default_bed_name
 from .models import (
     EDGE_EVENT_KINDS,
     INSTANT_KINDS,
+    MUTE_STATE_KINDS,
     SEVERITY_RANK,
     WAVE_KINDS,
     cmd_to_item,
@@ -50,6 +51,9 @@ CLOUD_CLEAR_SECONDS = 8
 CAPTURE_STALE_MS = 15_000
 FILL_SAMPLE = 2048
 WS_QUEUE_MAX = 512
+
+#: Fire-and-forget commands: forwarded to the device, never written to cmd_logs.
+TRANSIENT_COMMANDS = frozenset({"mute", "unmute"})
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +321,11 @@ class DeviceSession:
         # alarms / captures / commands
         self.active_events: dict[int, dict[str, Any]] = {}
         self.sos_active = False
+        # Latest device-reported mute state.  The cloud never sets this
+        # optimistically when it sends a mute command; device reports win.
+        self.mute_active = False
+        self.mute_since_ms: int | None = None
+        self.mute_source: str | None = None
         self.recent_hr: deque[tuple[int, int]] = deque()
         self.captures: dict[int, WaveCapture] = {}
         self.cloud: dict[str, CloudWatch] = {
@@ -339,6 +348,9 @@ class DeviceSession:
         self.active_events.clear()
         self.evaluator.reset()
         self.sos_active = False
+        self.mute_active = False
+        self.mute_since_ms = None
+        self.mute_source = None
         self.recent_hr.clear()
         for watch in self.cloud.values():
             watch.reset()
@@ -620,6 +632,7 @@ class SessionManager:
         self._clock: Callable[[], int] | None = None
         self._cmd_tasks: dict[tuple[str, int], asyncio.Task] = {}
         self._background: set[asyncio.Task] = set()
+        self._transient_cmd_seq = 0
 
     # ------------------------------------------------------------------ #
     def now_ms(self) -> int:
@@ -902,6 +915,9 @@ class SessionManager:
             "env": env,
             "sdram": sdram,
             "sos_active": bool(session.sos_active),
+            "mute_active": bool(session.mute_active),
+            "mute_since_ms": session.mute_since_ms,
+            "mute_source": session.mute_source,
             "active_alarm_count": len(active),
             "highest_severity": severity,
             "config_shadow": session.config_shadow(),
@@ -1305,9 +1321,12 @@ class SessionManager:
         now = self.now_ms()
         session.add_clock_sample(now, frame.tick_ms)
         kind = payload.get("kind")
+        state = "off" if str(payload.get("state") or "on") == "off" else "on"
+        if isinstance(kind, str) and kind in MUTE_STATE_KINDS:
+            self._handle_mute_state(session, payload, state, now)
+            return
         if not isinstance(kind, str) or kind not in EDGE_EVENT_KINDS:
             return
-        state = "off" if str(payload.get("state") or "on") == "off" else "on"
         try:
             orig_tick = int(payload.get("orig_tick_ms") or frame.tick_ms)
         except (TypeError, ValueError):
@@ -1388,6 +1407,32 @@ class SessionManager:
             await session.start_capture(row, t_start)
         await session.evaluator.evaluate(now, event_kind=kind, recent_event=row)
         self._broadcast_telemetry(session)
+
+    def _handle_mute_state(
+        self,
+        session: DeviceSession,
+        payload: dict[str, Any],
+        state: str,
+        now: int,
+    ) -> None:
+        """Track the device's latest mute-state report without persisting it."""
+        meta_raw = payload.get("meta")
+        meta = dict(meta_raw) if isinstance(meta_raw, dict) else {}
+        source = str(meta.get("source") or payload.get("source") or "device")[:64]
+        active = state != "off"
+        changed = active != bool(session.mute_active) or (
+            active and source != session.mute_source
+        )
+        session.mute_active = active
+        if active:
+            if session.mute_since_ms is None:
+                session.mute_since_ms = now
+            session.mute_source = source
+        else:
+            session.mute_since_ms = None
+            session.mute_source = None
+        if changed:
+            self._broadcast_telemetry(session)
 
     async def _handle_event_off(
         self,
@@ -1753,6 +1798,15 @@ class SessionManager:
         params = params or {}
         now = self.now_ms()
         online = bool(session.online and session.conn is not None)
+        if op in TRANSIENT_COMMANDS:
+            return await self._send_transient_command(
+                session,
+                op,
+                params,
+                operator=operator,
+                now=now,
+                online=online,
+            )
         status = "pending" if online else "offline"
         row = await asyncio.to_thread(
             self.store.create_cmd,
@@ -1793,6 +1847,48 @@ class SessionManager:
         self._start_cmd_timeout(session, cmd_id)
         item = cmd_to_item(row)
         self._broadcast_cmd_update(session, item)
+        return item
+
+    async def _send_transient_command(
+        self,
+        session: DeviceSession,
+        op: str,
+        params: dict[str, Any],
+        *,
+        operator: str,
+        now: int,
+        online: bool,
+    ) -> dict[str, Any]:
+        """Send a command without writing cmd history or waiting for an ACK.
+
+        Mute is a device-owned state: the cloud only forwards ``mute`` /
+        ``unmute`` and reflects whatever the device reports back via ``mute``
+        events.
+        """
+        self._transient_cmd_seq = (self._transient_cmd_seq + 1) % 1_000_000_000
+        cmd_id = 0x40000000 + self._transient_cmd_seq
+        item = {
+            "cmd_id": cmd_id,
+            "device_id": session.device_id,
+            "op": op,
+            "params": dict(params),
+            "operator": operator,
+            "status": "sent" if online else "offline",
+            "rtt_ms": None,
+            "sent_at_ms": now if online else None,
+            "acked_at_ms": None,
+            "message": "已下发（不记录）" if online else "device offline",
+        }
+        if not online:
+            return item
+        try:
+            await session.conn.send_json(
+                protocol.CMD,
+                {"cmd_id": cmd_id, "op": op, "params": params},
+            )
+        except Exception as exc:
+            item["status"] = "failed"
+            item["message"] = f"发送失败: {exc}"
         return item
 
     def _start_cmd_timeout(self, session: DeviceSession, cmd_id: int) -> None:

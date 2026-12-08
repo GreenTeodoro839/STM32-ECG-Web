@@ -415,6 +415,98 @@ async def test_command_ack_rtt_and_config_shadow(gateway, manager, store, client
         await dev.close()
 
 
+async def test_mute_is_transient_and_state_follows_device_report(
+    gateway, manager, store, client, auth_headers
+):
+    dev = await connect_device(gateway, boot_id="boot-mute", tick_ms=2000)
+    try:
+        response = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "mute", "params": {"duration_s": 60}},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        cmd = response.json()
+        assert cmd["op"] == "mute"
+        assert cmd["status"] == "sent"
+        assert cmd["cmd_id"] > 0
+
+        frame = await dev.recv_type(protocol.CMD)
+        sent = frame.json
+        assert sent["cmd_id"] == cmd["cmd_id"]
+        assert sent["op"] == "mute"
+        assert sent["params"]["duration_s"] == 60
+
+        # Mute is fire-and-forget: even an ACK must not create command history.
+        await dev.send_json(
+            protocol.CMD_ACK,
+            {"cmd_id": sent["cmd_id"], "ok": True, "message": "muted"},
+        )
+        assert store.list_cmds("ecg-01") == []
+
+        sustained = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "mute", "params": {"duration_s": 0}},
+            headers=auth_headers,
+        )
+        assert sustained.status_code == 200
+        assert sustained.json()["status"] == "sent"
+        sustained_frame = await dev.recv_type(protocol.CMD)
+        assert sustained_frame.json["op"] == "mute"
+        assert sustained_frame.json["params"]["duration_s"] == 0
+        assert store.list_cmds("ecg-01") == []
+
+        await send_event(
+            dev,
+            2100,
+            kind="mute",
+            uid="boot-mute-0001",
+            severity="info",
+            title="本地静音",
+            meta={"source": "ap3216c_wave"},
+        )
+        await wait_until(
+            lambda: manager.get("ecg-01").mute_active is True,
+            message="device mute state was not applied",
+        )
+        snapshot = manager.build_snapshot(manager.get("ecg-01"))
+        assert snapshot["mute_active"] is True
+        assert snapshot["mute_source"] == "ap3216c_wave"
+        assert store.list_events(device_id="ecg-01", kind="mute") == []
+
+        # unmute is also transient and must not change cloud state optimistically.
+        unmute = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "unmute", "params": {}},
+            headers=auth_headers,
+        )
+        assert unmute.status_code == 200
+        assert unmute.json()["status"] == "sent"
+        unmute_frame = await dev.recv_type(protocol.CMD)
+        assert unmute_frame.json["cmd_id"] == unmute.json()["cmd_id"]
+        assert unmute_frame.json["op"] == "unmute"
+        assert store.list_cmds("ecg-01") == []
+        assert manager.get("ecg-01").mute_active is True
+
+        await send_event(
+            dev,
+            2200,
+            kind="mute",
+            uid="boot-mute-0002",
+            state="off",
+            severity="info",
+            title="取消静音",
+        )
+        await wait_until(
+            lambda: manager.get("ecg-01").mute_active is False,
+            message="device mute-off state was not applied",
+        )
+        assert manager.build_snapshot(manager.get("ecg-01"))["mute_since_ms"] is None
+        assert store.list_events(device_id="ecg-01", kind="mute") == []
+    finally:
+        await dev.close()
+
+
 async def test_hello_auto_pushes_desired_config(gateway, manager, store, client, auth_headers):
     updated = await client.put(
         "/api/devices/ecg-01/config",

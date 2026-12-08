@@ -24,7 +24,7 @@ export const RULE_METRICS = [
   { key: 'posture', label: '体位', options: postureLabels },
   { key: 'light_state', label: '光照状态', options: { day: '明亮', dim: '昏暗', night: '夜间' } },
   { key: 'env_level', label: '环境评级', options: { comfort: '舒适', warn: '预警', danger: '异常' } },
-  { key: 'event_kind', label: '设备端事件', options: { sos: 'SOS 紧急呼叫', fall: '跌倒告警', tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压骤变', local_mute: '本地静音' } },
+  { key: 'event_kind', label: '设备端事件', options: { sos: 'SOS 紧急呼叫', fall: '跌倒告警', tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压骤变' } },
 ];
 const metricByKey = key => RULE_METRICS.find(metric => metric.key === key);
 const ruleFields = Object.keys(defaultRule);

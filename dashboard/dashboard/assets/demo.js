@@ -6,7 +6,7 @@ const clone = value => JSON.parse(JSON.stringify(value));
 const now = () => Date.now();
 const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80 };
 const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
-const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', local_mute: '本地静音', env_temp: '环境温度异常', rule: '设备离线提醒', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
+const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', rule: '设备离线提醒', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
 const RHYTHM_LABELS = { 0: '未知', 1: '窦性心律正常', 2: '心动过速', 3: '心动过缓', 4: '心律不齐 / 疑似早搏', 5: '导联脱落 / 无信号' };
 
 // These templates are copied field-for-field from the supplied backend rules.py / notifier.py.
@@ -356,7 +356,7 @@ function seedDevice(id, name, online, index) {
     imu: { posture: online ? 'sitting' : 'unknown', posture_label: online ? '静坐' : '未知', tilt_deg: online ? 4.2 : null, motion_score: online ? 4 : 0, steps: 126, motion_artifact: false },
     env: { temp_c: online ? 24.6 : null, humi_pct: online ? 46 : null, press_hpa: online ? 1013.2 : null, press_trend: 'stable', lux: online ? 368 : null, light_state: 'day', env_level: 'comfort', heat_index_c: online ? 24.4 : null },
     sdram: { used_kb: 1360, total_kb: 32768, pending_blocks: 0, syncing: false, sync_pct: 100 },
-    sos_active: false, active_alarm_count: 0, highest_severity: 'none',
+    sos_active: false, mute_active: false, mute_since_ms: null, mute_source: null, active_alarm_count: 0, highest_severity: 'none',
     config_shadow: { desired: config, reported: online ? clone(config) : null, sync_state: online ? 'synced' : 'offline' },
     uptime_s: online ? 4128 + index * 156 : 0,
   };
@@ -365,21 +365,21 @@ function seedDevice(id, name, online, index) {
 function seedData() {
   const timestamp = now();
   const devices = [seedDevice('ecg-01', '1 号监测设备', true, 0), seedDevice('ecg-02', '2 号监测设备', true, 1), seedDevice('ecg-03', '3 号监测设备', false, 2)];
-  const kinds = ['symptom', 'tachy', 'lead_off', 'arrhythmia', 'local_mute', 'brady', 'symptom', 'lead_off', 'env_temp', 'tachy', 'local_mute', 'arrhythmia', 'symptom', 'brady', 'lead_off', 'env_temp', 'tachy', 'symptom', 'rule', 'lead_off'];
+  const kinds = ['symptom', 'tachy', 'lead_off', 'arrhythmia', 'symptom', 'brady', 'symptom', 'lead_off', 'env_temp', 'tachy', 'symptom', 'arrhythmia', 'symptom', 'brady', 'lead_off', 'env_temp', 'tachy', 'symptom', 'rule', 'lead_off'];
   const events = kinds.map((kind, index) => {
     const tStart = timestamp - (7 + index * 22) * 60000;
     const ongoing = index === 18;
     const acknowledged = index > 2 && index !== 18;
     return {
       id: index + 1, event_uid: `demo-event-${index + 1}`, device_id: index === 18 ? 'ecg-03' : index > 16 ? 'ecg-02' : 'ecg-01',
-      kind, severity: ['tachy', 'brady'].includes(kind) ? 'high' : ['symptom', 'local_mute'].includes(kind) ? 'info' : 'warn',
+      kind, severity: ['tachy', 'brady'].includes(kind) ? 'high' : kind === 'symptom' ? 'info' : 'warn',
       label: LABELS[kind], title: LABELS[kind], state: ongoing ? 'on' : 'off', source: kind === 'rule' ? 'rule' : 'edge',
-      t_start_ms: tStart, t_end_ms: ongoing ? null : tStart + (kind === 'symptom' || kind === 'local_mute' ? 0 : 18000 + (index % 5) * 7000),
-      duration_s: ongoing ? (timestamp - tStart) / 1000 : kind === 'symptom' || kind === 'local_mute' ? 0 : 18 + (index % 5) * 7,
+      t_start_ms: tStart, t_end_ms: ongoing ? null : tStart + (kind === 'symptom' ? 0 : 18000 + (index % 5) * 7000),
+      duration_s: ongoing ? (timestamp - tStart) / 1000 : kind === 'symptom' ? 0 : 18 + (index % 5) * 7,
       hr_trigger: kind === 'tachy' ? 126 : kind === 'brady' ? 48 : 74,
       hr_min: kind === 'brady' ? 46 : 68, hr_max: kind === 'tachy' ? 129 : 82,
       meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : {},
-      has_wave: !['local_mute', 'env_temp', 'rule'].includes(kind), has_acc: false,
+      has_wave: !['env_temp', 'rule'].includes(kind), has_acc: false,
       ack_by: acknowledged ? '演示访客' : null, ack_at_ms: acknowledged ? tStart + 65000 : null,
       ack_note: acknowledged ? '已查看本次记录。' : null, ack_latency_s: acknowledged ? 65 : null,
     };
@@ -530,8 +530,29 @@ export class DemoClient {
   }
   async getCommands(id, { limit = 50 } = {}) { this._device(id); return clone(this._commands.filter(cmd => cmd.device_id === id).slice(0, limit)); }
   async command(id, op, params = {}) {
-    if (!['beep', 'mute', 'sos_ack', 'set_dac'].includes(op)) throw new ApiError('不支持的设备指令。', 422);
+    if (!['beep', 'mute', 'unmute', 'sos_ack', 'set_dac'].includes(op)) throw new ApiError('不支持的设备指令。', 422);
+    if (op === 'mute' || op === 'unmute') return this._muteCommand(id, op, params);
     return this._command(id, op, params);
+  }
+  _muteCommand(id, op, params) {
+    const device = this._requireRole(id);
+    const cmd = { cmd_id: ++this._sequence, device_id: id, op, params: clone(params), operator: this.user.display_name, status: device.online ? 'sent' : 'offline', rtt_ms: null, sent_at_ms: now(), acked_at_ms: null, message: device.online ? '已下发（不记录）' : '设备离线，指令未下发。' };
+    if (!device.online) return cmd;
+    const active = op === 'mute';
+    device.mute_active = active;
+    device.mute_since_ms = active ? now() : null;
+    device.mute_source = active ? 'remote_cmd' : null;
+    this._persist();
+    this._later(() => this._emit(id, { type: 'telemetry', device: clone(device) }), 450);
+    if (active) {
+      const duration = Math.max(0, Number(params.duration_s ?? 60) || 0);
+      if (duration > 0) this._later(() => {
+        if (!device.mute_active) return;
+        device.mute_active = false; device.mute_since_ms = null; device.mute_source = null;
+        this._persist(); this._emit(id, { type: 'telemetry', device: clone(device) });
+      }, duration * 1000);
+    }
+    return cmd;
   }
   async _command(id, op, params) {
     const device = this._requireRole(id);
@@ -559,7 +580,7 @@ export class DemoClient {
     const result = { ...clone(baseRule), ...clone(rule), id: existing?.id || ++this._sequence, device_id: id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
     const numeric = ['hr', 'rr_ms', 'sqi', 'motion_score', 'tilt_deg', 'temp_c', 'humi_pct', 'press_hpa', 'lux', 'offline_s'];
     const enums = ['rhythm_code', 'posture', 'light_state', 'env_level', 'event_kind'];
-    const kinds = ['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'symptom', 'env_temp', 'env_humi', 'env_pressure', 'local_mute'];
+    const kinds = ['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'symptom', 'env_temp', 'env_humi', 'env_pressure'];
     if (!['AND', 'OR'].includes(result.logic) || !['info', 'warn', 'high', 'critical'].includes(result.severity)) throw new ApiError('规则满足方式或事件等级无效。', 422);
     if (!Number.isInteger(result.duration_s) || result.duration_s < 0 || result.duration_s > 86400 || !Number.isInteger(result.cooldown_s) || result.cooldown_s < 0 || result.cooldown_s > 604800) throw new ApiError('持续时间或提醒间隔超出范围。', 422);
     if (result.name.length > 128 || (result.title_template || '').length > 255 || (result.message_template || '').length > 4000) throw new ApiError('规则名称或通知内容超出长度限制。', 422);

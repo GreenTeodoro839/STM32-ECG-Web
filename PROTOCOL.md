@@ -75,8 +75,8 @@ typedef struct {
 | `0x11` | `ECG_BACKFILL` | 设备 → 云 | 二进制 | 断网恢复后空闲穿插 | SDRAM 缓存的历史心电块，含原始 `orig_tick_ms` 与剩余块数 |
 | `0x91` | `BACKFILL_ACK` | 云 → 设备 | UTF-8 JSON | 响应 BACKFILL | 确认 `batch_id` 已持久化入库，设备收到后推进 SDRAM 读指针 |
 | `0x12` | `TELEMETRY` | 设备 → 云 | UTF-8 JSON | 每 1 s | 端侧解算后的姿态、体动、温湿度、气压、光照、链路与 SDRAM 水位 |
-| `0x13` | `EVENT` | 设备 → 云 | UTF-8 JSON | 边沿/状态变化触发 | 端侧识别的告警与事件（SOS/跌倒/心律/症状/环境/挥手静音） |
-| `0x83` | `CMD` | 云 → 设备 | UTF-8 JSON | 按需下发 | 远程配置下发、SOS 确认安抚、远程蜂鸣/静音、DAC 自测 |
+| `0x13` | `EVENT` | 设备 → 云 | UTF-8 JSON | 边沿/状态变化触发 | 端侧识别的告警与事件（SOS/跌倒/心律/症状/环境/静音状态） |
+| `0x83` | `CMD` | 云 → 设备 | UTF-8 JSON | 按需下发 | 远程配置下发、SOS 确认安抚、远程蜂鸣/静音/取消静音、DAC 自测 |
 | `0x03` | `CMD_ACK` | 设备 → 云 | UTF-8 JSON | 响应 CMD | 执行结果、最新 `cfg_ver`、是否已写入 24C02 EEPROM |
 
 ---
@@ -260,10 +260,25 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 | `env_temp` | `warn` / `high` | 温度超限或热应激预警 | `{"temp_c": 34.2, "heat_index_c": 38.5}` |
 | `env_humi` | `warn` | 湿度超限 | `{"humi_pct": 86.0}` |
 | `env_pressure` | `info` / `warn` | 气压骤变预警 | `{"press_hpa": 996.5, "delta_1h_hpa": -4.2}` |
-| `local_mute` | `info` | AP3216C 挥手或按键本地静音 | `{"source": "ap3216c_wave"}` |
 
 - `state`: `"on"`（事件开始 / 瞬时事件）、`"off"`（持续性事件解除）。
-- 云端对瞬时事件（如 `symptom`, `local_mute`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。
+- 云端对瞬时事件（如 `symptom`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。
+
+**静音状态上报（不属于事件历史）：**
+
+静音只有一套名字 `mute`：
+
+- `CMD (0x83)` 的 `op: "mute"` 是云 → 设备的静音请求；
+- `EVENT (0x13)` 的 `kind: "mute"` 是设备 → 云的静音状态上报。
+
+设备用 `state` 表示当前静音状态：
+
+```json
+{"kind": "mute", "state": "on", "meta": {"source": "ap3216c_wave"}}
+{"kind": "mute", "state": "off"}
+```
+
+云端只更新设备快照中的 `mute_active` / `mute_since_ms` / `mute_source`，**不写入事件表、不计入报警、不回放波形**。云端下发的 `mute` 指令仅转发，不会预先改变该状态；最终状态始终以设备最近一次上报为准。
 
 ---
 
@@ -294,7 +309,13 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 2. `sos_ack`：`{"ack_by": "值班护士", "note": "医护已响应"}` → 设备停止 SOS 蜂鸣长鸣，LED 切换安抚态，LCD 显示确认提示。
 3. `beep`：`{"pattern": "page" | "alert" | "short", "duration_ms": 1000, "tts": "请按时服药"}` → 触发板载蜂鸣器（及可选 L610 `AT+GTTS` 语音）。
 4. `mute`：`{"duration_s": 60}` → 远程静音设备本地报警。
-5. `set_dac`：`{"enabled": true | false}` → 切换 DAC 自测心电 / 真实 ADC 采集。
+   - `duration_s > 0`：静音指定秒数后由设备自动恢复。
+   - `duration_s = 0`：持续静音，直到收到 `unmute` 或用户在设备本地恢复。
+   - **云端不记录该指令**：不写 `cmd_logs`、不等待 `CMD_ACK`、不维护云端静音状态；HTTP 响应中的 `status` 仅表示本次转发结果（`sent` / `offline` / `failed`）。
+   - 设备实际静音状态通过 `mute` 事件（见 4.5）上报，`DeviceSnapshot.mute_active` 以该上报为准。
+5. `unmute`：无参数 → 取消设备当前静音，立即恢复本地报警。
+   - 与 `mute` 一样为直通指令：不写 `cmd_logs`、不等待 `CMD_ACK`；设备随后通过 `mute(state: "off")` 事件上报实际状态。
+6. `set_dac`：`{"enabled": true | false}` → 切换 DAC 自测心电 / 真实 ADC 采集。
 
 **CMD_ACK JSON（设备 → 云）：**
 ```json

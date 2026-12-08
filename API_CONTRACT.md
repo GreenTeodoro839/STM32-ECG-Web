@@ -173,7 +173,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 - `logic`: `"AND"`（全部满足） | `"OR"`（任一满足）
 - 支持的 `metric`：
   - 数值型：`hr`, `rr_ms`, `sqi`, `motion_score`, `tilt_deg`, `temp_c`, `humi_pct`, `press_hpa`, `lux`, `offline_s`（运算符 `>`, `>=`, `<`, `<=`, `==`, `!=`）
-  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`/`local_mute`），运算符为 `==`、`!=`、`in`。
+  - 枚举/事件型：`rhythm_code`（`1..5`）, `posture`（`supine`/`sitting`/`standing`/`walking`/`fallen`）, `light_state`（`day`/`dim`/`night`）, `env_level`（`comfort`/`warn`/`danger`）, `event_kind`（`sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom`/`env_temp`/`env_humi`/`env_pressure`），运算符为 `==`、`!=`、`in`。
 - **评估机制**：
   - 实时流与 1 Hz tick 持续评估所有已启用规则；
   - `conditions` 持续满足 `duration_s` 秒（事件型 `event_kind` 当次即匹配）且距上次触发超过 `cooldown_s` 秒时，触发规则：
@@ -268,6 +268,8 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 `DeviceSnapshot` 包含 `my_role`（`owner`、`manager`、`viewer` 或 `share`）和 `owner_username`。
 设备离线时，已连接的浏览器仍可通过 WebSocket 收到 `online: false` 的设备快照。单床和分享流使用 `telemetry.device`，中央站使用 `ward_telemetry.devices`。
 
+静音状态字段：`mute_active`（布尔）、`mute_since_ms`（本次静音开始时间，未静音为 `null`）、`mute_source`（设备上报来源，未静音为 `null`）。这些字段只由设备上报的 `mute` 事件更新；云端 `mute` 指令不会预先修改它们，也不会进入事件历史。
+
 | `DeviceSnapshot.link` 字段 | 类型 | 说明 |
 |---|---|---|
 | `net` | 字符串 | 固定为 `"4g"` |
@@ -283,7 +285,9 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 - `GET /api/devices/{id}/config` 返回配置影子 `{desired, reported, sync_state}`。`reported` 可为 `null`，`sync_state` 为 `synced`、`pending` 或 `offline`。
 - `PUT /api/devices/{id}/config` 按字段更新期望配置，返回 `{config_shadow, cmd}`。可提交字段为 `thr_low`、`thr_high`、`notch_50hz`、`fs`、`fall_sens`、`temp_high`、`temp_low` 和 `humi_high`。服务端分配 `cfg_ver`，未知字段返回 `422`。在线时 `cmd` 为下发的 `set_cfg` 指令，离线时为 `null`，期望配置会在重连后同步。
-- `POST /api/devices/{id}/cmd` 接收 `{op, params}`，支持 `beep`、`mute`、`sos_ack` 和 `set_dac`。操作参数见 [设备协议](./PROTOCOL.md)第 4.6 节。
+- `POST /api/devices/{id}/cmd` 接收 `{op, params}`，支持 `beep`、`mute`、`unmute`、`sos_ack` 和 `set_dac`。操作参数见 [设备协议](./PROTOCOL.md)第 4.6 节。
+- `mute` 的 `duration_s > 0` 表示静音指定秒数；`duration_s = 0` 表示持续静音，直到下发 `unmute` 或设备本地恢复。
+- `mute` / `unmute` 为直通指令：只下发，不写 `cmd_logs`，不等待 `CMD_ACK`，也不会出现在 `GET /api/devices/{id}/cmds` 中。响应中的 `status` 为 `sent`（已转发）、`offline`（设备离线）或 `failed`（发送失败）。设备静音状态以设备上报的 `mute` 事件为准，对应 `DeviceSnapshot.mute_active`。
 
 ### 6.3 SDRAM 补传记录
 

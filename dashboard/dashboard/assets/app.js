@@ -19,7 +19,7 @@ const storage = {
 const fmt = (ms, full = false) => !ms ? '—' : new Date(ms).toLocaleString('zh-CN', full ? {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false} : {hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 const dateLabel = () => new Date().toLocaleDateString('zh-CN', {year:'numeric',month:'2-digit',day:'2-digit'}).replaceAll('/', '.');
 const relative = ms => !ms ? '尚未连接' : Date.now()-ms < 5000 ? '刚刚更新' : Date.now()-ms < 60000 ? `${Math.floor((Date.now()-ms)/1000)} 秒前` : Date.now()-ms < 3600000 ? `${Math.floor((Date.now()-ms)/60000)} 分钟前` : fmt(ms, true);
-const kindNames = {sos:'紧急呼叫',fall:'跌倒告警',tachy:'心动过速',brady:'心动过缓',arrhythmia:'心律不齐',lead_off:'导联脱落',symptom:'症状标记',env_temp:'环境温度异常',env_humi:'环境湿度异常',env_pressure:'气压变化',local_mute:'本地静音',rule:'规则告警'};
+const kindNames = {sos:'紧急呼叫',fall:'跌倒告警',tachy:'心动过速',brady:'心动过缓',arrhythmia:'心律不齐',lead_off:'导联脱落',symptom:'症状标记',env_temp:'环境温度异常',env_humi:'环境湿度异常',env_pressure:'气压变化',rule:'规则告警'};
 const severityNames = {info:'提示',warn:'关注',high:'高',critical:'紧急'};
 const roleNames = {owner:'拥有者',manager:'管理员',viewer:'只读查看'};
 const postureNames = {unknown:'未知',supine:'平躺',sitting:'静坐',standing:'站立',walking:'活动',fallen:'疑似跌倒'};
@@ -283,7 +283,7 @@ function onMessage(message, epoch) {
     if(message.device_id&&message.device_id!==state.device?.device_id)return;
     if(!addBlock(message))return;
     if(state.device){state.device.vitals={...state.device.vitals,...(message.rhythm_code!==undefined?{rhythm_label:rhythmLabels[message.rhythm_code]||'未知'}:{}),...Object.fromEntries(['hr','rr_ms','beat_count','sqi','rhythm_code','ecg_flags'].filter(k=>message[k]!==undefined).map(k=>[k,message[k]]))};}
-  }else if(message.type==='telemetry'){if(!setDeviceSnapshot(message.device))return;for(const ev of message.active_events||[])mergeEvent(ev);updateLive();}
+  }else if(message.type==='telemetry'){if(!setDeviceSnapshot(message.device))return;updateManagedMuteStatus(message.device);for(const ev of message.active_events||[])mergeEvent(ev);updateLive();}
   else if(message.type==='event')mergeEvent(message.event);
   else if(message.type==='config_shadow'){if(state.device)state.device.config_shadow=message.config_shadow;state.config=message.config_shadow;updateConfigSync();}
   else if(message.type==='backfill_progress'){if(state.device)state.device.sdram={...state.device.sdram,...message,syncing:Boolean(message.syncing&&!message.done)};}
@@ -441,7 +441,7 @@ async function openDeviceManager(id, tab='basic') {
   });
   if(tab==='basic')return;
   const target=$('#device-manager-body');
-  if(id!==state.device?.device_id){state.modalCleanup=state.client.subscribe(id,{onMessage:message=>{if(!target.isConnected)return;if(message.type==='cmd_update'&&message.cmd)updateCommandStatus(message.cmd);if(message.type==='config_shadow'){state.managedConfig=message.config_shadow;updateConfigSync();}}});}
+  if(id!==state.device?.device_id){state.modalCleanup=state.client.subscribe(id,{onMessage:message=>{if(!target.isConnected)return;if(message.type==='cmd_update'&&message.cmd)updateCommandStatus(message.cmd);if(message.type==='telemetry')updateManagedMuteStatus(message.device);if(message.type==='config_shadow'){state.managedConfig=message.config_shadow;updateConfigSync();}}});}
   try{
     if(tab==='config'){
       const shadow=await state.client.getConfig(id);if(!target.isConnected)return;state.managedConfig=shadow;
@@ -455,19 +455,47 @@ async function openDeviceManager(id, tab='basic') {
       });
     }else{
       const commands=await state.client.getCommands(id,{limit:20});if(!target.isConnected)return;state.managedCommands=commands;
-      target.innerHTML=`<p class="modal-description">向设备发送提示或控制指令，下方会显示设备应答状态。</p>${!device.online?'<div class="form-info mb-20">设备当前离线。重新连接后才能发送远程指令。</div>':''}<div class="inline"><button class="btn" data-action="send-command" data-op="beep" data-id="${esc(id)}" ${editable&&device.online?'':'disabled'}>${icon('volume',16)}提示音</button><button class="btn" data-action="send-command" data-op="mute" data-id="${esc(id)}" ${editable&&device.online?'':'disabled'}>${icon('bell',16)}静音 60 秒</button>${device.sos_active?`<button class="btn" data-action="send-command" data-op="sos_ack" data-id="${esc(id)}" ${editable&&device.online?'':'disabled'}>响应 SOS</button>`:''}</div><details class="mt-20"><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">DAC 输出</summary><div class="inline mt-20"><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="true" data-id="${esc(id)}" ${editable&&device.online?'':'disabled'}>开启输出</button><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="false" data-id="${esc(id)}" ${editable&&device.online?'':'disabled'}>关闭输出</button></div></details><hr class="divider"><div class="inline mb-20"><h3 style="font-size:.9375rem;font-weight:550">最近指令</h3><span class="spacer"></span><button class="text-btn" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="commands">刷新</button></div><div id="commands-list">${commandsHtml(commands)}</div>`;
+      const canSend=editable&&device.online;
+      const fieldState=editable?'':'disabled';
+      target.innerHTML=`<p class="modal-description">向设备发送提示、静音或 DAC 控制。静音与取消静音只下发，实际状态以设备上报为准。</p>${!device.online?'<div class="form-info mb-20">设备当前离线。重新连接后才能发送远程指令。</div>':''}<div class="form-section-title">设备当前状态</div><div id="managed-mute-state" class="inline mt-20 mb-20">${muteStateHtml(device)}</div><div class="form-section-title">远程提示音</div><div class="form-grid mt-20"><div class="field"><label for="command-beep-pattern">提示音类型</label><select id="command-beep-pattern" ${fieldState}>${[['short','短提示'],['alert','提醒'],['page','呼叫']].map(([key,label])=>`<option value="${key}">${label}</option>`).join('')}</select></div><div class="field"><label for="command-beep-duration">持续时间 <span class="muted">ms</span></label><input type="number" id="command-beep-duration" min="0" max="60000" step="100" value="1000" ${fieldState}></div><div class="field full"><label for="command-beep-tts">TTS 语音 <span class="muted">（选填）</span></label><input id="command-beep-tts" maxlength="200" placeholder="例如：请按时服药" ${fieldState}><small>设备支持 TTS 时随提示音播报；留空则不播报。</small></div></div><div class="inline mt-20"><button class="btn primary" data-action="send-command" data-op="beep" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}发送提示音</button></div><hr class="divider"><div class="form-section-title">静音控制</div><div class="form-grid mt-20"><div class="field"><label for="command-mute-duration">静音时长 <span class="muted">秒</span></label><input type="number" id="command-mute-duration" min="0" max="86400" step="1" value="60" ${fieldState}><small>0 表示持续静音，直到下发“取消静音”或设备本地恢复。</small></div></div><div class="inline mt-20"><button class="btn" data-action="send-command" data-op="mute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('bell',16)}下发静音</button><button class="btn" data-action="send-command" data-op="unmute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}取消静音</button>${device.sos_active?`<button class="btn" data-action="send-command" data-op="sos_ack" data-id="${esc(id)}" ${canSend?'':'disabled'}>响应 SOS</button>`:''}</div><details class="mt-20"><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">DAC 输出</summary><div class="inline mt-20"><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="true" data-id="${esc(id)}" ${canSend?'':'disabled'}>开启输出</button><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="false" data-id="${esc(id)}" ${canSend?'':'disabled'}>关闭输出</button></div></details><hr class="divider"><div class="inline mb-20"><h3 style="font-size:.9375rem;font-weight:550">最近指令</h3><span class="spacer"></span><button class="text-btn" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="commands">刷新</button></div><div id="commands-list">${commandsHtml(commands)}</div>`;
     }
   }catch(e){if(target.isConnected)target.innerHTML=empty('读取失败',errorText(e),'','alert',true);}
 }
 function syncBadge(value) {return badge(({synced:'已同步',pending:'等待设备确认',offline:'离线待同步'})[value]||'等待同步',value==='synced'?'':'warn');}
 function updateConfigSync() {if($('#config-sync')){const shadow=state.managedId===state.device?.device_id?state.device.config_shadow:state.managedConfig;$('#config-sync').innerHTML=syncBadge(shadow?.sync_state);}}
-const commandNames={beep:'提示音',mute:'静音',sos_ack:'SOS 响应',set_dac:'DAC 输出',set_cfg:'配置同步'};
-const commandStates={pending:'等待应答',acked:'设备已确认',timeout:'应答超时',offline:'设备离线',failed:'下发失败'};
+function muteStateHtml(device) {const detail=device.mute_active&&device.mute_since_ms?`自 ${fmt(device.mute_since_ms,true)} 起${device.mute_source?` · ${esc(({remote_cmd:'云端指令',ap3216c_wave:'挥手',key:'按键',device:'设备上报'})[device.mute_source]||device.mute_source)}`:''}`:'静音状态以设备最近一次上报为准';return `${badge(device.mute_active?'已静音':'未静音',device.mute_active?'warn':'neutral')}${device.sos_active?badge('SOS 激活中','critical'):''}<span class="muted" style="font-size:.8125rem">${detail}</span>`;}
+function updateManagedMuteStatus(device) {if(!device||state.managedId!==device.device_id||!$('#managed-mute-state'))return;$('#managed-mute-state').innerHTML=muteStateHtml(device);}
+const commandNames={beep:'提示音',mute:'静音',unmute:'取消静音',sos_ack:'SOS 响应',set_dac:'DAC 输出',set_cfg:'配置同步'};
+const commandStates={pending:'等待应答',sent:'已下发',acked:'设备已确认',timeout:'应答超时',offline:'设备离线',failed:'下发失败'};
 function commandsHtml(commands) {return commands?.length?`<div class="table-scroll"><table style="min-width:420px"><thead><tr><th>指令</th><th>发送时间</th><th>状态</th></tr></thead><tbody>${commands.slice(0,20).map(c=>`<tr><td>${esc(commandNames[c.op]||c.op)}</td><td>${fmt(c.sent_at_ms)}</td><td>${badge(commandStates[c.status]||c.status,c.status==='acked'?'':['pending'].includes(c.status)?'warn':'neutral')}</td></tr>`).join('')}</tbody></table></div>`:empty('还没有指令记录','发送后可在这里查看设备的应答状态。','','file',true);}
 function updateCommandStatus(cmd) {if(state.managedId===cmd.device_id&&$('#commands-list')){state.managedCommands=[cmd,...(state.managedCommands||[]).filter(c=>c.cmd_id!==cmd.cmd_id)];$('#commands-list').innerHTML=commandsHtml(state.managedCommands);}}
 async function sendCommand(button) {
-  const {id,op,enabled}=button.dataset;const params=op==='beep'?{pattern:'short'}:op==='mute'?{duration_s:60}:op==='set_dac'?{enabled:enabled==='true'}:{};button.disabled=true;
-  try{const cmd=await state.client.command(id,op,params);updateCommandStatus(cmd);toast(cmd.status==='pending'?'指令已提交，等待设备应答。':commandStates[cmd.status]||'指令已提交。',['failed','offline','timeout'].includes(cmd.status));
+  const {id,op,enabled}=button.dataset;
+  const transient=op==='mute'||op==='unmute';
+  let params={};
+  if(op==='beep'){
+    const pattern=$('#command-beep-pattern')?.value||'short';
+    const duration=Number($('#command-beep-duration')?.value||1000);
+    const tts=($('#command-beep-tts')?.value||'').trim();
+    if(!Number.isFinite(duration)||duration<0||duration>60000){toast('提示音持续时间需为 0–60000 毫秒。',true);return;}
+    if(tts.length>200){toast('TTS 语音最多 200 个字符。',true);return;}
+    params={pattern,duration_ms:Math.round(duration)};
+    if(tts)params.tts=tts;
+  }else if(op==='mute'){
+    const raw=$('#command-mute-duration')?.value;
+    const duration=raw==null||raw===''?60:Number(raw);
+    if(!Number.isFinite(duration)||duration<0||duration>86400){toast('静音时长需为 0–86400 秒；0 表示持续静音。',true);return;}
+    params={duration_s:Math.round(duration)};
+  }else if(op==='set_dac'){
+    params={enabled:enabled==='true'};
+  }
+  button.disabled=true;
+  try{
+    const cmd=await state.client.command(id,op,params);
+    if(!transient)updateCommandStatus(cmd);
+    let message=cmd.status==='pending'?'指令已提交，等待设备应答。':commandStates[cmd.status]||'指令已提交。';
+    if(transient&&cmd.status==='sent')message=op==='mute'?'静音指令已下发，状态以设备上报为准。':'取消静音指令已下发，状态以设备上报为准。';
+    toast(message,['failed','offline','timeout'].includes(cmd.status));
     if(state.device?.device_id!==id){setTimeout(async()=>{if(!$('#commands-list')||state.managedId!==id)return;try{state.managedCommands=await state.client.getCommands(id,{limit:20});$('#commands-list').innerHTML=commandsHtml(state.managedCommands);}catch{}},2000);}
   }catch(e){toast(errorText(e),true);}finally{if(button.isConnected)button.disabled=false;}
 }
