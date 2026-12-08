@@ -1087,21 +1087,20 @@ async def test_event_wave_crosses_live_backfill_seam(gateway, manager, store):
     tick = 10_000
     dev1 = await connect_device(gateway, boot_id="boot-seam", tick_ms=tick)
     event_tick = 15_000
-    try:
-        for index in range(25):
-            clock.advance(200)
-            await send_live(
-                dev1,
-                10_200 + index * 200,
-                index,
-                samples=[1000] * 50,
-            )
-        await wait_until(
-            lambda: store.count_ecg_blocks("ecg-01") == 25,
-            message="pre-outage live blocks were not persisted",
+    for index in range(25):
+        clock.advance(200)
+        await send_live(
+            dev1,
+            10_200 + index * 200,
+            index,
+            samples=[1000] * 50,
         )
-    finally:
-        await dev1.close()
+    # Disconnect flushes the batched live rows before the seam is assembled.
+    await dev1.close()
+    await wait_until(
+        lambda: store.count_ecg_blocks("ecg-01") == 25,
+        message="pre-outage live blocks were not persisted",
+    )
 
     # The device is offline for ten minutes; the same boot id reconnects and
     # only then delivers the queued EVENT.  Its left half is pre-outage live
@@ -1195,7 +1194,366 @@ async def test_short_outage_residual_ring_does_not_write_partial(
         values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
         assert len(values) == 2500
         assert values.count(3000) > 2400
-        assert values.count(2048) < 100
+        assert values.count(2048) <= 25
+    finally:
+        await dev.close()
+
+
+async def test_4g_clock_jitter_seam_assembles_on_tick_axis(
+    gateway, manager, store
+):
+    """+300 ms HELLO offset must not open a hole at the outage seam.
+
+    The pre-outage live blocks were anchored by the converged (minimum)
+    offset of the old session; the reconnecting session's EVENT and first
+    BACKFILL frames are anchored by a single HELLO sample that arrives 300 ms
+    late.  Only the device tick axis can stitch them without a gap.
+    """
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick0 = 10_000
+    event_tick = tick0 + 5_000
+    dev1 = await connect_device(gateway, boot_id="boot-jitter", tick_ms=tick0)
+    for index in range(25):  # 5 s of pre-outage live data
+        clock.advance(200)
+        await send_live(
+            dev1,
+            tick0 + (index + 1) * 200,
+            index,
+            samples=[1000] * 50,
+        )
+    await dev1.close()
+    await wait_until(
+        lambda: store.count_ecg_blocks("ecg-01") == 25,
+        message="pre-outage live blocks were not flushed",
+    )
+
+    clock.advance(600_000)
+    # The reconnect HELLO reaches the server 300 ms after its device tick,
+    # simulating one-way 4G delay; the >30 s outage cleared the old clock
+    # window, so this single sample defines the new wall offset.
+    clock.advance(300)
+    dev2 = await connect_device(
+        gateway, boot_id="boot-jitter", tick_ms=event_tick + 600_000
+    )
+    try:
+        await send_event(
+            dev2,
+            event_tick,
+            kind="tachy",
+            uid="boot-jitter-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="jittered seam event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        assert stored[0]["boot_id"] == "boot-jitter"
+        assert stored[0]["orig_tick_ms"] == event_tick
+        # The wall anchor really is 300 ms off: the stored onset includes the
+        # delayed HELLO offset even though the device tick is exact.
+        assert stored[0]["t_start_ms"] == event_tick + (
+            clock.now - (event_tick + 600_000)
+        )
+
+        # Real firmware shape: 7 frames × 4 × 50 samples (200 samples each).
+        for frame in range(7):
+            first_tick = event_tick + frame * 800
+            await send_backfill(
+                dev2,
+                batch_id=7000 + frame,
+                block_seq=2000 + frame * 4,
+                orig_tick_ms=first_tick + 200,
+                remain_blocks=6 - frame,
+                samples=[3000] * 200,
+                tick_ms=event_tick + 600_000,
+            )
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="jittered seam wave was not assembled",
+        )
+        values = list(struct.unpack(f"<{len(samples) // 2}H", samples))
+        assert len(values) == 2500
+        assert values[:1250] == [1000] * 1250
+        assert values[1250:] == [3000] * 1250
+        assert values.count(2048) <= 25
+    finally:
+        await dev2.close()
+
+
+async def test_unrecoverable_wave_is_abandoned_and_prune_is_per_device(
+    gateway, manager, store, caplog, monkeypatch
+):
+    """A 40%-covered window is dropped after backfill; peer cleanup continues."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="app.session")
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev1 = await connect_device(gateway, boot_id="boot-abandon", tick_ms=tick)
+    dev2 = await connect_device(
+        gateway,
+        device_id="ecg-02",
+        token="token-2",
+        boot_id="boot-peer",
+        tick_ms=tick,
+    )
+    try:
+        stale_ms = manager.now_ms() - 10_000_000
+        for device_id, seq, tick_ms in (
+            ("ecg-01", 9000, 1_000),
+            ("ecg-02", 9100, 2_000),
+        ):
+            store.insert_ecg_blocks(
+                [
+                    {
+                        "device_id": device_id,
+                        "boot_id": "old-boot",
+                        "batch_id": 0,
+                        "block_seq": seq,
+                        "wall_ms": tick_ms,
+                        "orig_tick_ms": tick_ms,
+                        "fs": 250,
+                        "samples": struct.pack("<50H", *([1000] * 50)),
+                        "source": "live",
+                        "created_at_ms": stale_ms,
+                    }
+                ]
+            )
+        manager.settings.wave_prune_interval_s = 0.0
+        manager._last_prune_ms = 0
+
+        event_tick = tick - 600_000
+        await send_event(
+            dev1,
+            event_tick,
+            kind="tachy",
+            uid="boot-abandon-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="abandoned event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+
+        # Leave the round active after the first frames so the device still
+        # has an in-flight capture, then exercise the prune gate.
+        for index in range(3):
+            await send_backfill(
+                dev1,
+                batch_id=8100 + index,
+                block_seq=3000 + index,
+                orig_tick_ms=event_tick + index * 1000 + 1000,
+                remain_blocks=3 - index,
+                samples=[3000] * 250,
+                tick_ms=tick,
+            )
+        session = manager.get("ecg-01")
+        assert session.captures or session.pending_wave_events
+
+        await manager.heartbeat_tick()
+        # The peer's stale live block is pruned; the busy device (one stale
+        # live block + three backfill rows) is skipped entirely.
+        assert store.count_ecg_blocks("ecg-02") == 0
+        assert store.count_ecg_blocks("ecg-01") == 4
+
+        # Final frame with remain == 0: only 40 % of the 10 s window exists,
+        # so the final sweep must abandon the event instead of polling it.
+        await send_backfill(
+            dev1,
+            batch_id=8103,
+            block_seq=3003,
+            orig_tick_ms=event_tick + 4000,
+            remain_blocks=0,
+            samples=[3000] * 250,
+            tick_ms=tick,
+        )
+        await wait_until(
+            lambda: not session.pending_wave_events and not session.captures,
+            message="unrecoverable wave was not abandoned",
+        )
+        assert store.get_event_wave(event_id) is None
+        assert any(
+            "abandoning unrecoverable ECG wave" in record.message
+            for record in caplog.records
+        )
+
+        # No further database scans for the abandoned event.
+        queried: list[int] = []
+        original = store.get_event
+
+        def counting_get_event(candidate_id):
+            queried.append(int(candidate_id))
+            return original(candidate_id)
+
+        monkeypatch.setattr(store, "get_event", counting_get_event)
+        await session.ensure_pending_waves(force=True)
+        await session.ensure_pending_waves(force=True)
+        assert queried == []
+
+        # Once the device is no longer busy its own live blocks are pruned in
+        # the same per-device sweep.
+        store.insert_ecg_blocks(
+            [
+                {
+                    "device_id": "ecg-01",
+                    "boot_id": "old-boot",
+                    "batch_id": 0,
+                    "block_seq": 9001,
+                    "wall_ms": 3_000,
+                    "orig_tick_ms": 3_000,
+                    "fs": 250,
+                    "samples": struct.pack("<50H", *([1000] * 50)),
+                    "source": "live",
+                    "created_at_ms": stale_ms,
+                }
+            ]
+        )
+        await manager.heartbeat_tick()
+        live_rows = [
+            row
+            for row in store.list_ecg_blocks("ecg-01", 0, manager.now_ms() + 10**9)
+            if row["source"] == "live"
+        ]
+        assert live_rows == []
+        # Four backfill rows (72 h retention) are untouched by the live sweep.
+        assert store.count_ecg_blocks("ecg-01") == 4
+    finally:
+        await dev1.close()
+        await dev2.close()
+
+
+async def test_batched_live_blocks_are_visible_to_assembly_and_replay(
+    gateway, manager, store, client, auth_headers, monkeypatch
+):
+    """Unflushed live rows must be usable by seam assembly and /replay."""
+    import app.session as session_module
+
+    monkeypatch.setattr(session_module, "LIVE_FLUSH_BLOCKS", 10_000)
+    monkeypatch.setattr(session_module, "LIVE_FLUSH_INTERVAL_MS", 10**9)
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 10_000
+    dev = await connect_device(gateway, boot_id="boot-buffer", tick_ms=tick)
+    try:
+        for index in range(50):  # exactly 10 s of live samples
+            clock.advance(200)
+            await send_live(
+                dev,
+                tick + (index + 1) * 200,
+                index,
+                samples=[1500] * 50,
+            )
+        session = manager.get("ecg-01")
+        await wait_until(
+            lambda: session.last_block_seq == 49,
+            message="live frames were not processed",
+        )
+        assert len(session.pending_live_blocks) == 50
+        assert store.count_ecg_blocks("ecg-01") == 0
+
+        event_tick = tick + 5_000
+        await send_event(
+            dev,
+            event_tick,
+            kind="tachy",
+            uid="boot-buffer-0001",
+            severity="high",
+        )
+        stored = await wait_until(
+            lambda: store.list_events(device_id="ecg-01", kind="tachy", limit=1),
+            message="buffered event was not stored",
+        )
+        event_id = int(stored[0]["id"])
+        samples = await wait_until(
+            lambda: store.get_event_wave(event_id),
+            message="buffered live blocks were invisible to wave assembly",
+        )
+        assert list(struct.unpack(f"<{len(samples) // 2}H", samples)) == [
+            1500
+        ] * 2500
+        assert store.count_ecg_blocks("ecg-01") == 0  # still unflushed
+
+        # Replay must rebuild the wave from the same in-memory buffer.
+        store.update_event_fields(event_id, wave=None)
+        replay = await client.get(
+            f"/api/events/{event_id}/replay", headers=auth_headers
+        )
+        assert replay.status_code == 200
+        assert replay.json()["samples"] == [1500] * 2500
+        assert store.count_ecg_blocks("ecg-01") == 0
+    finally:
+        await dev.close()
+
+
+async def test_backfill_ack_is_withheld_when_vitals_persist_fails(
+    gateway, manager, store, monkeypatch
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-vitals", tick_ms=tick)
+    try:
+        payload = protocol.encode_ecg_backfill(
+            batch_id=9600,
+            block_seq=1600,
+            orig_tick_ms=tick - 600_000,
+            remain_blocks=0,
+            hr=70,
+            rhythm_code=1,
+            sqi=95,
+            ecg_flags=0x04,
+            rr_ms=800,
+            beat_count=1,
+            samples=[3000] * 250,
+        )
+        original = store.insert_vitals
+
+        def fail_insert(rows):
+            raise RuntimeError("simulated vitals failure")
+
+        monkeypatch.setattr(store, "insert_vitals", fail_insert)
+        await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick)
+        with pytest.raises(asyncio.TimeoutError):
+            await dev.recv_type(protocol.BACKFILL_ACK, timeout=0.5)
+        assert 9600 not in manager.get("ecg-01").seen_backfill_batches
+
+        monkeypatch.setattr(store, "insert_vitals", original)
+        await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick)
+        ack = await dev.recv_type(protocol.BACKFILL_ACK)
+        assert ack.json == {"batch_id": 9600, "ok": True}
+        assert store.count_ecg_blocks("ecg-01") == 1
+    finally:
+        await dev.close()
+
+
+async def test_backfill_rejects_zero_orig_tick(gateway, manager, store):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 2_000_000
+    dev = await connect_device(gateway, boot_id="boot-zero-tick", tick_ms=tick)
+    try:
+        payload = protocol.encode_ecg_backfill(
+            batch_id=9700,
+            block_seq=1700,
+            orig_tick_ms=0,
+            remain_blocks=0,
+            hr=70,
+            rhythm_code=1,
+            sqi=95,
+            ecg_flags=0x04,
+            rr_ms=800,
+            beat_count=1,
+            samples=[3000] * 250,
+        )
+        await dev.send(protocol.ECG_BACKFILL, payload, tick_ms=tick)
+        ack = await dev.recv_type(protocol.BACKFILL_ACK)
+        assert ack.json == {"batch_id": 9700, "ok": False}
+        assert store.count_ecg_blocks("ecg-01") == 0
+        assert 9700 not in manager.get("ecg-01").seen_backfill_batches
     finally:
         await dev.close()
 

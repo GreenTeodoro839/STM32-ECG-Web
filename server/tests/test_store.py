@@ -207,6 +207,58 @@ def test_ecg_blocks_are_idempotent_and_prunable(db: Store):
     assert db.count_ecg_blocks("ecg-01") == 0
 
 
+def test_ecg_blocks_tick_lookup_handles_wrap_and_prunes_in_batches(db: Store):
+    def block(seq: int, tick_ms: int, created: int = 1_000) -> dict:
+        return {
+            "device_id": "ecg-01",
+            "boot_id": "boot-a",
+            "batch_id": 0,
+            "block_seq": seq,
+            "wall_ms": tick_ms,
+            "orig_tick_ms": tick_ms,
+            "fs": 250,
+            "samples": struct.pack("<2H", 1, 2),
+            "source": "live",
+            "created_at_ms": created,
+        }
+
+    db.insert_ecg_blocks(
+        [
+            block(1, 50_000),
+            block(2, 100_200),
+            block(3, 0xFFFFFF00),
+        ]
+    )
+    found = db.list_ecg_blocks_by_tick("ecg-01", "boot-a", 100_000, 102_000)
+    assert [row["orig_tick_ms"] for row in found] == [100_200]
+    # A wrapped window query is split into two ranges.
+    wrapped = db.list_ecg_blocks_by_tick("ecg-01", "boot-a", 100, 3_000)
+    assert [row["orig_tick_ms"] for row in wrapped] == [0xFFFFFF00]
+    # Other boots are never mixed in.
+    assert db.list_ecg_blocks_by_tick("ecg-01", "boot-b", 0, 200_000) == []
+
+    # Batched pruning removes a table larger than one DELETE batch.
+    db.prune_ecg_blocks(2_000)
+    bulk = [
+        block(10_000 + seq, seq + 1, created=1_000) for seq in range(5_005)
+    ]
+    db.insert_ecg_blocks(bulk)
+    assert db.count_ecg_blocks("ecg-01") == 5_005
+    db.prune_ecg_blocks(2_000)
+    assert db.count_ecg_blocks("ecg-01") == 0
+
+
+def test_event_persists_tick_anchor(db: Store):
+    db.ensure_device("ecg-01", "01床", default_config())
+    event = db.insert_event(_event(boot_id="boot-a", orig_tick_ms=123_456))
+    loaded = db.get_event(event["id"])
+    assert loaded["boot_id"] == "boot-a"
+    assert loaded["orig_tick_ms"] == 123_456
+    needing = db.list_events_needing_wave("ecg-01")
+    assert needing[0]["orig_tick_ms"] == 123_456
+    assert needing[0]["boot_id"] == "boot-a"
+
+
 def test_update_event_wave_never_overwrites_complete(db: Store):
     db.ensure_device("ecg-01", "01床", default_config())
     event = db.insert_event(

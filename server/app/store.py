@@ -49,8 +49,8 @@ def iotda_configured(row: dict[str, Any]) -> bool:
 EVENT_COLUMNS = (
     "id, event_uid, device_id, kind, severity, title, state, source, "
     "t_start_ms, t_end_ms, hr_trigger, hr_min, hr_max, meta_json, fs, "
-    "acc_fs, acc_json, ack_by, ack_at_ms, ack_note, created_at_ms, "
-    "updated_at_ms, (wave IS NOT NULL) AS has_wave"
+    "acc_fs, acc_json, ack_by, ack_at_ms, ack_note, boot_id, orig_tick_ms, "
+    "created_at_ms, updated_at_ms, (wave IS NOT NULL) AS has_wave"
 )
 
 VITAL_COLUMNS = (
@@ -98,6 +98,13 @@ class Store:
             try:
                 if path != ":memory:":
                     conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass
+            # WAL + synchronous=NORMAL is crash-safe at the database level and
+            # avoids an fsync per commit; at 5 Hz live block commits that
+            # matters far more than the theoretical last-transaction loss.
+            try:
+                conn.execute("PRAGMA synchronous=NORMAL")
             except sqlite3.DatabaseError:
                 pass
             self._conn = conn
@@ -320,6 +327,8 @@ class Store:
                 ack_by VARCHAR(64),
                 ack_at_ms BIGINT,
                 ack_note VARCHAR(512),
+                boot_id VARCHAR(64) NOT NULL DEFAULT '',
+                orig_tick_ms BIGINT,
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
             ){self._suffix}
@@ -334,6 +343,7 @@ class Store:
                 batch_id BIGINT NOT NULL DEFAULT 0,
                 block_seq BIGINT NOT NULL,
                 wall_ms BIGINT NOT NULL,
+                orig_tick_ms BIGINT NOT NULL DEFAULT 0,
                 fs INTEGER NOT NULL,
                 samples BLOB NOT NULL,
                 source VARCHAR(16) NOT NULL DEFAULT 'live',
@@ -341,6 +351,19 @@ class Store:
                 UNIQUE (device_id, boot_id, block_seq)
             ){self._suffix}
             """
+        )
+        # Databases created before the tick-axis release can be upgraded in
+        # place; a rebuilt database gets the columns from CREATE TABLE above.
+        self._ensure_columns(
+            "events",
+            (
+                ("boot_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+                ("orig_tick_ms", "BIGINT"),
+            ),
+        )
+        self._ensure_columns(
+            "ecg_blocks",
+            (("orig_tick_ms", "BIGINT NOT NULL DEFAULT 0"),),
         )
         self._execute(
             f"""
@@ -484,6 +507,7 @@ class Store:
             ("idx_events_device_t", "events", "device_id, t_start_ms"),
             ("idx_events_active", "events", "device_id, state, t_end_ms"),
             ("idx_ecg_blocks_device_wall", "ecg_blocks", "device_id, wall_ms"),
+            ("idx_ecg_blocks_tick", "ecg_blocks", "device_id, boot_id, orig_tick_ms"),
             ("idx_ecg_blocks_prune", "ecg_blocks", "source, created_at_ms"),
             ("idx_cmd_device", "cmd_logs", "device_id, cmd_id"),
             ("idx_link_device", "link_logs", "device_id, ts_ms"),
@@ -533,6 +557,30 @@ class Store:
         ):
             if name not in existing:
                 self._execute(f"ALTER TABLE devices ADD COLUMN {name} {ddl}")
+
+    def _ensure_columns(
+        self, table: str, additions: Iterable[tuple[str, str]]
+    ) -> None:
+        """Add missing columns to ``table`` (no-op on a fresh schema)."""
+        if self.dialect == "mysql":
+            existing = {
+                str(row.get("Field")) for row in self._query(f"SHOW COLUMNS FROM {table}")
+            }
+        else:
+            existing = {
+                str(row.get("name"))
+                for row in self._query(f"PRAGMA table_info({table})")
+            }
+        for name, ddl in additions:
+            if name in existing:
+                continue
+            try:
+                self._execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            except Exception as exc:  # MySQL duplicate column 1060
+                message = str(exc).lower()
+                if "1060" in message or "duplicate column" in message:
+                    continue
+                raise
 
     def _create_index(self, name: str, table: str, columns: str) -> None:
         if self.dialect == "mysql":
@@ -810,6 +858,7 @@ class Store:
                     int(row.get("batch_id") or 0),
                     int(row.get("block_seq") or 0),
                     int(row.get("wall_ms") or 0),
+                    int(row.get("orig_tick_ms") or 0) & 0xFFFFFFFF,
                     int(row.get("fs") or 250),
                     samples,
                     str(row.get("source") or "backfill"),
@@ -820,9 +869,9 @@ class Store:
             return 0
         sql = (
             f"{self._ignore} INTO ecg_blocks "
-            "(device_id, boot_id, batch_id, block_seq, wall_ms, fs, "
-            "samples, source, created_at_ms) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "(device_id, boot_id, batch_id, block_seq, wall_ms, orig_tick_ms, "
+            "fs, samples, source, created_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         self._executemany(sql, values)
         return len(values)
@@ -840,13 +889,55 @@ class Store:
         lookback_ms = 5_000
         rows = self._query(
             """
-            SELECT device_id, boot_id, batch_id, block_seq, wall_ms, fs,
-                   samples, source, created_at_ms
+            SELECT device_id, boot_id, batch_id, block_seq, wall_ms,
+                   orig_tick_ms, fs, samples, source, created_at_ms
             FROM ecg_blocks
             WHERE device_id = ? AND wall_ms >= ? AND wall_ms <= ?
             ORDER BY wall_ms ASC, id ASC
             """,
             (device_id, int(start_ms) - lookback_ms, int(end_ms)),
+        )
+        for row in rows:
+            samples = row.get("samples")
+            if isinstance(samples, memoryview):
+                samples = samples.tobytes()
+            elif isinstance(samples, bytearray):
+                samples = bytes(samples)
+            row["samples"] = bytes(samples or b"")
+        return rows
+
+    def list_ecg_blocks_by_tick(
+        self,
+        device_id: str,
+        boot_id: str,
+        start_tick_ms: int,
+        end_tick_ms: int,
+    ) -> list[dict[str, Any]]:
+        """Return blocks anchored on the device's monotonic tick axis.
+
+        ``orig_tick_ms`` is the first sample's ``HAL_GetTick()`` value, so a
+        window is expressed directly in device tick space and is immune to
+        cross-session 4G offset jitter.  ``LOOKBACK`` covers a block that
+        starts before the window but still contributes samples; the tick
+        space is 32-bit wrapping, so a wrapped window becomes two ranges.
+        """
+        lookback_ms = 5_000
+        start = (int(start_tick_ms) - lookback_ms) & 0xFFFFFFFF
+        end = int(end_tick_ms) & 0xFFFFFFFF
+        if start <= end:
+            window = "orig_tick_ms >= ? AND orig_tick_ms <= ?"
+        else:
+            window = "(orig_tick_ms >= ? OR orig_tick_ms <= ?)"
+        rows = self._query(
+            f"""
+            SELECT device_id, boot_id, batch_id, block_seq, wall_ms,
+                   orig_tick_ms, fs, samples, source, created_at_ms
+            FROM ecg_blocks
+            WHERE device_id = ? AND boot_id = ? AND orig_tick_ms > 0
+              AND {window}
+            ORDER BY orig_tick_ms ASC, id ASC
+            """,
+            (device_id, str(boot_id), start, end),
         )
         for row in rows:
             samples = row.get("samples")
@@ -864,7 +955,12 @@ class Store:
         source: str | None = None,
         device_id: str | None = None,
     ) -> None:
-        """Drop blocks received before ``before_ms`` (retention policy)."""
+        """Drop blocks received before ``before_ms`` (retention policy).
+
+        Deletion happens in bounded batches so a large table never holds the
+        store lock for the whole sweep.  MySQL needs the extra derived table
+        to re-open the target table inside the subquery.
+        """
         clauses = ["created_at_ms < ?"]
         params: list[Any] = [int(before_ms)]
         if source is not None:
@@ -873,9 +969,22 @@ class Store:
         if device_id is not None:
             clauses.append("device_id = ?")
             params.append(str(device_id))
-        self._execute(
-            f"DELETE FROM ecg_blocks WHERE {' AND '.join(clauses)}", params
-        )
+        where = " AND ".join(clauses)
+        if self.dialect == "mysql":
+            sql = (
+                "DELETE FROM ecg_blocks WHERE id IN ("
+                "SELECT id FROM ("
+                f"SELECT id FROM ecg_blocks WHERE {where} LIMIT 5000"
+                ") AS prune_batch)"
+            )
+        else:
+            sql = (
+                "DELETE FROM ecg_blocks WHERE id IN ("
+                f"SELECT id FROM ecg_blocks WHERE {where} LIMIT 5000)"
+            )
+        while True:
+            if self._execute_rowcount(sql, params) <= 0:
+                break
 
     def count_ecg_blocks(self, device_id: str | None = None) -> int:
         """Small diagnostic helper used by tests and the store health views."""
@@ -914,6 +1023,12 @@ class Store:
             fields.get("ack_by"),
             fields.get("ack_at_ms"),
             fields.get("ack_note"),
+            str(fields.get("boot_id") or "")[:64],
+            (
+                int(fields["orig_tick_ms"]) & 0xFFFFFFFF
+                if fields.get("orig_tick_ms") is not None
+                else None
+            ),
             now,
             now,
         )
@@ -922,8 +1037,8 @@ class Store:
                 (event_uid, device_id, kind, severity, title, state, source,
                  t_start_ms, t_end_ms, hr_trigger, hr_min, hr_max, meta_json,
                  fs, acc_fs, acc_json, ack_by, ack_at_ms, ack_note,
-                 created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 boot_id, orig_tick_ms, created_at_ms, updated_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         try:
             last_id = self._execute(sql, payload)
@@ -971,6 +1086,8 @@ class Store:
             "ack_by",
             "ack_at_ms",
             "ack_note",
+            "boot_id",
+            "orig_tick_ms",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:

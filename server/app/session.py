@@ -61,8 +61,28 @@ WAVE_COVERAGE_THRESHOLD = 0.99
 #: Firmware merges at most four 200 ms blocks into one ECG_BACKFILL frame.
 BACKFILL_MAX_BLOCKS = 4
 
+#: Live blocks are committed in small batches: one SQLite write transaction
+#: every ~2 s instead of one per 200 ms frame, while the in-memory ring still
+#: makes them visible to wave assembly immediately.
+LIVE_FLUSH_BLOCKS = 10
+LIVE_FLUSH_INTERVAL_MS = 2_000
+LIVE_BUFFER_MAX_BLOCKS = 600
+
+#: A pending wave is retried on a per-event exponential backoff (heartbeat /
+#: non-forced paths); a fresh BACKFILL frame forces an immediate retry.
+PENDING_WAVE_RETRY_BASE_MS = 15_000
+PENDING_WAVE_RETRY_MAX_MS = 120_000
+#: Windows this old cannot be repaired from live/backfill any more; drop
+#: them instead of polling the database forever.
+PENDING_WAVE_ABANDON_MS = 12 * 3600 * 1000
+
 #: Fire-and-forget commands: forwarded to the device, never written to cmd_logs.
 TRANSIENT_COMMANDS = frozenset({"mute", "unmute"})
+
+
+def tick_delta_ms(tick_ms: int, base_ms: int) -> int:
+    """Signed distance between two wrapping 32-bit device ticks."""
+    return ((int(tick_ms) - int(base_ms) + 0x80000000) & 0xFFFFFFFF) - 0x80000000
 
 
 # ---------------------------------------------------------------------------
@@ -154,14 +174,28 @@ class WaveBlock:
     fs: int
     samples: list[int]
     wall_ms: int
+    orig_tick_ms: int | None = None
+    boot_id: str | None = None
 
 
 class WaveCapture:
-    """A 2×half-window ECG slice assembled from overlapping frames."""
+    """A 2×half-window ECG slice assembled from overlapping frames.
+
+    The capture can live on either time axis:
+
+    * ``wall`` — legacy/cloud events without a device tick anchor;
+    * ``tick`` — edge events carrying ``(boot_id, orig_tick_ms)``.  Sample
+      slots are then addressed by the device's own monotonic tick, so a 4G
+      reconnect whose wall offset moved by a few hundred ms cannot open a
+      seam hole between pre-outage live blocks and replayed backfill blocks.
+    """
 
     __slots__ = (
         "event_id",
         "t_start_ms",
+        "half_ms",
+        "wall_start_ms",
+        "wall_end_ms",
         "start_ms",
         "end_ms",
         "fs",
@@ -170,6 +204,10 @@ class WaveCapture:
         "filled",
         "last_sample_wall",
         "historical",
+        "boot_id",
+        "t_start_tick_ms",
+        "start_tick_ms",
+        "end_tick_ms",
     )
 
     def __init__(
@@ -180,12 +218,15 @@ class WaveCapture:
         fs: int,
         *,
         historical: bool = False,
+        boot_id: str | None = None,
+        t_start_tick_ms: int | None = None,
     ):
         self.event_id = int(event_id)
         self.t_start_ms = int(t_start_ms)
         half_ms = int(round(half_window_s * 1000))
-        self.start_ms = self.t_start_ms - half_ms
-        self.end_ms = self.t_start_ms + half_ms
+        self.half_ms = half_ms
+        self.wall_start_ms = self.t_start_ms - half_ms
+        self.wall_end_ms = self.t_start_ms + half_ms
         self.fs = max(1, int(fs or 250))
         self.total = max(1, int(round((2 * half_ms / 1000.0) * self.fs)))
         self.buf: list[int | None] = [None] * self.total
@@ -195,18 +236,41 @@ class WaveCapture:
         # backfill round ends; they must never be killed by wall-clock
         # staleness or by live-frame progress in another time range.
         self.historical = bool(historical)
+        self.boot_id = str(boot_id) if boot_id else None
+        self.t_start_tick_ms = (
+            int(t_start_tick_ms) & 0xFFFFFFFF
+            if self.boot_id and t_start_tick_ms is not None
+            else None
+        )
+        if self.t_start_tick_ms is None:
+            self.start_tick_ms = None
+            self.end_tick_ms = None
+            self.start_ms = self.wall_start_ms
+            self.end_ms = self.wall_end_ms
+        else:
+            self.start_tick_ms = (self.t_start_tick_ms - half_ms) & 0xFFFFFFFF
+            self.end_tick_ms = (self.t_start_tick_ms + half_ms) & 0xFFFFFFFF
+            # Synthetic sample axis: 0 .. 2*half_ms, addressed by tick deltas.
+            self.start_ms = 0
+            self.end_ms = 2 * half_ms
 
-    def add(self, start_wall_ms: int | float, fs: int, samples: Iterable[int]) -> float | None:
+    @property
+    def uses_tick(self) -> bool:
+        return self.t_start_tick_ms is not None
+
+    def _fill(
+        self, start_axis_ms: int | float, fs: int, samples: Iterable[int]
+    ) -> float | None:
         samples_list = list(samples)
         if not samples_list:
             return None
         source_fs = max(1, int(fs or self.fs))
         duration_ms = (len(samples_list) - 1) * 1000.0 / source_fs
-        last_wall = float(start_wall_ms) + duration_ms
-        if last_wall < self.start_ms or start_wall_ms > self.end_ms:
+        last_axis = float(start_axis_ms) + duration_ms
+        if last_axis < self.start_ms or start_axis_ms > self.end_ms:
             return None
         ratio = self.fs / source_fs
-        j0 = int(round((start_wall_ms - self.start_ms) * self.fs / 1000.0))
+        j0 = int(round((start_axis_ms - self.start_ms) * self.fs / 1000.0))
         for index, value in enumerate(samples_list):
             target = j0 + int(round(index * ratio))
             if 0 <= target < self.total and self.buf[target] is None:
@@ -215,9 +279,51 @@ class WaveCapture:
                 except (TypeError, ValueError):
                     continue
                 self.filled += 1
+        return last_axis
+
+    def add(self, start_wall_ms: int | float, fs: int, samples: Iterable[int]) -> float | None:
+        last_wall = self._fill(start_wall_ms, fs, samples)
+        if last_wall is None:
+            return None
         if self.last_sample_wall is None or last_wall > self.last_sample_wall:
             self.last_sample_wall = last_wall
         return last_wall
+
+    def add_tick(
+        self, orig_tick_ms: int | None, fs: int, samples: Iterable[int]
+    ) -> float | None:
+        """Add a block anchored on the device tick axis (first sample tick)."""
+        if self.t_start_tick_ms is None or orig_tick_ms is None:
+            return None
+        tick = int(orig_tick_ms) & 0xFFFFFFFF
+        axis_start = tick_delta_ms(tick, self.start_tick_ms)
+        last_axis = self._fill(axis_start, fs, samples)
+        if last_axis is None:
+            return None
+        wall_start = self.t_start_ms + tick_delta_ms(tick, self.t_start_tick_ms)
+        last_wall = wall_start + (last_axis - axis_start)
+        if self.last_sample_wall is None or last_wall > self.last_sample_wall:
+            self.last_sample_wall = last_wall
+        return last_wall
+
+    def add_source(
+        self,
+        wall_ms: int | float | None,
+        fs: int,
+        samples: Iterable[int],
+        *,
+        boot_id: str | None = None,
+        orig_tick_ms: int | None = None,
+    ) -> float | None:
+        if self.uses_tick:
+            if orig_tick_ms is None:
+                return None
+            if boot_id and self.boot_id and str(boot_id) != self.boot_id:
+                return None
+            return self.add_tick(orig_tick_ms, fs, samples)
+        if wall_ms is None:
+            return None
+        return self.add(wall_ms, fs, samples)
 
     @property
     def complete(self) -> bool:
@@ -250,16 +356,20 @@ def samples_from_blob(blob: bytes | bytearray | memoryview | None) -> list[int]:
 
 
 def build_wave(
-    sources: Iterable[tuple[int | float, int, Iterable[int]]],
+    sources: Iterable[tuple[int | float | None, int, Iterable[int]]],
     t_start_ms: int,
     half_window_s: float,
     fs: int,
     *,
     historical: bool,
     now_ms: int,
+    boot_id: str | None = None,
+    t_start_tick_ms: int | None = None,
 ) -> tuple[bytes | None, int, int]:
-    """Assemble a ±half-window wave from ``(wall_ms, fs, samples)`` sources.
+    """Assemble a ±half-window wave from ``(anchor, fs, samples)`` sources.
 
+    ``anchor`` is a wall-clock first-sample time, or — when ``boot_id`` and
+    ``t_start_tick_ms`` are provided — the device tick of the first sample.
     Returns ``(wave_bytes, filled, total)``.  A wave is only returned when it
     is complete, or when the window has already ended and coverage reaches
     :data:`WAVE_COVERAGE_THRESHOLD`.  Live windows that are still open never
@@ -267,10 +377,21 @@ def build_wave(
     it as 2048 fill would permanently poison the event record.
     """
     capture = WaveCapture(
-        0, t_start_ms, half_window_s, fs, historical=historical
+        0,
+        t_start_ms,
+        half_window_s,
+        fs,
+        historical=historical,
+        boot_id=boot_id,
+        t_start_tick_ms=t_start_tick_ms,
     )
-    for wall_ms, source_fs, samples in sources:
-        capture.add(wall_ms, source_fs, samples)
+    for anchor, source_fs, samples in sources:
+        if capture.uses_tick:
+            capture.add_tick(
+                int(anchor) if anchor is not None else None, source_fs, samples
+            )
+        elif anchor is not None:
+            capture.add(anchor, source_fs, samples)
     if capture.filled <= 0:
         return None, capture.filled, capture.total
     if capture.complete:
@@ -430,9 +551,17 @@ class DeviceSession:
         self.mute_source: str | None = None
         self.recent_hr: deque[tuple[int, int]] = deque()
         self.captures: dict[int, WaveCapture] = {}
-        #: Events whose ±5 s window is not fully covered yet.  Retried after
-        #: every live/backfill frame and at replay time.
+        #: Events whose ±5 s window is not fully covered yet.  Retried with a
+        #: per-event exponential backoff after backfill frames and heartbeat
+        #: ticks; abandoned once the window is unrecoverable.
         self.pending_wave_events: set[int] = set()
+        self.pending_wave_retry_at: dict[int, int] = {}
+        self.pending_wave_failures: dict[int, int] = {}
+        self.pending_wave_anchor_ms: dict[int, int] = {}
+        #: Live ECG rows not committed yet (batched ~2 s / 10 blocks).  They
+        #: are already in ``ring`` so wave assembly sees them immediately.
+        self.pending_live_blocks: list[dict[str, Any]] = []
+        self.last_live_flush_ms: int = 0
         self.cloud: dict[str, CloudWatch] = {
             "tachy": CloudWatch("tachy"),
             "brady": CloudWatch("brady"),
@@ -451,6 +580,11 @@ class DeviceSession:
         self.ring.clear()
         self.captures.clear()
         self.pending_wave_events.clear()
+        self.pending_wave_retry_at.clear()
+        self.pending_wave_failures.clear()
+        self.pending_wave_anchor_ms.clear()
+        self.pending_live_blocks.clear()
+        self.last_live_flush_ms = 0
         self.active_events.clear()
         self.evaluator.reset()
         self.sos_active = False
@@ -545,11 +679,102 @@ class DeviceSession:
     # ------------------------------------------------------------------ #
     # ring buffer / captures
     # ------------------------------------------------------------------ #
-    def append_live_block(self, t0: float, fs: int, samples: list[int], wall_ms: int) -> None:
-        self.ring.append(WaveBlock(float(t0), int(fs), samples, int(wall_ms)))
+    def append_live_block(
+        self,
+        t0: float,
+        fs: int,
+        samples: list[int],
+        wall_ms: int,
+        *,
+        orig_tick_ms: int | None = None,
+        boot_id: str | None = None,
+    ) -> None:
+        self.ring.append(
+            WaveBlock(
+                float(t0),
+                int(fs),
+                samples,
+                int(wall_ms),
+                int(orig_tick_ms) & 0xFFFFFFFF if orig_tick_ms is not None else None,
+                str(boot_id) if boot_id else None,
+            )
+        )
         self.last_live_t0 = float(t0)
         while self.ring and (t0 - self.ring[0].t0) > RING_SECONDS:
             self.ring.popleft()
+
+    def enqueue_live_block(self, row: dict[str, Any]) -> None:
+        """Buffer a live block row; it is committed in ``flush_live_blocks``."""
+        if not self.pending_live_blocks:
+            self.last_live_flush_ms = self.manager.now_ms()
+        self.pending_live_blocks.append(row)
+        if len(self.pending_live_blocks) > LIVE_BUFFER_MAX_BLOCKS:
+            dropped = len(self.pending_live_blocks) - LIVE_BUFFER_MAX_BLOCKS
+            del self.pending_live_blocks[:dropped]
+            logger.warning(
+                "live block buffer overflow for %s: dropped %d oldest rows",
+                self.device_id,
+                dropped,
+            )
+
+    def buffered_live_wave_blocks(self) -> list[WaveBlock]:
+        """Expose not-yet-committed live rows as ring-style blocks.
+
+        The ring normally already holds them, but assembly must not depend on
+        the 60 s ring window while a database outage delays the batch flush.
+        """
+        blocks: list[WaveBlock] = []
+        for row in self.pending_live_blocks:
+            samples = samples_from_blob(row.get("samples"))
+            if not samples:
+                continue
+            raw_tick = row.get("orig_tick_ms")
+            blocks.append(
+                WaveBlock(
+                    t0=0.0,
+                    fs=max(1, int(row.get("fs") or self.fs)),
+                    samples=samples,
+                    wall_ms=int(row.get("wall_ms") or 0),
+                    orig_tick_ms=(
+                        int(raw_tick) & 0xFFFFFFFF
+                        if raw_tick is not None
+                        else None
+                    ),
+                    boot_id=str(row.get("boot_id") or "") or None,
+                )
+            )
+        return blocks
+
+    async def flush_live_blocks(self, *, force: bool = False) -> None:
+        """Commit buffered live ECG rows in one transaction.
+
+        Called at 5 Hz but only writes when 10 blocks accumulated or the
+        batch window (~2 s) elapsed.  On failure the rows stay buffered so a
+        later flush can retry; the in-memory ring already exposes them.
+        """
+        if not self.pending_live_blocks:
+            return
+        now = self.manager.now_ms()
+        if (
+            not force
+            and len(self.pending_live_blocks) < LIVE_FLUSH_BLOCKS
+            and now - self.last_live_flush_ms < LIVE_FLUSH_INTERVAL_MS
+        ):
+            return
+        rows = self.pending_live_blocks
+        self.pending_live_blocks = []
+        self.last_live_flush_ms = now
+        try:
+            await asyncio.to_thread(self.manager.store.insert_ecg_blocks, rows)
+        except Exception:  # pragma: no cover - live streaming must survive DB hiccups
+            logger.exception(
+                "failed to persist %d live ECG blocks for %s; will retry",
+                len(rows),
+                self.device_id,
+            )
+            self.pending_live_blocks = rows + self.pending_live_blocks
+            if len(self.pending_live_blocks) > LIVE_BUFFER_MAX_BLOCKS:
+                del self.pending_live_blocks[: len(self.pending_live_blocks) - LIVE_BUFFER_MAX_BLOCKS]
 
     def backlog(self, seconds: float = 10.0) -> list[dict[str, Any]]:
         if not self.ring:
@@ -569,13 +794,131 @@ class DeviceSession:
             )
         return result
 
+    # ------------------------------------------------------------------ #
+    # pending wave bookkeeping
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _row_tick_anchor(
+        row: dict[str, Any],
+    ) -> tuple[str | None, int | None]:
+        """Return ``(boot_id, orig_tick_ms)`` when a row has a usable anchor."""
+        boot_id = str(row.get("boot_id") or "")
+        raw = row.get("orig_tick_ms")
+        if not boot_id or raw is None:
+            return None, None
+        try:
+            tick = int(raw) & 0xFFFFFFFF
+        except (TypeError, ValueError):
+            return None, None
+        if tick <= 0:
+            return None, None
+        return boot_id, tick
+
+    def _mark_wave_pending(self, event_id: int, t_start_ms: int | None = None) -> None:
+        event_id = int(event_id)
+        self.pending_wave_events.add(event_id)
+        if t_start_ms is not None:
+            self.pending_wave_anchor_ms[event_id] = int(t_start_ms)
+        failures = int(self.pending_wave_failures.get(event_id, 0))
+        delay = min(
+            PENDING_WAVE_RETRY_BASE_MS * (2 ** min(failures, 3)),
+            PENDING_WAVE_RETRY_MAX_MS,
+        )
+        self.pending_wave_failures[event_id] = failures + 1
+        self.pending_wave_retry_at[event_id] = self.manager.now_ms() + delay
+
+    def _clear_wave_pending(self, event_id: int, *, drop_capture: bool = True) -> None:
+        event_id = int(event_id)
+        self.pending_wave_events.discard(event_id)
+        self.pending_wave_retry_at.pop(event_id, None)
+        self.pending_wave_failures.pop(event_id, None)
+        self.pending_wave_anchor_ms.pop(event_id, None)
+        if drop_capture:
+            self.captures.pop(event_id, None)
+
+    def abandon_unrecoverable_waves(
+        self, *, now: int | None = None, final_sweep: bool = False
+    ) -> list[int]:
+        """Drop pending waves that can no longer be repaired.
+
+        After a backfill round ends (``final_sweep``) every still-incomplete
+        historical window is unrecoverable; independently, any window older
+        than :data:`PENDING_WAVE_ABANDON_MS` is dropped even if a round never
+        finishes.  This prevents永久挂起 and unbounded capture growth.
+        """
+        if self.backfill.syncing:
+            # An active round may still fill recent windows; only the hard
+            # 12-hour age cut-off still applies below.
+            final_sweep = False
+        now = self.manager.now_ms() if now is None else int(now)
+        half_ms = int(round(self.manager.settings.wave_half_window_s * 1000))
+        abandoned: list[int] = []
+        candidates = set(self.pending_wave_events)
+        candidates.update(self.captures)
+        for event_id in list(candidates):
+            capture = self.captures.get(event_id)
+            anchor = self.pending_wave_anchor_ms.get(event_id)
+            if anchor is None and capture is not None:
+                anchor = capture.t_start_ms
+            too_old = anchor is not None and now - int(anchor) > PENDING_WAVE_ABANDON_MS
+            window_ended = anchor is not None and now >= int(anchor) + half_ms
+            if not too_old and not (final_sweep and window_ended):
+                continue
+            self._clear_wave_pending(event_id)
+            abandoned.append(event_id)
+            logger.warning(
+                "abandoning unrecoverable ECG wave for event %s on %s "
+                "(final_sweep=%s, age_ms=%s)",
+                event_id,
+                self.device_id,
+                final_sweep,
+                None if anchor is None else now - int(anchor),
+            )
+        return abandoned
+
     async def _prefill_capture(self, capture: WaveCapture) -> None:
         """Seed a capture from persisted blocks plus the in-memory live ring.
 
         ECG_BACKFILL frames are persisted before they are fed to captures, so
         the database is the authoritative history.  The ring still matters for
-        the newest live blocks and for the instant an event is inserted.
+        the newest live blocks (including rows still waiting in the batched
+        write buffer) and for the instant an event is inserted.  Tick-anchored
+        captures query the device tick axis directly, which is immune to the
+        4G wall-offset jitter between two sessions.
         """
+        if capture.uses_tick:
+            try:
+                rows = await asyncio.to_thread(
+                    self.manager.store.list_ecg_blocks_by_tick,
+                    self.device_id,
+                    capture.boot_id or "",
+                    capture.start_tick_ms,
+                    capture.end_tick_ms,
+                )
+            except Exception:  # pragma: no cover - DB failure must not kill the stream
+                logger.exception(
+                    "failed to prefill tick-axis capture for %s", self.device_id
+                )
+                rows = []
+            for row in rows:
+                capture.add_tick(
+                    int(row["orig_tick_ms"]),
+                    int(row["fs"]),
+                    samples_from_blob(row["samples"]),
+                )
+            for block in list(self.ring):
+                if block.orig_tick_ms is None:
+                    continue
+                if block.boot_id and capture.boot_id and block.boot_id != capture.boot_id:
+                    continue
+                capture.add_tick(block.orig_tick_ms, block.fs, block.samples)
+            for block in self.buffered_live_wave_blocks():
+                if block.orig_tick_ms is None:
+                    continue
+                if block.boot_id and capture.boot_id and block.boot_id != capture.boot_id:
+                    continue
+                capture.add_tick(block.orig_tick_ms, block.fs, block.samples)
+            return
         try:
             rows = await asyncio.to_thread(
                 self.manager.store.list_ecg_blocks,
@@ -593,6 +936,8 @@ class DeviceSession:
                 samples_from_blob(row["samples"]),
             )
         for block in list(self.ring):
+            capture.add(block.wall_ms, block.fs, block.samples)
+        for block in self.buffered_live_wave_blocks():
             capture.add(block.wall_ms, block.fs, block.samples)
 
     async def start_capture(
@@ -618,69 +963,78 @@ class DeviceSession:
             # first, which also handles EVENT arriving after all backfill.
             if await self.ensure_event_wave(row, force=force):
                 return
+        boot_id, orig_tick = self._row_tick_anchor(row)
         capture = WaveCapture(
             event_id,
             int(t_start_ms),
             self.manager.settings.wave_half_window_s,
             self.fs,
             historical=historical,
+            boot_id=boot_id,
+            t_start_tick_ms=orig_tick,
         )
         self.captures[event_id] = capture
         await self._prefill_capture(capture)
         await self.finalize_ready_captures()
 
     async def ensure_event_wave(
-        self, row: dict[str, Any], *, force: bool = False
+        self, row: dict[str, Any], *, force: bool = False, retry: bool = True
     ) -> bool:
-        """Try to build and persist an event's wave from DB + live ring."""
+        """Try to build and persist an event's wave from DB + live ring.
+
+        ``retry=False`` is used by the replay path: it gets one on-demand
+        attempt without re-entering the pending-wave retry loop after an
+        abandoned event.
+        """
         kind = str(row.get("kind") or "")
         if not force and kind not in WAVE_KINDS and str(row.get("source")) != "rule":
             return False
         event_id = int(row.get("id") or 0)
         if event_id <= 0:
             return False
+        t_start_ms = int(row.get("t_start_ms") or 0)
         active = self.active_events.get(event_id)
-        previous = active.get("has_wave") if active is not None else None
-        if active is not None:
-            # See finalize_ready_captures(): the BLOB may become visible to
-            # readers while the worker thread is still returning.
-            active["has_wave"] = True
         try:
             ok = await self.manager.assemble_event_wave(
                 self.device_id,
                 row,
-                ring_blocks=list(self.ring),
+                ring_blocks=list(self.ring) + self.buffered_live_wave_blocks(),
                 force=force,
             )
         except Exception:  # pragma: no cover - keep the stream alive, retry later
             logger.exception("wave assembly failed for event %s", event_id)
-            if active is not None:
-                active["has_wave"] = previous
-            self.pending_wave_events.add(event_id)
+            if retry:
+                self._mark_wave_pending(event_id, t_start_ms)
             return False
         if ok:
-            self.pending_wave_events.discard(event_id)
-            self.captures.pop(event_id, None)
+            self._clear_wave_pending(event_id)
             row["has_wave"] = True
             if active is not None:
+                # Only flip the snapshot after the BLOB was confirmed written.
                 active["has_wave"] = True
-        else:
-            if active is not None:
-                active["has_wave"] = previous
-            self.pending_wave_events.add(event_id)
+        elif retry:
+            self._mark_wave_pending(event_id, t_start_ms)
         return ok
 
-    async def ensure_pending_waves(self) -> None:
-        """Retry incomplete event waves; cheap when nothing is pending."""
+    async def ensure_pending_waves(self, *, force: bool = False) -> None:
+        """Retry incomplete event waves with a per-event backoff.
+
+        ``force=True`` is used right after a fresh BACKFILL frame was
+        persisted: that frame may have completed the window, so the backoff is
+        bypassed.  Otherwise the normal heartbeat path only re-reads an event
+        once every 15–120 s.
+        """
         if not self.pending_wave_events:
             return
+        now = self.manager.now_ms()
         for event_id in list(self.pending_wave_events):
+            if not force and int(self.pending_wave_retry_at.get(event_id, 0)) > now:
+                continue
             row = await asyncio.to_thread(
                 self.manager.store.get_event, int(event_id)
             )
             if row is None or row.get("has_wave"):
-                self.pending_wave_events.discard(event_id)
-                self.captures.pop(event_id, None)
+                self._clear_wave_pending(event_id)
                 continue
             await self.ensure_event_wave(row)
 
@@ -691,6 +1045,8 @@ class DeviceSession:
         samples: Iterable[int],
         *,
         source: str = "live",
+        boot_id: str | None = None,
+        orig_tick_ms: int | None = None,
     ) -> None:
         samples = list(samples)
         if samples and source == "live":
@@ -701,7 +1057,13 @@ class DeviceSession:
         if not cap_list:
             return
         for capture in cap_list:
-            capture.add(wall_ms, fs, samples)
+            capture.add_source(
+                wall_ms,
+                fs,
+                samples,
+                boot_id=boot_id,
+                orig_tick_ms=orig_tick_ms,
+            )
         await self.finalize_ready_captures()
 
     def _capture_ready(
@@ -722,13 +1084,13 @@ class DeviceSession:
             if force:
                 return True
             return backfill_done and capture.coverage >= WAVE_COVERAGE_THRESHOLD
-        stale = now >= capture.end_ms + CAPTURE_STALE_MS
+        stale = now >= capture.wall_end_ms + CAPTURE_STALE_MS
         progress = self.last_sample_wall_ms
         if capture.last_sample_wall is not None and (
             progress is None or capture.last_sample_wall > progress
         ):
             progress = capture.last_sample_wall
-        reached_end = progress is not None and progress >= capture.end_ms + grace
+        reached_end = progress is not None and progress >= capture.wall_end_ms + grace
         return force or reached_end or stale
 
     async def finalize_ready_captures(
@@ -753,7 +1115,7 @@ class DeviceSession:
             # A partial buffer is never written: filling the holes with 2048
             # would look like a valid 10 s wave and block later repair.
             if capture.coverage < WAVE_COVERAGE_THRESHOLD:
-                self.pending_wave_events.add(capture.event_id)
+                self._mark_wave_pending(capture.event_id, capture.t_start_ms)
                 continue
             wave = capture.to_bytes()
             active = self.active_events.get(capture.event_id)
@@ -776,7 +1138,7 @@ class DeviceSession:
                 )
                 if active is not None:
                     active["has_wave"] = previous
-                self.pending_wave_events.add(capture.event_id)
+                self._mark_wave_pending(capture.event_id, capture.t_start_ms)
                 continue
             if not wrote:
                 # Another path (or a replay request) may already have stored
@@ -787,9 +1149,9 @@ class DeviceSession:
                 if existing is None:
                     if active is not None:
                         active["has_wave"] = previous
-                    self.pending_wave_events.add(capture.event_id)
+                    self._mark_wave_pending(capture.event_id, capture.t_start_ms)
                     continue
-            self.pending_wave_events.discard(capture.event_id)
+            self._clear_wave_pending(capture.event_id, drop_capture=False)
 
     def hr_range(self, center_ms: int) -> tuple[int | None, int | None]:
         values = [
@@ -1121,6 +1483,8 @@ class SessionManager:
             with contextlib.suppress(Exception):
                 await conn.close(reason="device removed")
         with contextlib.suppress(Exception):
+            await session.flush_live_blocks(force=True)
+        with contextlib.suppress(Exception):
             await session.finalize_ready_captures(force=True)
         self.broadcaster.publish_ward(
             {"type": "ward_telemetry", "devices": self.snapshots()}
@@ -1357,10 +1721,10 @@ class SessionManager:
         event_id = int(row.get("id") or 0)
         if event_id <= 0:
             return False
-        # Do not trust ``row["has_wave"]`` here: callers may optimistically
-        # flip the active-event dict while a previous assembly is in flight,
-        # and that dict can be the same object as ``row``.  The BLOB is the
-        # only authoritative answer.
+        # Do not trust ``row["has_wave"]`` here: finalize_ready_captures()
+        # flips the active-event dict while the BLOB write is in flight, and
+        # that dict can be the same object as ``row``.  The BLOB is the only
+        # authoritative answer.
         try:
             if await asyncio.to_thread(self.store.get_event_wave, event_id) is not None:
                 return True
@@ -1373,25 +1737,67 @@ class SessionManager:
         fs = max(1, int(row.get("fs") or 250))
         half_window_s = self.settings.wave_half_window_s
         half_ms = int(round(half_window_s * 1000))
-        start_ms = t_start_ms - half_ms
-        end_ms = t_start_ms + half_ms
+        boot_id = str(row.get("boot_id") or "")
+        raw_tick = row.get("orig_tick_ms")
         try:
-            blocks = await asyncio.to_thread(
-                self.store.list_ecg_blocks, device_id, start_ms, end_ms
+            t_start_tick_ms = (
+                int(raw_tick) & 0xFFFFFFFF if raw_tick is not None else None
             )
-        except Exception:  # pragma: no cover - DB failure must not kill the stream
-            logger.exception("failed to load ECG blocks for %s", device_id)
-            return False
-        sources: list[tuple[int | float, int, Iterable[int]]] = [
-            (
-                int(block["wall_ms"]),
-                int(block["fs"]),
-                samples_from_blob(block["samples"]),
-            )
-            for block in blocks
-        ]
-        for block in ring_blocks:
-            sources.append((block.wall_ms, block.fs, block.samples))
+        except (TypeError, ValueError):
+            t_start_tick_ms = None
+        if not boot_id or t_start_tick_ms is None or t_start_tick_ms <= 0:
+            boot_id, t_start_tick_ms = "", None
+        tick_axis = t_start_tick_ms is not None
+        if tick_axis:
+            # Device tick axis: immune to the wall-offset jump between the
+            # pre-outage session and the reconnecting one.
+            start_tick = (t_start_tick_ms - half_ms) & 0xFFFFFFFF
+            end_tick = (t_start_tick_ms + half_ms) & 0xFFFFFFFF
+            try:
+                blocks = await asyncio.to_thread(
+                    self.store.list_ecg_blocks_by_tick,
+                    device_id,
+                    boot_id,
+                    start_tick,
+                    end_tick,
+                )
+            except Exception:  # pragma: no cover - DB failure must not kill the stream
+                logger.exception("failed to load tick ECG blocks for %s", device_id)
+                return False
+            sources: list[tuple[int | float | None, int, Iterable[int]]] = [
+                (
+                    int(block["orig_tick_ms"]),
+                    int(block["fs"]),
+                    samples_from_blob(block["samples"]),
+                )
+                for block in blocks
+            ]
+            for block in ring_blocks:
+                if block.orig_tick_ms is None:
+                    continue
+                if block.boot_id and block.boot_id != boot_id:
+                    continue
+                sources.append((block.orig_tick_ms, block.fs, block.samples))
+        else:
+            start_ms = t_start_ms - half_ms
+            end_ms = t_start_ms + half_ms
+            try:
+                blocks = await asyncio.to_thread(
+                    self.store.list_ecg_blocks, device_id, start_ms, end_ms
+                )
+            except Exception:  # pragma: no cover - DB failure must not kill the stream
+                logger.exception("failed to load ECG blocks for %s", device_id)
+                return False
+            sources = [
+                (
+                    int(block["wall_ms"]),
+                    int(block["fs"]),
+                    samples_from_blob(block["samples"]),
+                )
+                for block in blocks
+            ]
+            for block in ring_blocks:
+                sources.append((block.wall_ms, block.fs, block.samples))
         now = self.now_ms()
         wave, filled, total = build_wave(
             sources,
@@ -1400,6 +1806,8 @@ class SessionManager:
             fs,
             historical=t_start_ms + half_ms <= now,
             now_ms=now,
+            boot_id=boot_id or None,
+            t_start_tick_ms=t_start_tick_ms,
         )
         if wave is None:
             logger.debug(
@@ -1428,7 +1836,9 @@ class SessionManager:
             return False
         session = self.sessions.get(device_id)
         if session is not None:
-            return await session.ensure_event_wave(row)
+            # Replay is a single on-demand attempt; do not resurrect an event
+            # that the abandonment sweep removed from the retry loop.
+            return await session.ensure_event_wave(row, retry=False)
         return await self.assemble_event_wave(device_id, row)
 
     # ------------------------------------------------------------------ #
@@ -1557,6 +1967,8 @@ class SessionManager:
 
         if boot_changed:
             await session.finalize_ready_captures(force=True)
+            with contextlib.suppress(Exception):
+                await session.flush_live_blocks(force=True)
             await self._abort_pending_cmds(session, "设备重启，指令作废")
             await self._close_active_events(session, now, reason="reboot")
             session.reset_for_boot(boot_id)
@@ -1697,6 +2109,8 @@ class SessionManager:
         if session is None:
             return
         if session.conn is conn:
+            with contextlib.suppress(Exception):
+                await session.flush_live_blocks(force=True)
             session.conn = None
             session.online = False
             self._broadcast_telemetry(session)
@@ -1757,10 +2171,12 @@ class SessionManager:
         t0 = block_seq * (sample_count or len(samples)) / float(fs)
         duration_ms = len(samples) * 1000.0 / fs
         # Firmware stamps ECG_LIVE with the block's *completion* tick.  The
-        # waveform store/ring use the first sample's wall time so that a block
-        # ending at the event instant is positioned before, not after, the
-        # event marker.
+        # waveform store/ring use the first sample's wall time / tick so that
+        # a block ending at the event instant is positioned before, not after,
+        # the event marker.
         sample_wall_ms = completion_wall_ms - int(round(duration_ms))
+        sample_tick_ms = (int(frame.tick_ms) - int(round(duration_ms))) & 0xFFFFFFFF
+        boot_id = session.boot_id or ""
 
         hr = int(data.get("hr") or 0)
         rr_ms = int(data.get("rr_ms") or 0)
@@ -1784,28 +2200,39 @@ class SessionManager:
         ) or int(session.imu.get("motion_score") or 0) >= 60
         session.last_block_seq = block_seq
         session.remember_hr(completion_wall_ms, hr)
-        try:
-            await asyncio.to_thread(
-                self.store.insert_ecg_blocks,
-                [
-                    {
-                        "device_id": session.device_id,
-                        "boot_id": session.boot_id or "",
-                        "batch_id": 0,
-                        "block_seq": block_seq,
-                        "wall_ms": sample_wall_ms,
-                        "fs": fs,
-                        "samples": samples_to_blob(samples),
-                        "source": "live",
-                        "created_at_ms": now,
-                    }
-                ],
-            )
-        except Exception:  # pragma: no cover - live streaming must survive DB hiccups
-            logger.exception("failed to persist live ECG block for %s", session.device_id)
-        session.append_live_block(t0, fs, samples, sample_wall_ms)
-        await session.feed_wave(sample_wall_ms, fs, samples, source="live")
-        await session.ensure_pending_waves()
+        # Buffer the row and commit one transaction per ~2 s instead of one
+        # per 200 ms frame.  The ring below makes it visible immediately.
+        session.enqueue_live_block(
+            {
+                "device_id": session.device_id,
+                "boot_id": boot_id,
+                "batch_id": 0,
+                "block_seq": block_seq,
+                "wall_ms": sample_wall_ms,
+                "orig_tick_ms": sample_tick_ms,
+                "fs": fs,
+                "samples": samples_to_blob(samples),
+                "source": "live",
+                "created_at_ms": now,
+            }
+        )
+        await session.flush_live_blocks()
+        session.append_live_block(
+            t0,
+            fs,
+            samples,
+            sample_wall_ms,
+            orig_tick_ms=sample_tick_ms,
+            boot_id=boot_id,
+        )
+        await session.feed_wave(
+            sample_wall_ms,
+            fs,
+            samples,
+            source="live",
+            boot_id=boot_id,
+            orig_tick_ms=sample_tick_ms,
+        )
 
         block_message = {
             "type": "ecg",
@@ -1964,9 +2391,9 @@ class SessionManager:
         if not isinstance(kind, str) or kind not in EDGE_EVENT_KINDS:
             return
         try:
-            orig_tick = int(payload.get("orig_tick_ms") or frame.tick_ms)
+            orig_tick = int(payload.get("orig_tick_ms") or frame.tick_ms) & 0xFFFFFFFF
         except (TypeError, ValueError):
-            orig_tick = frame.tick_ms
+            orig_tick = int(frame.tick_ms) & 0xFFFFFFFF
         t_start = session.wall_ms_for_tick(orig_tick)
         if t_start > now + 2000:
             t_start = now
@@ -1987,7 +2414,16 @@ class SessionManager:
 
         if state == "off":
             await self._handle_event_off(
-                session, event_uid, kind, t_start, now, severity, title, meta
+                session,
+                event_uid,
+                kind,
+                t_start,
+                now,
+                severity,
+                title,
+                meta,
+                boot_id=str(session.boot_id or ""),
+                orig_tick_ms=orig_tick,
             )
             return
 
@@ -2031,6 +2467,8 @@ class SessionManager:
                     "fs": session.fs,
                     "acc_fs": _safe_number(acc_fs, int),
                     "acc_mag_g": acc_mag if isinstance(acc_mag, list) else None,
+                    "boot_id": str(session.boot_id or ""),
+                    "orig_tick_ms": orig_tick,
                 },
             )
         except Exception:  # pragma: no cover
@@ -2086,6 +2524,9 @@ class SessionManager:
         severity: str,
         title: str,
         meta: dict[str, Any],
+        *,
+        boot_id: str = "",
+        orig_tick_ms: int | None = None,
     ) -> None:
         if t_start <= 0:
             t_start = int(now)
@@ -2120,6 +2561,8 @@ class SessionManager:
                         "t_end_ms": end_ms,
                         "meta": meta,
                         "fs": session.fs,
+                        "boot_id": boot_id,
+                        "orig_tick_ms": orig_tick_ms,
                     },
                 )
             except Exception:  # pragma: no cover
@@ -2322,7 +2765,14 @@ class SessionManager:
         duplicate = batch_id in session.seen_backfill_batches
         samples = [int(value) & 0xFFFF for value in data.get("samples") or []]
         remain = max(0, int(data.get("remain_blocks") or 0))
-        orig_wall = session.wall_ms_for_tick(int(data.get("orig_tick_ms") or 0))
+        orig_tick = int(data.get("orig_tick_ms") or 0) & 0xFFFFFFFF
+        if orig_tick == 0:
+            # Tick 0 means the firmware did not stamp the block; accepting it
+            # would invent a bogus wall/tick anchor for the whole frame.
+            raise protocol.ProtocolError(
+                "ECG_BACKFILL orig_tick_ms must be non-zero"
+            )
+        orig_wall = session.wall_ms_for_tick(orig_tick)
         fs = max(1, int(session.fs or 250))
         total_samples = len(samples)
         duration_ms = total_samples * 1000.0 / fs
@@ -2344,6 +2794,7 @@ class SessionManager:
             block_count = 1
             block_duration_ms = duration_ms
         first_wall = orig_wall - int(round(block_duration_ms))
+        first_tick = (orig_tick - int(round(block_duration_ms))) & 0xFFFFFFFF
         end_wall = first_wall + int(round(duration_ms))
 
         block_rows: list[dict[str, Any]] = []
@@ -2351,11 +2802,13 @@ class SessionManager:
             if block_count == 1:
                 chunk = samples
                 wall_ms = first_wall
+                block_tick = first_tick
             else:
                 chunk = samples[
                     index * per_block : (index + 1) * per_block
                 ]
                 wall_ms = first_wall + int(round(index * block_duration_ms))
+                block_tick = (first_tick + int(round(index * block_duration_ms))) & 0xFFFFFFFF
             block_rows.append(
                 {
                     "device_id": session.device_id,
@@ -2363,6 +2816,7 @@ class SessionManager:
                     "batch_id": batch_id,
                     "block_seq": first_seq + index,
                     "wall_ms": wall_ms,
+                    "orig_tick_ms": block_tick,
                     "fs": fs,
                     "samples": samples_to_blob(chunk),
                     "source": "backfill",
@@ -2443,25 +2897,42 @@ class SessionManager:
 
         # Repair every event that overlaps this frame, even for a duplicate
         # batch: the first delivery may have failed after the samples were
-        # decoded but before the wave was assembled.
-        await session.ensure_pending_waves()
+        # decoded but before the wave was assembled.  Blocks and vitals are
+        # already committed, so a hiccup in these read/assemble helpers must
+        # never withhold BACKFILL_ACK (the device would retry forever).
         half_ms = int(self.settings.wave_half_window_s * 1000)
         try:
-            needing = await asyncio.to_thread(
-                self.store.list_events_needing_wave,
+            await session.ensure_pending_waves(force=True)
+            try:
+                needing = await asyncio.to_thread(
+                    self.store.list_events_needing_wave,
+                    session.device_id,
+                    first_wall - half_ms - 1000,
+                    end_wall + half_ms + 1000,
+                )
+            except Exception:  # pragma: no cover
+                needing = []
+            for event_row in needing:
+                await session.start_capture(
+                    event_row,
+                    int(event_row.get("t_start_ms") or 0),
+                    force=event_row.get("source") == "rule",
+                )
+            for block_row in block_rows:
+                await session.feed_wave(
+                    int(block_row["wall_ms"]),
+                    int(block_row["fs"]),
+                    samples_from_blob(block_row["samples"]),
+                    source="backfill",
+                    boot_id=str(block_row.get("boot_id") or ""),
+                    orig_tick_ms=int(block_row.get("orig_tick_ms") or 0),
+                )
+        except Exception:  # pragma: no cover - never withhold an already-safe ACK
+            logger.exception(
+                "post-persist wave repair failed for %s (batch %s)",
                 session.device_id,
-                first_wall - half_ms - 1000,
-                end_wall + half_ms + 1000,
+                batch_id,
             )
-        except Exception:  # pragma: no cover
-            needing = []
-        for event_row in needing:
-            await session.start_capture(
-                event_row,
-                int(event_row.get("t_start_ms") or 0),
-                force=event_row.get("source") == "rule",
-            )
-        await session.feed_wave(first_wall, fs, samples, source="backfill")
 
         if not duplicate:
             self._broadcast_backfill_progress(session, done=remain == 0)
@@ -2472,25 +2943,39 @@ class SessionManager:
             state.syncing = False
             # Backfill is exhausted: make one final pass over every event in
             # the range that this round could possibly cover.  Events outside
-            # the received range cannot be repaired by this round and stay
-            # pending rather than being filled with a fake flat line.
+            # the received range cannot be repaired by this round and are
+            # abandoned rather than filled with a fake flat line.
             try:
-                missing = await asyncio.to_thread(
-                    self.store.list_events_needing_wave,
+                try:
+                    missing = await asyncio.to_thread(
+                        self.store.list_events_needing_wave,
+                        session.device_id,
+                        int(state.filled_from_ms or first_wall) - half_ms - 1000,
+                        int(state.filled_to_ms or end_wall) + half_ms + 1000,
+                        1000,
+                    )
+                except Exception:  # pragma: no cover
+                    missing = []
+                for event_row in missing:
+                    await session.ensure_event_wave(
+                        event_row,
+                        force=event_row.get("source") == "rule",
+                    )
+                await session.finalize_ready_captures(backfill_done=True)
+                await session.ensure_pending_waves(force=True)
+            except Exception:  # pragma: no cover - never withhold an already-safe ACK
+                logger.exception(
+                    "final backfill wave repair failed for %s (batch %s)",
                     session.device_id,
-                    int(state.filled_from_ms or first_wall) - half_ms - 1000,
-                    int(state.filled_to_ms or end_wall) + half_ms + 1000,
-                    1000,
+                    batch_id,
                 )
-            except Exception:  # pragma: no cover
-                missing = []
-            for event_row in missing:
-                await session.ensure_event_wave(
-                    event_row,
-                    force=event_row.get("source") == "rule",
+            try:
+                session.abandon_unrecoverable_waves(now=now, final_sweep=True)
+            except Exception:  # pragma: no cover - defensive
+                logger.exception(
+                    "failed to abandon unrecoverable waves for %s",
+                    session.device_id,
                 )
-            await session.finalize_ready_captures(backfill_done=True)
-            await session.ensure_pending_waves()
             if not state.logged_complete:
                 state.logged_complete = True
                 try:
@@ -2794,9 +3279,13 @@ class SessionManager:
         offline_after_ms = int(self.settings.offline_after_s * 1000)
         for session in list(self.sessions.values()):
             with contextlib.suppress(Exception):
+                await session.flush_live_blocks()
+            with contextlib.suppress(Exception):
                 await session.finalize_ready_captures()
             with contextlib.suppress(Exception):
                 await session.ensure_pending_waves()
+            with contextlib.suppress(Exception):
+                session.abandon_unrecoverable_waves(now=now)
             with contextlib.suppress(Exception):
                 await session.evaluator.evaluate(now)
             if (
@@ -2832,23 +3321,20 @@ class SessionManager:
         if now - self._last_prune_ms >= prune_interval_ms:
             self._last_prune_ms = now
             try:
-                has_pending = any(
-                    session.pending_wave_events
-                    for session in self.sessions.values()
-                )
-                if not has_pending:
-                    # Keep live blocks for offline devices: they are the only
-                    # copy of the left half of a disconnect-seam event until
-                    # the device reconnects and assembles its waves.
-                    for session in self.sessions.values():
-                        if not session.online:
-                            continue
-                        await asyncio.to_thread(
-                            self.store.prune_ecg_blocks,
-                            now - int(self.settings.wave_live_retention_s * 1000),
-                            source="live",
-                            device_id=session.device_id,
-                        )
+                # Keep live blocks per-device: only a device that still has an
+                # active pending wave (a capture or a retry) needs its seam
+                # history; everyone else is pruned normally.
+                for session in list(self.sessions.values()):
+                    if not session.online:
+                        continue
+                    if session.pending_wave_events or session.captures:
+                        continue
+                    await asyncio.to_thread(
+                        self.store.prune_ecg_blocks,
+                        now - int(self.settings.wave_live_retention_s * 1000),
+                        source="live",
+                        device_id=session.device_id,
+                    )
                 await asyncio.to_thread(
                     self.store.prune_ecg_blocks,
                     now - int(self.settings.wave_block_retention_s * 1000),
@@ -2874,7 +3360,9 @@ class SessionManager:
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
         self._background.clear()
-        for session in self.sessions.values():
+        for session in list(self.sessions.values()):
+            with contextlib.suppress(Exception):
+                await session.flush_live_blocks(force=True)
             with contextlib.suppress(Exception):
                 await session.finalize_ready_captures(force=True)
             session.pending_cmds.clear()

@@ -1109,11 +1109,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _store(request)
         manager = _manager(request)
         share = _share_or_http_error(store, share_token, manager.now_ms())
-        row = store.get_event(int(event_id))
+        row = await asyncio.to_thread(store.get_event, int(event_id))
         if row is None or row.get("device_id") != share.get("device_id"):
             raise HTTPException(status_code=404, detail="事件不存在")
         await manager.ensure_event_wave_by_id(str(row["device_id"]), int(event_id))
-        row = store.get_event(int(event_id)) or row
+        row = await asyncio.to_thread(store.get_event, int(event_id)) or row
         return _replay_payload(store, manager, row)
 
     # -- alarm presets / rules ----------------------------------------- #
