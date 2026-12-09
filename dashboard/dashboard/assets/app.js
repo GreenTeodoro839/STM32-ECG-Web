@@ -1,6 +1,6 @@
 import { ApiClient } from './api.js';
 import { DemoClient } from './demo.js';
-import { ECGChart, sparkline, trendChart } from './charts.js';
+import { ECGChart, accEnvelopeChart, sparkline, trendChart } from './charts.js';
 import { icon } from './icons.js';
 import { renderHistory, mountHistory } from './history.js';
 import { createNotificationUI, describeRule } from './notifications.js';
@@ -24,6 +24,45 @@ const severityNames = {info:'提示',warn:'关注',high:'高',critical:'紧急'}
 const roleNames = {owner:'拥有者',manager:'管理员',viewer:'只读查看'};
 const muteSourceNames = {remote_cmd:'云端指令',ap3216c_wave:'挥手',key:'按键',device:'设备上报'};
 const postureNames = {unknown:'未知',supine:'平躺',sitting:'静坐',standing:'站立',walking:'活动',fallen:'疑似跌倒'};
+const envLevelNames = {comfort:'环境舒适',warn:'环境预警',danger:'环境异常'};
+const envLevelTypes = {comfort:'',warn:'warn',danger:'high'};
+const lightStateNames = {day:'白天',dim:'偏暗',night:'夜间'};
+const pressTrendNames = {stable:'平稳',rising:'上升',falling:'下降'};
+const pressTrendArrows = {stable:'→',rising:'↗',falling:'↘'};
+const finite = v => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v));
+const envBadgeHtml = env => env?.env_level && envLevelNames[env.env_level] ? badge(envLevelNames[env.env_level], envLevelTypes[env.env_level] || '') : '<span class="legend">设备上报</span>';
+const motionLabel = imu => {
+  if (!imu) return '—';
+  if (imu.motion_artifact) return finite(imu.motion_score) ? `体动干扰 ${Math.round(Number(imu.motion_score))}` : '体动干扰';
+  if (!finite(imu.motion_score)) return '—';
+  const score = Math.round(Number(imu.motion_score));
+  return score >= 20 ? `活动 ${score}` : '平静';
+};
+const tiltSub = imu => finite(imu?.tilt_deg) ? `· ${Math.round(Number(imu.tilt_deg))}°` : '';
+const stepsSub = imu => finite(imu?.steps) ? `· ${Math.round(Number(imu.steps))} 步` : '';
+const heatSub = env => finite(env?.heat_index_c) ? `· 体感 ${val(env.heat_index_c, 1)}°` : '';
+const pressTrendSub = env => finite(env?.press_hpa) && env?.press_trend && pressTrendNames[env.press_trend] ? `· ${pressTrendArrows[env.press_trend]} ${pressTrendNames[env.press_trend]}` : '';
+const lightStateSub = env => finite(env?.lux) && env?.light_state && lightStateNames[env.light_state] ? `· ${lightStateNames[env.light_state]}` : '';
+function eventSensorMetaHtml(event, meta = {}) {
+  const m = meta && typeof meta === 'object' ? meta : {};
+  const items = [];
+  if (event.kind === 'fall') {
+    if (finite(m.impact_g)) items.push(['冲击峰值', `${val(m.impact_g, 2)} g`]);
+    if (finite(m.tilt_before_deg) || finite(m.tilt_after_deg)) items.push(['倾角变化', `${val(m.tilt_before_deg)}° → ${val(m.tilt_after_deg)}°`]);
+    if (finite(m.still_sec)) items.push(['静止确认', `${val(m.still_sec, 1)} 秒`]);
+    if (finite(m.confidence)) items.push(['判定置信度', `${Math.round(Number(m.confidence) * 100)} %`]);
+  } else if (event.kind === 'env_temp') {
+    if (finite(m.temp_c)) items.push(['触发温度', `${val(m.temp_c, 1)} °C`]);
+    if (finite(m.heat_index_c)) items.push(['体感热指数', `${val(m.heat_index_c, 1)} °C`]);
+  } else if (event.kind === 'env_humi') {
+    if (finite(m.humi_pct)) items.push(['触发湿度', `${val(m.humi_pct, 1)} %`]);
+  } else if (event.kind === 'env_pressure') {
+    if (finite(m.press_hpa)) items.push(['当前气压', `${val(m.press_hpa, 1)} hPa`]);
+    if (finite(m.delta_1h_hpa)) items.push(['1 小时变化', `${Number(m.delta_1h_hpa) > 0 ? '+' : ''}${val(m.delta_1h_hpa, 1)} hPa`]);
+  }
+  if (!items.length) return '';
+  return `<dl class="modal-meta sensor-meta">${items.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd>${esc(value)}</dd></div>`).join('')}</dl>`;
+}
 const sourceNames = {edge:'设备上报',offline:'离线监测',cloud:'离线监测'};
 const sourceName = source => sourceNames[source] || '设备上报';
 const routes = {monitor:{title:'实时监测',icon:'pulse'},history:{title:'历史数据',icon:'history'},events:{title:'事件中心',icon:'bell'},devices:{title:'设备管理',icon:'device'},settings:{title:'系统设置',icon:'settings'}};
@@ -168,12 +207,14 @@ function monitorPage() {
     <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'采集电压'}</b></span><span>电压 <b>0–3.3 V</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary">${prefs.showFrameRate?'<span>绘制 <b data-live="render-fps">—</b> fps</span>':''}<span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
   </section>
   <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><a class="text-btn" href="#/history">查看历史</a></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
-    <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span class="legend">设备上报</span></div><dl class="details-grid">
-      <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd data-live="posture">${esc(d.imu?.posture_label||postureNames[d.imu?.posture]||'未知')}</dd></div></div>
-      <div class="detail"><span class="detail-icon">${icon('thermometer',18)}</span><div><dt>环境温度</dt><dd><b data-live="temp" style="font-weight:450">${val(env.temp_c,1)}</b><span>°C</span></dd></div></div>
-      <div class="detail"><span class="detail-icon">${icon('drop',18)}</span><div><dt>环境湿度</dt><dd><b data-live="humi" style="font-weight:450">${val(env.humi_pct,0)}</b><span>%</span></dd></div></div>
-      <div class="detail"><span class="detail-icon">${icon('sun',18)}</span><div><dt>光照强度</dt><dd><b data-live="lux" style="font-weight:450">${val(env.lux)}</b><span>lux</span></dd></div></div>
-    </dl><div class="detail-footer">${icon('info',13)}<span id="detail-info">${d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报'}</span></div></section></div>`;
+    <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span id="env-level-slot">${envBadgeHtml(env)}</span></div><dl class="details-grid">
+      <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd><b data-live="posture" class="${d.imu?.posture==='fallen'?'detail-alert':''}">${esc(d.imu?.posture_label||postureNames[d.imu?.posture]||'未知')}</b><span class="detail-sub" data-live="tilt">${esc(tiltSub(d.imu))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('motion',18)}</span><div><dt>体动状态</dt><dd><b data-live="motion" class="${d.imu?.motion_artifact?'detail-warn':''}">${esc(motionLabel(d.imu))}</b><span class="detail-sub" data-live="steps">${esc(stepsSub(d.imu))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('thermometer',18)}</span><div><dt>环境温度</dt><dd><b data-live="temp">${val(env.temp_c,1)}</b><span>°C</span><span class="detail-sub" data-live="heat-index">${esc(heatSub(env))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('drop',18)}</span><div><dt>环境湿度</dt><dd><b data-live="humi">${val(env.humi_pct,0)}</b><span>%</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('gauge',18)}</span><div><dt>大气压强</dt><dd><b data-live="press">${val(env.press_hpa,1)}</b><span>hPa</span><span class="detail-sub" data-live="press-trend">${esc(pressTrendSub(env))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('sun',18)}</span><div><dt>光照强度</dt><dd><b data-live="lux">${val(env.lux)}</b><span>lux</span><span class="detail-sub" data-live="light-state">${esc(lightStateSub(env))}</span></dd></div></div>
+    </dl><div class="detail-footer">${icon('info',13)}<span id="detail-info">${d.online?'体位与环境信息由板载传感器实时融合':'设备离线，以上为最近一次上报'}</span></div></section></div>`;
   return content+footer();
 }
 function currentRange() { const to=Date.now();return state.historyRange || {from:to-state.historyHours*3600000,to}; }
@@ -265,16 +306,19 @@ function updateLive() {
   const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
   if(state.route!=='monitor'||!state.device)return;
   syncMuteChip();
-  const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{};
+  const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{},imu=d.imu||{};
   const stale=!streamIsActive();
-  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:d.imu?.posture_label||postureNames[d.imu?.posture]||'未知',temp:val(env.temp_c,1),humi:val(env.humi_pct),lux:val(env.lux),'render-fps':val(state.chart?.getStats().fps)};
+  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:imu.posture_label||postureNames[imu.posture]||'未知',tilt:tiltSub(imu),motion:motionLabel(imu),steps:stepsSub(imu),temp:val(env.temp_c,1),'heat-index':heatSub(env),humi:val(env.humi_pct,0),press:val(env.press_hpa,1),'press-trend':pressTrendSub(env),lux:val(env.lux),'light-state':lightStateSub(env),'render-fps':val(state.chart?.getStats().fps)};
   for(const [k,vv]of Object.entries(values))$$(`[data-live="${k}"]`).forEach(el=>setText(el,vv));
+  $$('[data-live="posture"]').forEach(el=>el.classList.toggle('detail-alert',imu.posture==='fallen'));
+  $$('[data-live="motion"]').forEach(el=>el.classList.toggle('detail-warn',Boolean(imu.motion_artifact)));
+  setHTML($('#env-level-slot'),envBadgeHtml(env));
   $$('[data-live="online"]').forEach(el=>setHTML(el,d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'));
   $$('#quality-track i').forEach((el,i)=>el.classList.toggle('filled',i<Math.round((v.sqi||0)/10)));
   const label=$('#wave-live-label');if(label){setHTML(label,state.paused?`${icon('pause',12)}已暂停`:stale?`<span class="dot offline"></span>${d.online?'等待数据':'离线'}`:'<span class="dot"></span>实时');}
   const overlay=$('#wave-overlay');if(overlay){const text=!d.online?(state.blocks.length?'设备离线 · 保留最近一次波形':'设备离线 · 暂无波形数据'):state.connection==='unauthorized'?'登录已过期，请重新登录':state.connection==='forbidden'?'设备访问权限已变更':!demo()&&state.connection!=='connected'?'实时连接中断，正在重连…':!state.signalAt?'等待首个心电采样包':Date.now()-state.signalAt>6000?'暂未收到新采样 · 显示最近波形':state.paused?'波形已暂停 · 后台仍在接收':'';setText(overlay,text);overlay.classList.toggle('hidden',!text);const expanded=$('#expanded-status');if(expanded){setText(expanded,text);expanded.classList.toggle('hidden',!text);}}
-  const detail=$('#detail-info');setText(detail,d.online?'体位与环境信息由传感器采集':'设备离线，以上为最近一次上报');
-  const notice=$('#stream-notice');if(notice){let text='',type='';if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';}else if(d.imu?.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon('info',17)}<span>${esc(text)}</span></div>${d.sos_active?'<a href="#/events">查看事件</a>':''}</div>`:'');}
+  const detail=$('#detail-info');setText(detail,d.online?'体位与环境信息由板载传感器实时融合':'设备离线，以上为最近一次上报');
+  const notice=$('#stream-notice');if(notice){let text='',type='',eventLink=false;if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';eventLink=true;}else if(imu.posture==='fallen'){text='端侧检测到疑似跌倒，请立即确认患者状态。';type='error';eventLink=true;}else if(imu.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon(type==='error'?'alert':'info',17)}<span>${esc(text)}</span></div>${eventLink?'<a href="#/events">查看事件</a>':''}</div>`:'');}
 }
 function setDeviceSnapshot(d, {revision}={}) {
   // A delayed REST read must not roll back a newer WebSocket snapshot/boot.
@@ -456,11 +500,17 @@ function sosResendBlock(event, active) {
 async function openEvent(id) {
   const event=state.events.find(e=>e.id===Number(id));if(!event)return;
   const active=event.state==='on'&&!event.t_end_ms;
-  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${sourceName(event.source)}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div></div>${event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>${sosResendBlock(event,active)}`:`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`}`,'wide',()=>{
+  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${sourceName(event.source)}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div id="event-sensor-meta">${eventSensorMetaHtml(event,event.meta)}</div><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div><div id="event-acc-replay"></div></div>${event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>${sosResendBlock(event,active)}`:`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`}`,'wide',()=>{
     bindForm('#ack-form',async data=>{const formElement=$('#ack-form');const result=await state.client.ackEvent(event.id,{note:data.note.trim()});if(!formElement?.isConnected)return;mergeEvent(result.event);closeModal();renderPage();toast(result.cmd?.status==='pending'?'事件已确认，SOS 安抚指令等待设备应答。':'事件已确认。');});
   });
-  const target=$('#event-replay');
+  const target=$('#event-replay'), accTarget=$('#event-acc-replay'), metaTarget=$('#event-sensor-meta');
   try{const replay=await state.client.getReplay(event.id);if(!target.isConnected)return;
+    if(metaTarget&&replay.meta&&Object.keys(replay.meta).length){setHTML(metaTarget,eventSensorMetaHtml(event,{...(event.meta||{}),...replay.meta}));}
+    if(accTarget&&replay.acc_mag_g?.length){
+      const accFs=Number(replay.acc_fs)>0?Number(replay.acc_fs):8;
+      const accSec=Math.max(0,(replay.acc_mag_g.length-1)/accFs);
+      accTarget.innerHTML=`<div class="acc-envelope"><div class="acc-head"><h3>冲击加速度包络</h3><span>${val(accFs)} Hz · ${val(accSec,1)} 秒 · 虚线为 1.0 g 静息基准</span></div><div class="acc-wrap">${accEnvelopeChart(replay.acc_mag_g,{fs:accFs})}</div></div>`;
+    }
     if(!replay.samples?.length){target.innerHTML=empty('暂无可回放片段',event.has_wave?'波形尚未就绪，可稍后重新打开。':'该事件未保存心电波形片段。','','pulse',true);return;}
     target.innerHTML=`<div class="wave-wrap"><canvas id="replay-canvas" role="img" aria-label="事件波形片段，采集电压，单位伏"></canvas></div><div class="wave-footer"><span>${val(replay.fs)} Hz · ${val(replay.samples.length/replay.fs,1)} 秒片段</span><span>电压 V · 相对时间轴</span></div>`;
     state.modalChart=new ECGChart($('#replay-canvas'),{live:false});state.modalChart.setReplay(replay);

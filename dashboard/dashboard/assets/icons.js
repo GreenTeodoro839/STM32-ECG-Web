@@ -27,6 +27,8 @@ const paths = {
  thermometer:'<path d="M9 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0Z"/><path d="M12 9v9"/>',
  drop:'<path d="M12 3C9 7 5 11 5 15a7 7 0 0 0 14 0c0-4-4-8-7-12Z"/>',
  posture:'<circle cx="12" cy="4" r="2"/><path d="M12 8v7m-5-4 5-3 5 3M8 21l4-6 4 6"/>',
+ gauge:'<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="M12 13l4-3.5"/><circle cx="12" cy="13" r="1.2" fill="currentColor"/>',
+ motion:'<path d="M3 13c1.8-4.5 3.6-4.5 5.4 0s3.6 4.5 5.4 0c1-2.5 2-3.5 3.4-3.5 1.1 0 2 .7 2.8 2"/><path d="M5 18h14"/>',
  shield:'<path d="m12 3 8 3v6c0 5-8 10-8 10S4 17 4 12V6Z"/><path d="m8 12 3 3 5-6"/>',
  logout:'<path d="M9 4H4v16h5M14 8l4 4-4 4M8 12h10"/>',
  menu:'<path d="M4 6h16M4 12h16M4 18h16"/>',

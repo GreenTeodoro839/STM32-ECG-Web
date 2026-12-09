@@ -33,3 +33,24 @@
 .mute-chip[aria-disabled="true"]{cursor:default}
 .mute-chip[aria-disabled="true"]:hover{background:var(--amber-light);border-color:#ecd9b6}
 @media(max-width:719px){.mute-chip{padding:0 11px;font-size:.75rem}}
+
+/* 六格监测详情与事件传感器包络：延续极简留白与低饱和绿色体系。 */
+.under-grid>.panel{display:flex;flex-direction:column}
+.under-grid .mini-trend{flex:1;min-height:176px}
+.under-grid .detail-footer{margin-top:auto}
+.details-grid{gap:16px 22px;padding:2px 25px 18px}
+.detail dd{flex-wrap:wrap;row-gap:2px}
+.detail dd b{font-weight:450;color:var(--ink)}
+.detail dd b.detail-warn{color:var(--amber);font-weight:550}
+.detail dd b.detail-alert{color:var(--red);font-weight:550}
+.detail-sub{font-size:.75rem;color:#8c9a92;white-space:nowrap}
+.sensor-meta{margin-top:0;padding-top:16px;border-top:1px solid var(--line)}
+.acc-envelope{margin-top:18px;padding-top:16px;border-top:1px solid var(--line)}
+.acc-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.acc-head h3{font-size:.9375rem;font-weight:550}
+.acc-head span{font-size:.75rem;color:#8b9991}
+.acc-wrap{height:136px;margin-top:10px}
+.acc-wrap>svg{width:100%;height:100%;display:block}
+@media(max-width:1199px){.details-grid{gap:15px 14px;padding:2px 22px 16px}}
+@media(max-width:959px){.details-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:18px 16px;padding-bottom:20px}}
+@media(max-width:719px){.details-grid{grid-template-columns:1fr 1fr;gap:18px 14px;padding:2px 20px 18px}}

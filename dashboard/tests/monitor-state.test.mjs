@@ -127,7 +127,7 @@ function monitor(initial = device()) {
     requestAnimationFrame() { return 0; }, cancelAnimationFrame() {},
     ResizeObserver: class { observe() {} disconnect() {} },
     ApiClient: class {}, DemoClient: class {}, ECGChart: Chart,
-    icon: () => '', sparkline: () => '', trendChart: () => '', renderHistory: () => '', mountHistory: () => null,
+    icon: () => '', sparkline: () => '', trendChart: () => '', accEnvelopeChart: (samples, opts = {}) => `<svg data-acc="${samples.length}" data-fs="${opts.fs || 8}"></svg>`, renderHistory: () => '', mountHistory: () => null,
     createNotificationUI: () => ({ reset() {}, destroy() {} }),
   });
   vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, loadRouteData, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);
@@ -490,4 +490,66 @@ test('the recent-events queries leave the time window to the server clock', asyn
   await h.loadRouteData();
   assert.equal(calls.length, 1);
   assert.equal(JSON.stringify(calls[0].query), '{"limit":1000}');
+});
+
+test('six-cell sensor telemetry updates in place and surfaces fall alerts', () => {
+  const h = monitor();
+  const writes = h.id('page-content').htmlWrites;
+  h.message({
+    type: 'telemetry',
+    device: device({
+      imu: { posture: 'walking', posture_label: '活动行走', tilt_deg: 14, motion_score: 42, steps: 128, motion_artifact: true },
+      env: { temp_c: 29.2, humi_pct: 31, press_hpa: 1025.1, press_trend: 'falling', lux: 3, light_state: 'night', env_level: 'warn', heat_index_c: 28.6 },
+    }),
+  });
+  assert.equal(h.id('page-content').htmlWrites, writes, 'sensor telemetry must not rerender the monitor page');
+  assert.equal(h.metric('posture').textContent, '活动行走');
+  assert.equal(h.metric('tilt').textContent, '· 14°');
+  assert.equal(h.metric('motion').textContent, '体动干扰 42');
+  assert.equal(h.metric('motion').classList.contains('detail-warn'), true);
+  assert.equal(h.metric('steps').textContent, '· 128 步');
+  assert.equal(h.metric('temp').textContent, '29.2');
+  assert.equal(h.metric('heat-index').textContent, '· 体感 28.6°');
+  assert.equal(h.metric('humi').textContent, '31');
+  assert.equal(h.metric('press').textContent, '1025.1');
+  assert.equal(h.metric('press-trend').textContent, '· ↘ 下降');
+  assert.equal(h.metric('lux').textContent, '3');
+  assert.equal(h.metric('light-state').textContent, '· 夜间');
+  assert.match(h.id('env-level-slot').innerHTML, /环境预警/);
+  assert.match(h.id('stream-notice').innerHTML, /检测到较强体动/);
+
+  h.message({
+    type: 'telemetry',
+    device: device({
+      imu: { posture: 'fallen', posture_label: '疑似跌倒', tilt_deg: 82, motion_score: 4, steps: 128, motion_artifact: false },
+      env: { temp_c: 26.0, humi_pct: 45, press_hpa: 1025.2, press_trend: 'stable', lux: 180, light_state: 'day', env_level: 'comfort', heat_index_c: 25.8 },
+    }),
+  });
+  assert.equal(h.metric('posture').classList.contains('detail-alert'), true);
+  assert.equal(h.metric('motion').classList.contains('detail-warn'), false);
+  assert.equal(h.metric('motion').textContent, '平静');
+  assert.match(h.id('env-level-slot').innerHTML, /环境舒适/);
+  assert.match(h.id('stream-notice').innerHTML, /疑似跌倒/);
+});
+
+test('fall event detail renders sensor metadata and acceleration envelope', async () => {
+  const h = monitor();
+  h.state.events = [{
+    id: 88, device_id: 'ecg-01', kind: 'fall', severity: 'critical', title: '端侧检测到跌倒冲击并静止',
+    state: 'on', t_end_ms: null, t_start_ms: 91000, ack_at_ms: null, has_wave: true,
+    meta: { impact_g: 3.42, tilt_before_deg: 8, tilt_after_deg: 81, still_sec: 2.4, confidence: 0.94 },
+  }];
+  h.client.getReplay = async () => ({
+    samples: Array(250).fill(2048), fs: 250, acc_fs: 8,
+    acc_mag_g: [1.0, 0.98, 0.45, 3.42, 1.15, 1.01, 1.0, 1.0],
+    meta: { impact_g: 3.42, tilt_before_deg: 8, tilt_after_deg: 81, still_sec: 2.4, confidence: 0.94 },
+  });
+  await h.openEvent(88);
+  const modal = h.id('modal-root').innerHTML;
+  assert.match(modal, /3\.42 g/);
+  assert.match(modal, /8° → 81°/);
+  assert.match(modal, /2\.4 秒/);
+  assert.match(modal, /94 %/);
+  assert.match(h.id('event-acc-replay').innerHTML, /冲击加速度包络/);
+  assert.match(h.id('event-acc-replay').innerHTML, /data-acc="8" data-fs="8"/);
 });

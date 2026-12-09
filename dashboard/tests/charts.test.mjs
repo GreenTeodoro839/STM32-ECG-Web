@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ECGChart, adcToVoltage, sparkline, trendChart } from '../dashboard/assets/charts.js';
+import { ECGChart, accEnvelopeChart, adcToVoltage, sparkline, trendChart } from '../dashboard/assets/charts.js';
 import { DemoClient } from '../dashboard/assets/demo.js';
 
 const close = (actual, expected, tolerance = 1e-9) => {
@@ -542,6 +542,10 @@ test('fallback Canvas rendering preserves gaps when Path2D is unavailable', (t) 
 test('existing small chart helpers retain their callable SVG interfaces', () => {
   assert.match(sparkline([1, null, 3], { width: 80, height: 24 }), /width="80" height="24"/);
   assert.match(trendChart([{ t_ms: 0, hr: 70 }, { t_ms: 1000, hr: 75 }]), /心率趋势/);
+  const envSvg = accEnvelopeChart([1.0, 0.5, 3.42, 1.02], { fs: 8 });
+  assert.match(envSvg, /跌倒冲击加速度包络/);
+  assert.match(envSvg, /峰值 3\.42 g/);
+  assert.match(accEnvelopeChart([]), /暂无加速度包络数据/);
 });
 
 for (const hz of [120, 144, 1]) {

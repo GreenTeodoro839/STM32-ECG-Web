@@ -795,3 +795,64 @@ export function trendChart(rows = [], { metric = 'hr', width = 900, height = 200
   parts.push('</svg>');
   return parts.join('');
 }
+
+/** Fall impact acceleration magnitude envelope (g) for event replay modals. */
+export function accEnvelopeChart(samples = [], { fs = 8, width = 660, height = 136 } = {}) {
+  const w = size(width, 660, 260);
+  const h = size(height, 136, 100);
+  const left = 38, right = 14, top = 20, bottom = 26;
+  const pw = w - left - right;
+  const ph = h - top - bottom;
+  const rate = number(fs) > 0 ? number(fs) : 8;
+  const values = (Array.isArray(samples) ? samples : []).map((sample) => number(sample));
+  const valid = values.filter((value) => value !== null && value >= 0);
+  const open = `<svg class="trend-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="跌倒冲击加速度包络，单位 g" xmlns="http://www.w3.org/2000/svg">`;
+  if (!valid.length) {
+    return `${open}<line x1="${left}" y1="${h - bottom}" x2="${w - right}" y2="${h - bottom}" stroke="#e7eeec"/><text x="${w / 2}" y="${h / 2}" text-anchor="middle" font-family="${escape(FONT)}" font-size="13" fill="#81908d">暂无加速度包络数据</text></svg>`;
+  }
+  let peak = 0, peakIndex = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    if (values[index] !== null && values[index] > peak) { peak = values[index]; peakIndex = index; }
+  }
+  const yMax = Math.max(3.5, Math.ceil((peak + 0.4) * 2) / 2);
+  const spanCount = Math.max(1, values.length - 1);
+  const duration = spanCount / rate;
+  const x = (index) => left + (index / spanCount) * pw;
+  const y = (value) => top + (yMax - Math.max(0, value)) / yMax * ph;
+  const parts = [open, `<g font-family="${escape(FONT)}" font-size="11" fill="#83918d">`];
+  for (const tick of [0, 1, Number((yMax / 2).toFixed(1)), yMax]) {
+    const py = y(tick);
+    const baseline = tick === 1;
+    parts.push(`<line x1="${left}" y1="${py.toFixed(1)}" x2="${w - right}" y2="${py.toFixed(1)}" stroke="${baseline ? '#cad9d2' : '#eef3f1'}" stroke-dasharray="${baseline ? '4 3' : '2 4'}"/>`);
+    if (!baseline || Math.abs(yMax / 2 - 1) > 0.35) {
+      parts.push(`<text x="${left - 8}" y="${(py + 3.5).toFixed(1)}" text-anchor="end">${tick}</text>`);
+    }
+  }
+  const xTicks = 4;
+  for (let index = 0; index <= xTicks; index += 1) {
+    const sec = duration * index / xTicks;
+    parts.push(`<text x="${(left + pw * index / xTicks).toFixed(1)}" y="${h - 7}" text-anchor="${index === 0 ? 'start' : index === xTicks ? 'end' : 'middle'}">${sec.toFixed(1)} s</text>`);
+  }
+  parts.push(`<text x="6" y="13" fill="#8b9894">g</text></g>`);
+  let path = '';
+  let started = false;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    if (value === null || value < 0) { started = false; continue; }
+    path += `${started ? 'L' : 'M'}${x(index).toFixed(1)},${y(value).toFixed(1)} `;
+    started = true;
+  }
+  if (path) {
+    const firstValid = values.findIndex((value) => value !== null && value >= 0);
+    let lastValid = values.length - 1;
+    while (lastValid > firstValid && (values[lastValid] === null || values[lastValid] < 0)) lastValid -= 1;
+    parts.push(`<path d="${path}L${x(lastValid).toFixed(1)},${(top + ph).toFixed(1)} L${x(firstValid).toFixed(1)},${(top + ph).toFixed(1)} Z" fill="#ba5a54" fill-opacity=".08"/>`);
+    parts.push(`<path d="${path}" fill="none" stroke="#ba5a54" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`);
+    const px = x(peakIndex), py = y(peak);
+    const labelAnchor = px > w - 90 ? 'end' : px < left + 70 ? 'start' : 'middle';
+    const labelX = labelAnchor === 'end' ? px - 7 : labelAnchor === 'start' ? px + 7 : px;
+    parts.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="#ba5a54"/><text x="${labelX.toFixed(1)}" y="${Math.max(13, py - 7).toFixed(1)}" text-anchor="${labelAnchor}" font-family="${escape(FONT)}" font-size="11" font-weight="550" fill="#a4544d">峰值 ${peak.toFixed(2)} g</text>`);
+  }
+  parts.push('</svg>');
+  return parts.join('');
+}
