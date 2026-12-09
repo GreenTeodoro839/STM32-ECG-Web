@@ -2102,3 +2102,69 @@ async def test_offline_and_deleted_device_live_ecg_blocks_are_cleaned(
     assert store.count_ecg_blocks("ecg-01") == 1
     store.delete_device("ecg-01")
     assert store.count_ecg_blocks("ecg-01") == 0
+
+
+async def test_link_delay_ms_comes_only_from_device_reported_rtt(
+    client, gateway, manager, auth_headers
+):
+    """link.delay_ms must reflect device-reported TELEMETRY.rtt_ms, never cloud jitter."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    dev = await connect_device(gateway, boot_id="boot-rtt", tick_ms=10_000)
+    try:
+        def current_delay():
+            return manager.build_snapshot(manager.get("ecg-01"))["link"]["delay_ms"]
+
+        # Before any TELEMETRY.rtt_ms, delay_ms stays None (not a fake 0 ms).
+        assert current_delay() is None
+
+        # Jittered ECG_LIVE frames must NOT synthesise or overwrite delay_ms.
+        clock.advance(250)
+        await send_live(dev, 10_200, 1)
+        clock.advance(400)
+        await send_live(dev, 10_400, 2)
+        await asyncio.sleep(0.05)
+        assert current_delay() is None
+
+        # Device reports real PING/PONG RTT via TELEMETRY.rtt_ms.
+        clock.advance(200)
+        await dev.send_json(
+            protocol.TELEMETRY,
+            {"net": "4g", "csq": 24, "rtt_ms": 86, "uptime_s": 10},
+            tick_ms=10_600,
+        )
+        await wait_until(
+            lambda: current_delay() == 86,
+            message="device-reported rtt_ms was not applied",
+        )
+
+        # Subsequent live frames and CMD_ACK must NOT clobber device-reported delay_ms.
+        clock.advance(180)
+        await send_live(dev, 10_800, 3)
+        resp = await client.post(
+            "/api/devices/ecg-01/cmd",
+            json={"op": "beep", "params": {"pattern": "short"}},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 200
+        cmd_frame = await dev.recv_type(protocol.CMD)
+        await dev.send_json(
+            protocol.CMD_ACK,
+            {"cmd_id": cmd_frame.json["cmd_id"], "ok": True, "message": "beep queued"},
+        )
+        await asyncio.sleep(0.05)
+        assert current_delay() == 86
+
+        # Next TELEMETRY updates delay_ms cleanly.
+        clock.advance(2000)
+        await dev.send_json(
+            protocol.TELEMETRY,
+            {"net": "4g", "csq": 24, "rtt_ms": 114, "uptime_s": 12},
+            tick_ms=12_800,
+        )
+        await wait_until(
+            lambda: current_delay() == 114,
+            message="updated rtt_ms was not applied",
+        )
+    finally:
+        await dev.close()

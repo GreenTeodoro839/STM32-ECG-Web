@@ -499,7 +499,7 @@ class DeviceSession:
         self.link: dict[str, Any] = {
             "net": "4g",
             "csq": None,
-            "delay_ms": 0,
+            "delay_ms": None,
             "loss_pct": 0.0,
             "gaps": 0,
             "last_frame_ms": 0,
@@ -517,7 +517,6 @@ class DeviceSession:
         self.last_frame_ms: int = 0
         self.wall_offset_ms: int | None = None
         self._clock: deque[tuple[int, int]] = deque()
-        self._last_clock_offset: int | None = None
 
         # frame sequence accounting
         self._rx_seq: int | None = None
@@ -593,14 +592,13 @@ class DeviceSession:
         self.uptime_s = 0
         self.wall_offset_ms = None
         self._clock.clear()
-        self._last_clock_offset = None
         self._rx_seq = None
         self._rx_frames = 0
         self._lost_frames = 0
         self.seen_backfill_batches.clear()
         self.backfill_batch_order.clear()
         self.link.update(
-            delay_ms=0, loss_pct=0.0, gaps=0, last_frame_ms=0
+            delay_ms=None, loss_pct=0.0, gaps=0, last_frame_ms=0
         )
 
     # ------------------------------------------------------------------ #
@@ -614,10 +612,10 @@ class DeviceSession:
             self._clock.popleft()
         # The minimum offset over the window approximates the arrival with the
         # smallest transmission delay, giving a stable wall-clock anchor.
+        # Link latency (delay_ms) is reported directly by the device from its
+        # PING/PONG RTT measurements via TELEMETRY.rtt_ms, never synthesised
+        # from one-way clock offsets here.
         self.wall_offset_ms = min(value for _, value in self._clock)
-        if self._last_clock_offset is not None:
-            self.link["delay_ms"] = max(0, int(offset - self.wall_offset_ms))
-        self._last_clock_offset = offset
 
     def wall_ms_for_tick(self, tick_ms: int) -> int:
         offset = self.wall_offset_ms
@@ -1844,7 +1842,8 @@ class SessionManager:
         sdram = dict(session.sdram)
         sdram["sync_pct"] = round(float(sdram.get("sync_pct") or 0.0), 1)
         link = dict(session.link)
-        link["delay_ms"] = int(link.get("delay_ms") or 0)
+        raw_delay = link.get("delay_ms")
+        link["delay_ms"] = None if raw_delay is None else int(raw_delay)
         link["loss_pct"] = round(float(link.get("loss_pct") or 0.0), 2)
         return {
             "device_id": session.device_id,
@@ -1967,6 +1966,7 @@ class SessionManager:
         session.capabilities = capabilities
         session.link["last_frame_ms"] = now
         session.last_frame_ms = now
+        session.link["delay_ms"] = None
         session.add_clock_sample(now, hello_tick_ms)
         session.sdram["pending_blocks"] = pending
         if pending > 0 and not session.backfill.syncing:
@@ -2314,6 +2314,10 @@ class SessionManager:
         csq = _safe_number(payload.get("csq"), int)
         if csq is not None:
             session.link["csq"] = csq if 0 <= csq <= 31 else None
+
+        rtt_ms = _safe_number(payload.get("rtt_ms"), int)
+        if rtt_ms is not None and 0 <= rtt_ms <= 60_000:
+            session.link["delay_ms"] = rtt_ms
 
         for key in ("sdram_used_kb", "sdram_total_kb", "sdram_pending_blocks"):
             value = _safe_number(payload.get(key), int)
@@ -3041,8 +3045,6 @@ class SessionManager:
         except Exception:  # pragma: no cover
             logger.exception("failed to persist cmd ack %s", cmd_id)
             row = None
-        if rtt is not None:
-            session.link["delay_ms"] = rtt
         if entry is not None and entry.get("op") == "set_cfg" and ok:
             reported = dict(entry.get("params") or session.desired_config or {})
             if cfg_ver is not None:
