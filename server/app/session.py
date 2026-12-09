@@ -2382,7 +2382,10 @@ class SessionManager:
         except (TypeError, ValueError):
             orig_tick = int(frame.tick_ms) & 0xFFFFFFFF
         t_start = session.wall_ms_for_tick(orig_tick)
-        if t_start > now + 2000:
+        if t_start > now:
+            # An event cannot start in the future.  Leaving even a small
+            # future offset makes the row invisible to ``GET /api/events``
+            # clients whose upper bound is their own (possibly lagging) now.
             t_start = now
         meta_raw = payload.get("meta")
         meta = dict(meta_raw) if isinstance(meta_raw, dict) else {}

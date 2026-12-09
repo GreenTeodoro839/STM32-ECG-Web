@@ -130,7 +130,7 @@ function monitor(initial = device()) {
     icon: () => '', sparkline: () => '', trendChart: () => '', renderHistory: () => '', mountHistory: () => null,
     createNotificationUI: () => ({ reset() {}, destroy() {} }),
   });
-  vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);
+  vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, loadRouteData, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);
   const app = context.appTest;
   const client = {
     mode: 'live', commands: [],
@@ -415,4 +415,79 @@ test('the resend control only appears for acknowledged, still-active SOS events'
   const html = h.id('modal-root').innerHTML;
   assert.equal(html.includes('resend-sos-ack'), false);
   assert.match(html, /确认事件/);
+});
+
+const liveEvent = (extra = {}) => ({
+  id: 42, device_id: 'ecg-01', kind: 'tachy', severity: 'high', title: '端侧心动过速',
+  state: 'on', t_end_ms: null, ack_at_ms: null, t_start_ms: 120000, has_wave: false, meta: {}, ...extra,
+});
+
+test('a delayed events reply cannot erase an event delivered over WebSocket', async () => {
+  const h = monitor();
+  const events = deferred();
+  h.client.getEvents = () => events.promise;
+  const pending = h.selectDevice('ecg-01', { render: false });
+  const subscription = h.subscriptions.at(-1);
+  subscription.onMessage({ type: 'event', action: 'on', event: liveEvent() });
+  assert.equal(h.state.events.length, 1);
+  assert.equal(h.state.events[0].id, 42);
+
+  events.resolve([]); // queried before the event was inserted
+  await pending;
+  assert.equal(h.state.events.length, 1, 'the stale REST reply must not drop the WebSocket event');
+  assert.equal(h.state.events[0].id, 42);
+
+  h.run("state.route='events'; state.eventsTab='records'");
+  h.renderPage();
+  assert.match(h.id('page-content').innerHTML, /端侧心动过速/);
+});
+
+test('an event-center reload merges instead of dropping an event received mid-flight', async () => {
+  const h = monitor();
+  await h.selectDevice('ecg-01', { render: false });
+  h.run("state.route='events'; state.eventsTab='records'");
+  const events = deferred();
+  h.client.getEvents = () => events.promise;
+  const reload = h.loadRouteData();
+  h.message({ type: 'event', action: 'on', event: liveEvent({ id: 44, kind: 'lead_off', severity: 'warn', title: '导联脱落', t_start_ms: 140000 }) });
+  events.resolve([]);
+  await reload;
+  assert.equal(h.state.events.length, 1);
+  assert.equal(h.state.events[0].id, 44);
+  assert.match(h.id('page-content').innerHTML, /导联脱落/);
+});
+
+test('a stale events reply cannot roll a WebSocket off event back to on', async () => {
+  const h = monitor();
+  const events = deferred();
+  h.client.getEvents = () => events.promise;
+  const pending = h.selectDevice('ecg-01', { render: false });
+  const subscription = h.subscriptions.at(-1);
+  const on = liveEvent({ id: 43, kind: 'brady', title: '端侧心动过缓', t_start_ms: 130000 });
+  const off = { ...on, state: 'off', t_end_ms: 139000 };
+  subscription.onMessage({ type: 'event', action: 'on', event: on });
+  subscription.onMessage({ type: 'event', action: 'off', event: off });
+
+  events.resolve([on]); // the REST query ran before the off transition
+  await pending;
+  assert.equal(h.state.events.length, 1);
+  assert.equal(h.state.events[0].id, 43);
+  assert.equal(h.state.events[0].state, 'off', 'the newer WebSocket lifecycle must win');
+  assert.equal(h.state.events[0].t_end_ms, 139000);
+});
+
+test('the recent-events queries leave the time window to the server clock', async () => {
+  const h = monitor();
+  const calls = [];
+  h.client.getEvents = (id, query) => { calls.push({ id, query }); return Promise.resolve([]); };
+  await h.selectDevice('ecg-01', { render: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].id, 'ecg-01');
+  assert.equal(JSON.stringify(calls[0].query), '{"limit":1000}');
+
+  h.run("state.route='events'; state.eventsTab='records'");
+  calls.length = 0;
+  await h.loadRouteData();
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.stringify(calls[0].query), '{"limit":1000}');
 });

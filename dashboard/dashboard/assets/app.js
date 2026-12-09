@@ -36,7 +36,7 @@ const state = {
   eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
   paused:false, signalAt:0, chart:null, modalChart:null, pageCleanup:null, modalCleanup:null, modalInvoker:null,
-  unsubscribe:null, deviceEpoch:0, deviceRevision:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
+  unsubscribe:null, deviceEpoch:0, deviceRevision:0, eventsRevision:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
   commandsLoaded:false, config:null
 };
 let refreshTimer;
@@ -336,7 +336,44 @@ function addBlock(block) {
   if($('#expanded-canvas'))state.modalChart?.push(block);
   return true;
 }
-function mergeEvent(event) { if(!event||event.device_id!==state.device?.device_id)return;const old=state.events.find(e=>e.id===event.id);state.events=[event,...state.events.filter(e=>e.id!==event.id)].sort((a,b)=>b.t_start_ms-a.t_start_ms).slice(0,1000);if(state.route==='events'&&state.eventsTab==='records'&&!$('#modal-root').children.length)renderPage(); }
+function eventOrder(a,b) { return (Number(b?.t_start_ms)||0)-(Number(a?.t_start_ms)||0); }
+function normalizeEvents(rows) { return (Array.isArray(rows)?rows:[]).filter(e=>e&&e.id!=null).sort(eventOrder).slice(0,1000); }
+// A REST reply may have been queried before the latest WS event.  Closed beats
+// open and a later acknowledgement beats an earlier one; ties keep the WS row.
+function newerEventRow(rest,ws) {
+  const restEnded=rest.t_end_ms!=null, wsEnded=ws.t_end_ms!=null;
+  if(restEnded!==wsEnded)return restEnded?rest:ws;
+  const restAck=Number(rest.ack_at_ms)||0, wsAck=Number(ws.ack_at_ms)||0;
+  if(restAck!==wsAck)return restAck>wsAck?rest:ws;
+  return ws;
+}
+function mergeEventRows(rows) {
+  const map=new Map();
+  for(const row of normalizeEvents(rows))map.set(row.id,row);
+  for(const row of state.events) {
+    if(!row||row.id==null)continue;
+    const rest=map.get(row.id);
+    if(!rest){map.set(row.id,row);continue;}
+    const newer=newerEventRow(rest,row);
+    map.set(row.id,{...rest,...newer,has_wave:Boolean(rest.has_wave||row.has_wave)});
+  }
+  state.events=normalizeEvents([...map.values()]);
+}
+// Apply a REST event list.  ``rev`` is captured before the request; if any WS
+// event (or another REST apply) landed meanwhile the reply is stale, so merge
+// by id instead of replacing the list.  Matches setDeviceSnapshot's revision
+// guard for the device snapshot.
+function applyEventRows(rows,rev) {
+  if(rev===state.eventsRevision)state.events=normalizeEvents(rows);
+  else mergeEventRows(rows);
+  ++state.eventsRevision;
+}
+function mergeEvent(event) {
+  if(!event||event.device_id!==state.device?.device_id)return;
+  ++state.eventsRevision;
+  state.events=normalizeEvents([event,...state.events.filter(e=>e.id!==event.id)]);
+  if(state.route==='events'&&state.eventsTab==='records'&&!$('#modal-root').children.length)renderPage();
+}
 async function selectDevice(id, {render=true}={}) {
   const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.deviceRevision=0;state.chart?.setStreaming(false);state.chart?.reset();
   state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
@@ -344,12 +381,12 @@ async function selectDevice(id, {render=true}={}) {
   const deviceId=state.device.device_id;storage.write(`xinji.selected.${state.client.mode}`,deviceId);state.connection='connecting';
   state.unsubscribe=state.client.subscribe(deviceId,{onMessage:m=>onMessage(m,epoch),onState:(s)=>{if(epoch!==state.deviceEpoch)return;state.connection=s;if(s!=='connected')state.signalAt=0;updateLive();}});
   if(render)renderPage();
-  const revision=state.deviceRevision;
-  const results=await Promise.allSettled([state.client.getDevice(deviceId),state.client.getVitals(deviceId,{from:Date.now()-3600000,to:Date.now(),limit:3600}),state.client.getEvents(deviceId,{from:Date.now()-86400000,to:Date.now(),limit:1000})]);
+  const revision=state.deviceRevision, eventsRev=state.eventsRevision;
+  const results=await Promise.allSettled([state.client.getDevice(deviceId),state.client.getVitals(deviceId,{from:Date.now()-3600000,to:Date.now(),limit:3600}),state.client.getEvents(deviceId,{limit:1000})]);
   if(epoch!==state.deviceEpoch)return;
   if(results[0].status==='fulfilled')setDeviceSnapshot(results[0].value,{revision});else state.error=errorText(results[0].reason);
   if(results[1].status==='fulfilled')state.recent=results[1].value;
-  if(results[2].status==='fulfilled')state.events=results[2].value;
+  if(results[2].status==='fulfilled')applyEventRows(results[2].value,eventsRev);
   state.loading=false;renderPage();await loadRouteData();
 }
 async function loadDevices({keep=true}={}) {
@@ -376,7 +413,7 @@ async function loadRouteData() {
   try{
     if(route==='history'){const rows=await state.client.getVitals(id,{...state.historyLoadedRange,limit:100000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.history=rows;}
     else if(state.eventsTab==='rules'){const revision=ruleRevision;const rules=await state.client.getRules(id);if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch&&revision===ruleRevision)state.rules=rules.map(rule=>{const pending=ruleWrites.get(ruleWriteKey(rule.id,id));return pending?.client===state.client?{...rule,enabled:pending.enabled}:rule;});}
-    else{const events=await state.client.getEvents(id,{from:Date.now()-86400000,to:Date.now(),limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.events=events;}
+    else{const eventsRev=state.eventsRevision;const events=await state.client.getEvents(id,{limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)applyEventRows(events,eventsRev);}
   }catch(e){if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){if(route==='history')state.historyError=errorText(e);else state.eventError=errorText(e);}}
   finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){state.pageLoading=false;if(state.route===route)renderPage();}}
 }

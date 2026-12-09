@@ -2168,3 +2168,65 @@ async def test_link_delay_ms_comes_only_from_device_reported_rtt(
         )
     finally:
         await dev.close()
+
+
+async def test_event_start_is_capped_to_server_now(gateway, manager, store):
+    """A slightly future device tick must never make the row start in the future."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 30_000
+    dev = await connect_device(
+        gateway, boot_id="boot-future-start", tick_ms=tick
+    )
+    try:
+        await send_event(
+            dev,
+            tick + 1_500,
+            kind="tachy",
+            uid="boot-future-start-tachy",
+            severity="high",
+        )
+        rows = await wait_until(
+            lambda: store.list_events(
+                device_id="ecg-01", kind="tachy", limit=1
+            ),
+            message="future-tick event was not stored",
+        )
+        assert rows[0]["t_start_ms"] <= clock.now
+        assert rows[0]["t_start_ms"] == clock.now
+    finally:
+        await dev.close()
+
+
+async def test_fresh_event_is_visible_to_the_default_recent_window(
+    client, auth_headers, gateway, manager, store
+):
+    """GET without from/to uses [server now - 24 h, server now] and sees a just-stored EVENT(on)."""
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 30_000
+    dev = await connect_device(
+        gateway, boot_id="boot-recent-window", tick_ms=tick
+    )
+    try:
+        await send_event(
+            dev,
+            tick,
+            kind="sos",
+            uid="boot-recent-window-sos",
+            severity="critical",
+        )
+        await wait_until(
+            lambda: store.get_event_by_uid("boot-recent-window-sos") is not None,
+            message="fresh EVENT was not stored",
+        )
+        response = await client.get(
+            "/api/devices/ecg-01/events", headers=auth_headers
+        )
+        assert response.status_code == 200
+        assert [item["event_uid"] for item in response.json()] == [
+            "boot-recent-window-sos"
+        ]
+        assert response.json()[0]["t_start_ms"] == clock.now
+    finally:
+        await dev.close()
