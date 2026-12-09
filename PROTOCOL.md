@@ -302,7 +302,9 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
     "fall_sens": "medium",
     "temp_high": 32.0,
     "temp_low": 14.0,
-    "humi_high": 80.0
+    "humi_high": 80.0,
+    "emergency_phone_1": "13800138000",
+    "emergency_phone_2": ""
   }
 }
 ```
@@ -310,6 +312,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 支持的所有 `op`：
 1. `set_cfg`：下发全量设备配置，STM32 校验后立即生效并写入 **24C02 EEPROM**。
    - `fall_sens`: `"low" | "medium" | "high"`
+   - `emergency_phone_1` / `emergency_phone_2`：主 / 备用紧急联系人手机号，仅允许 `""`（清空/未配置）或 3~12 位纯 ASCII 数字（`^[0-9]{3,12}$`，如 `13800138000` 或 `120`）。云端保存前会去除首尾空白，非法格式返回 `422`。固件按 6 字节压缩 BCD 存入双副本 EEPROM 配置区。
 2. `sos_ack`：`{"ack_by": "值班护士", "note": "医护已响应"}` → 设备停止 SOS 蜂鸣长鸣，LED 切换安抚态，LCD 显示确认提示。
 3. `beep`：`{"pattern": "page" | "alert" | "short", "duration_ms": 1000, "tts": "请按时服药"}` → 触发板载蜂鸣器（及可选 L610 `AT+GTTS` 语音）。
 4. `mute`：`{"duration_s": 60}` → 远程静音设备本地报警。

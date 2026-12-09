@@ -75,6 +75,8 @@ DEFAULT_CONFIG = {
     "temp_high": 32.0,
     "temp_low": 14.0,
     "humi_high": 80.0,
+    "emergency_phone_1": "",
+    "emergency_phone_2": "",
 }
 
 

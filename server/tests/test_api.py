@@ -135,6 +135,124 @@ async def test_config_shadow_put_and_validation(client, auth_headers):
     assert again.json()["config_shadow"]["desired"]["thr_high"] == 135
 
 
+async def test_emergency_phone_config_roundtrip_and_isolation(client, auth_headers):
+    # Defaults for a device that never configured emergency numbers.
+    initial = await client.get("/api/devices/ecg-01/config", headers=auth_headers)
+    assert initial.status_code == 200
+    assert initial.json()["desired"]["emergency_phone_1"] == ""
+    assert initial.json()["desired"]["emergency_phone_2"] == ""
+
+    # Surrounding whitespace is stripped before validation and storage.
+    saved = await client.put(
+        "/api/devices/ecg-01/config",
+        json={
+            "emergency_phone_1": " 13800138000 ",
+            "emergency_phone_2": "120",
+        },
+        headers=auth_headers,
+    )
+    assert saved.status_code == 200
+    desired = saved.json()["config_shadow"]["desired"]
+    assert desired["emergency_phone_1"] == "13800138000"
+    assert desired["emergency_phone_2"] == "120"
+    assert desired["cfg_ver"] == 2
+    assert desired["thr_low"] == 50 and desired["thr_high"] == 120
+
+    # Changing only acquisition thresholds keeps both phone numbers.
+    thresholds = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"thr_low": 46, "thr_high": 132},
+        headers=auth_headers,
+    )
+    assert thresholds.status_code == 200
+    desired = thresholds.json()["config_shadow"]["desired"]
+    assert desired["thr_low"] == 46 and desired["thr_high"] == 132
+    assert desired["emergency_phone_1"] == "13800138000"
+    assert desired["emergency_phone_2"] == "120"
+
+    # Changing only a phone number keeps the acquisition configuration.
+    phone_only = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"emergency_phone_2": "119"},
+        headers=auth_headers,
+    )
+    assert phone_only.status_code == 200
+    desired = phone_only.json()["config_shadow"]["desired"]
+    assert desired["emergency_phone_2"] == "119"
+    assert desired["emergency_phone_1"] == "13800138000"
+    assert desired["thr_low"] == 46 and desired["thr_high"] == 132
+    assert desired["fs"] == 250 and desired["fall_sens"] == "medium"
+
+    # An empty string clears the number instead of being ignored.
+    cleared = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"emergency_phone_1": "", "emergency_phone_2": "  "},
+        headers=auth_headers,
+    )
+    assert cleared.status_code == 200
+    desired = cleared.json()["config_shadow"]["desired"]
+    assert desired["emergency_phone_1"] == ""
+    assert desired["emergency_phone_2"] == ""
+    assert desired["thr_low"] == 46
+
+    # Invalid formats are rejected without advancing cfg_ver.
+    version_before = desired["cfg_ver"]
+    for bad in (
+        "12",
+        "138-0013-8000",
+        "abc",
+        "1234567890123",
+        "138 0013 8000",
+        "１３８００１３８０００",  # full-width digits are not ASCII
+    ):
+        rejected = await client.put(
+            "/api/devices/ecg-01/config",
+            json={"emergency_phone_1": bad},
+            headers=auth_headers,
+        )
+        assert rejected.status_code == 422, bad
+        assert "紧急联系人手机号须为空或 3~12 位纯数字" in str(
+            rejected.json().get("detail")
+        ), bad
+    unchanged = await client.get("/api/devices/ecg-01/config", headers=auth_headers)
+    assert unchanged.json()["desired"]["cfg_ver"] == version_before
+    assert unchanged.json()["desired"]["emergency_phone_1"] == ""
+
+
+async def test_legacy_desired_config_without_phone_keys_is_normalized(
+    client, manager, auth_headers
+):
+    # A row persisted before the emergency-phone feature lacks both keys.
+    session = manager.get("ecg-01")
+    session.desired_config = {
+        "cfg_ver": 3,
+        "thr_low": 44,
+        "thr_high": 118,
+        "notch_50hz": True,
+        "fs": 250,
+        "fall_sens": "medium",
+        "temp_high": 33.0,
+        "temp_low": 12.0,
+        "humi_high": 70.0,
+    }
+    shadow = await client.get("/api/devices/ecg-01/config", headers=auth_headers)
+    assert shadow.status_code == 200
+    assert shadow.json()["desired"]["emergency_phone_1"] == ""
+    assert shadow.json()["desired"]["emergency_phone_2"] == ""
+
+    updated = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"emergency_phone_1": "120"},
+        headers=auth_headers,
+    )
+    assert updated.status_code == 200
+    desired = updated.json()["config_shadow"]["desired"]
+    assert desired["emergency_phone_1"] == "120"
+    assert desired["emergency_phone_2"] == ""
+    assert desired["thr_low"] == 44 and desired["thr_high"] == 118
+    assert desired["cfg_ver"] == 4
+
+
 async def test_command_offline_and_audit(client, auth_headers):
     retired = await client.post(
         "/api/devices/ecg-01/cmd",

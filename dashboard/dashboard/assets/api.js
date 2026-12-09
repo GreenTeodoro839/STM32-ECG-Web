@@ -23,7 +23,7 @@ export function normalizeBaseUrl(value = '') {
 const segment = value => encodeURIComponent(String(value));
 const ruleKeys = ['name', 'preset_key', 'enabled', 'severity', 'trigger_type', 'event_kinds', 'offline_s', 'cooldown_s', 'notify_on_recover', 'title_template', 'message_template', 'channel_ids'];
 const channelKeys = ['name', 'preset_key', 'enabled', 'url', 'request_method', 'request_type', 'request_headers', 'request_body', 'verify_tls'];
-const configKeys = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
+const configKeys = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high', 'emergency_phone_1', 'emergency_phone_2'];
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]));
 function queryString(query = {}) {
   const queryParams = new URLSearchParams();

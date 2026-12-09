@@ -36,7 +36,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import protocol
 from .auth import (
@@ -57,6 +57,7 @@ from .models import (
     kind_label,
     link_to_item,
     member_to_item,
+    normalize_config,
     notify_channel_to_item,
     notify_log_to_item,
     rule_to_item,
@@ -186,6 +187,18 @@ class ConfigUpdateBody(BaseModel):
     temp_high: float | None = Field(default=None, ge=-20, le=60)
     temp_low: float | None = Field(default=None, ge=-20, le=60)
     humi_high: float | None = Field(default=None, ge=0, le=100)
+    emergency_phone_1: str | None = Field(default=None, max_length=12)
+    emergency_phone_2: str | None = Field(default=None, max_length=12)
+
+    @field_validator("emergency_phone_1", "emergency_phone_2", mode="before")
+    @classmethod
+    def _normalize_emergency_phone(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        value = value.strip()
+        if value and not re.fullmatch(r"[0-9]{3,12}", value):
+            raise ValueError("紧急联系人手机号须为空或 3~12 位纯数字")
+        return value
 
 
 class AckBody(BaseModel):
@@ -1419,7 +1432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = _manager(request)
         session = _session_or_404(manager, device_id)
         patch = body.model_dump(exclude_unset=True, exclude_none=True)
-        merged = dict(session.desired_config or default_config())
+        merged = normalize_config(session.desired_config)
         merged.update(patch)
         if int(merged.get("thr_low", 0)) >= int(merged.get("thr_high", 0)):
             raise HTTPException(status_code=422, detail="thr_low 必须小于 thr_high")

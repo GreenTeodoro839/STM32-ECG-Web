@@ -581,6 +581,140 @@ async def test_hello_auto_pushes_desired_config(gateway, manager, store, client,
     await dev.close()
 
 
+async def test_emergency_phone_set_cfg_carries_both_fields(
+    gateway, manager, store, client, auth_headers
+):
+    dev = await connect_device(gateway, boot_id="boot-phone", tick_ms=2000)
+    try:
+        # Simulate a legacy in-memory row: desired_config lacks the phone keys.
+        session = manager.get("ecg-01")
+        session.desired_config = {
+            "cfg_ver": 1,
+            "thr_low": 44,
+            "thr_high": 118,
+            "notch_50hz": True,
+            "fs": 250,
+            "fall_sens": "medium",
+            "temp_high": 33.0,
+            "temp_low": 12.0,
+            "humi_high": 70.0,
+        }
+        updated = await client.put(
+            "/api/devices/ecg-01/config",
+            json={
+                "emergency_phone_1": "13800138000",
+                "emergency_phone_2": "120",
+            },
+            headers=auth_headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["config_shadow"]["desired"]["cfg_ver"] == 2
+        frame = await dev.recv_type(protocol.CMD)
+        body = frame.json
+        assert body["op"] == "set_cfg"
+        assert body["params"]["cfg_ver"] == 2
+        assert body["params"]["emergency_phone_1"] == "13800138000"
+        assert body["params"]["emergency_phone_2"] == "120"
+        assert body["params"]["thr_low"] == 44
+        await dev.send_json(
+            protocol.CMD_ACK,
+            {
+                "cmd_id": body["cmd_id"],
+                "ok": True,
+                "cfg_ver": 2,
+                "saved_eeprom": True,
+                "message": "applied",
+            },
+        )
+        await wait_until(
+            lambda: manager.get("ecg-01").config_shadow()["sync_state"] == "synced"
+        )
+
+        # A threshold-only update must not drop the saved phone numbers.
+        thresholds = await client.put(
+            "/api/devices/ecg-01/config",
+            json={"thr_low": 47},
+            headers=auth_headers,
+        )
+        assert thresholds.status_code == 200
+        assert thresholds.json()["config_shadow"]["desired"]["emergency_phone_1"] == "13800138000"
+        frame = await dev.recv_type(protocol.CMD)
+        body = frame.json
+        assert body["params"]["thr_low"] == 47
+        assert body["params"]["emergency_phone_1"] == "13800138000"
+        assert body["params"]["emergency_phone_2"] == "120"
+        await dev.send_json(
+            protocol.CMD_ACK,
+            {
+                "cmd_id": body["cmd_id"],
+                "ok": True,
+                "cfg_ver": 3,
+                "saved_eeprom": True,
+                "message": "applied",
+            },
+        )
+
+        # Clearing a number with "" is pushed as an empty string, not dropped.
+        cleared = await client.put(
+            "/api/devices/ecg-01/config",
+            json={"emergency_phone_2": ""},
+            headers=auth_headers,
+        )
+        assert cleared.status_code == 200
+        frame = await dev.recv_type(protocol.CMD)
+        body = frame.json
+        assert body["params"]["emergency_phone_1"] == "13800138000"
+        assert body["params"]["emergency_phone_2"] == ""
+        await dev.send_json(
+            protocol.CMD_ACK,
+            {
+                "cmd_id": body["cmd_id"],
+                "ok": True,
+                "cfg_ver": 4,
+                "saved_eeprom": True,
+                "message": "applied",
+            },
+        )
+        await wait_until(
+            lambda: (
+                manager.get("ecg-01").config_shadow()["reported"] or {}
+            ).get("emergency_phone_2")
+            == "",
+            message="cleared emergency phone never reached the reported config",
+        )
+        shadow = await client.get(
+            "/api/devices/ecg-01/config", headers=auth_headers
+        )
+        assert shadow.json()["reported"]["emergency_phone_2"] == ""
+    finally:
+        await dev.close()
+
+async def test_hello_syncs_emergency_phone_saved_while_offline(
+    gateway, manager, store, client, auth_headers
+):
+    updated = await client.put(
+        "/api/devices/ecg-01/config",
+        json={"emergency_phone_1": "13800138000", "emergency_phone_2": "119"},
+        headers=auth_headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["cmd"] is None  # device is offline
+    assert updated.json()["config_shadow"]["desired"]["cfg_ver"] == 2
+
+    dev = await TcpDevice.connect("127.0.0.1", gateway.port)
+    ack = await dev.hello(
+        "ecg-01", "token-1", boot_id="boot-phone-hello", cfg_ver=1, tick_ms=3000
+    )
+    assert ack.json["cfg_ver"] == 2
+    frame = await dev.recv_type(protocol.CMD)
+    body = frame.json
+    assert body["op"] == "set_cfg"
+    assert body["params"]["cfg_ver"] == 2
+    assert body["params"]["emergency_phone_1"] == "13800138000"
+    assert body["params"]["emergency_phone_2"] == "119"
+    await dev.close()
+
+
 # ---------------------------------------------------------------------------
 # SOS acknowledgement closes the loop
 # ---------------------------------------------------------------------------

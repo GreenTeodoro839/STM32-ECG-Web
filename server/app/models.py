@@ -104,6 +104,8 @@ CONFIG_KEYS: tuple[str, ...] = (
     "temp_high",
     "temp_low",
     "humi_high",
+    "emergency_phone_1",
+    "emergency_phone_2",
 )
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -116,6 +118,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "temp_high": 32.0,
     "temp_low": 14.0,
     "humi_high": 80.0,
+    "emergency_phone_1": "",
+    "emergency_phone_2": "",
 }
 
 

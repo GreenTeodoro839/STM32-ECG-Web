@@ -1176,7 +1176,7 @@ class DeviceSession:
     # config shadow
     # ------------------------------------------------------------------ #
     def config_shadow(self) -> dict[str, Any]:
-        desired = dict(self.desired_config or default_config())
+        desired = normalize_config(self.desired_config)
         reported = dict(self.reported_config) if self.reported_config else None
         if not self.online:
             sync_state = "offline"
@@ -1981,7 +1981,9 @@ class SessionManager:
             session.sdram["sync_pct"] = 100.0
 
         # Reported configuration: only cfg_ver is actually reported by HELLO.
-        reported = dict(session.desired_config or default_config())
+        # normalize_config() fills defaults (e.g. emergency phones) so a legacy
+        # device row cannot shrink the config shadow after a reconnect.
+        reported = normalize_config(session.desired_config)
         reported["cfg_ver"] = device_cfg_ver
         session.reported_config = reported
 
@@ -2030,7 +2032,7 @@ class SessionManager:
         await self._resend_acked_sos_after_hello(session)
 
     async def _sync_config_after_hello(self, session: DeviceSession) -> None:
-        desired = session.desired_config or default_config()
+        desired = normalize_config(session.desired_config)
         desired_ver = int(desired.get("cfg_ver") or 1)
         reported_ver = int((session.reported_config or {}).get("cfg_ver") or 0)
         if reported_ver >= desired_ver:
@@ -3102,7 +3104,10 @@ class SessionManager:
         self, device_id: str, patch: dict[str, Any], operator: str
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         session = self.sessions[device_id]
-        current = dict(session.desired_config or default_config())
+        # normalize_config() first: legacy desired_config rows may lack the
+        # emergency phone keys, and ``key in merged`` would then silently drop
+        # them from the outgoing CMD(set_cfg).
+        current = normalize_config(session.desired_config)
         reported_ver = int((session.reported_config or {}).get("cfg_ver") or 0)
         base_ver = max(int(current.get("cfg_ver") or 1), reported_ver)
         merged = dict(current)

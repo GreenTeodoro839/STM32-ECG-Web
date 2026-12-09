@@ -4,8 +4,9 @@ import { ApiError } from './api.js';
 const STORAGE_KEY = 'xinji.ecg.demo.v2';
 const clone = value => JSON.parse(JSON.stringify(value));
 const now = () => Date.now();
-const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80 };
-const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
+const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80, emergency_phone_1: '', emergency_phone_2: '' };
+const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high', 'emergency_phone_1', 'emergency_phone_2'];
+const EMERGENCY_PHONE_KEYS = ['emergency_phone_1', 'emergency_phone_2'];
 const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压变化', offline: '设备离线', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
 const RHYTHM_LABELS = { 0: '未知', 1: '窦性心律正常', 2: '心动过速', 3: '心动过缓', 4: '心律不齐 / 疑似早搏', 5: '导联脱落 / 无信号' };
 
@@ -337,6 +338,12 @@ export class DemoClient {
       if (device.iotda_secret === undefined) device.iotda_secret = '';
       if (device.iotda_configured === undefined) device.iotda_configured = Boolean(device.iotda_host && device.iotda_device_id && device.iotda_secret);
       if (!device.device_token) device.device_token = `demo-only-${device.device_id}-not-a-real-secret`;
+      // Mirror the backend normalize_config(): legacy saved records gain the
+      // new config keys (notably the emergency phone numbers).
+      for (const key of CONFIG_KEYS) {
+        if (device.config_shadow?.desired && device.config_shadow.desired[key] === undefined) device.config_shadow.desired[key] = clone(DEFAULT_CONFIG[key]);
+        if (device.config_shadow?.reported && device.config_shadow.reported[key] === undefined) device.config_shadow.reported[key] = clone(DEFAULT_CONFIG[key]);
+      }
       if (device.online && device.config_shadow?.sync_state === 'pending') {
         device.config_shadow.reported = clone(device.config_shadow.desired);
         device.config_shadow.sync_state = 'synced';
@@ -449,7 +456,16 @@ export class DemoClient {
     const device = this._requireRole(id);
     const unknown = Object.keys(patch).filter(key => !CONFIG_KEYS.includes(key));
     if (unknown.length) throw new ApiError('配置包含不支持的字段。', 422);
-    const desired = { ...device.config_shadow.desired, ...patch };
+    // Same contract as the backend: strip, then allow "" or 3~12 digits.
+    const normalized = { ...patch };
+    for (const key of EMERGENCY_PHONE_KEYS) {
+      if (normalized[key] === undefined) continue;
+      if (normalized[key] === null) { delete normalized[key]; continue; }
+      const phone = String(normalized[key]).trim();
+      if (phone !== '' && !/^\d{3,12}$/.test(phone)) throw new ApiError('紧急联系人手机号须为空或 3~12 位纯数字。', 422);
+      normalized[key] = phone;
+    }
+    const desired = { ...device.config_shadow.desired, ...normalized };
     if (desired.thr_low >= desired.thr_high || desired.temp_low >= desired.temp_high) throw new ApiError('下限必须小于上限。', 422);
     if (desired.fs < 100 || desired.fs > 1000) throw new ApiError('采样率须在 100–1000 Hz 之间。', 422);
     desired.cfg_ver += 1;

@@ -139,6 +139,74 @@ test('ApiClient sends pairing payloads and drops the legacy bind endpoint', asyn
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test('emergency phone config matches the backend contract in demo and live clients', async () => {
+  const demo = new DemoClient();
+  try {
+    const saved = await demo.updateConfig('ecg-01', {
+      emergency_phone_1: ' 13800138000 ',
+      emergency_phone_2: '120',
+    });
+    assert.equal(saved.config_shadow.desired.emergency_phone_1, '13800138000');
+    assert.equal(saved.config_shadow.desired.emergency_phone_2, '120');
+    assert.equal(saved.config_shadow.desired.thr_low, 50);
+    assert.equal(saved.config_shadow.desired.thr_high, 120);
+
+    // Threshold-only changes keep both numbers.
+    const thresholds = await demo.updateConfig('ecg-01', { thr_low: 46 });
+    assert.equal(thresholds.config_shadow.desired.thr_low, 46);
+    assert.equal(thresholds.config_shadow.desired.emergency_phone_1, '13800138000');
+    assert.equal(thresholds.config_shadow.desired.emergency_phone_2, '120');
+
+    // Phone-only changes keep the acquisition configuration.
+    const phoneOnly = await demo.updateConfig('ecg-01', { emergency_phone_2: '119' });
+    assert.equal(phoneOnly.config_shadow.desired.emergency_phone_2, '119');
+    assert.equal(phoneOnly.config_shadow.desired.thr_low, 46);
+    assert.equal(phoneOnly.config_shadow.desired.thr_high, 120);
+    assert.equal(phoneOnly.config_shadow.desired.fs, 250);
+
+    // "" clears the number instead of being ignored.
+    const cleared = await demo.updateConfig('ecg-01', { emergency_phone_1: '' });
+    assert.equal(cleared.config_shadow.desired.emergency_phone_1, '');
+    assert.equal(cleared.config_shadow.desired.emergency_phone_2, '119');
+
+    for (const bad of ['12', '138-0013-8000', 'abc', '1234567890123', '１３８００１３８０００']) {
+      await assert.rejects(
+        demo.updateConfig('ecg-01', { emergency_phone_1: bad }),
+        error => error instanceof ApiError && error.status === 422,
+        bad,
+      );
+    }
+  } finally {
+    demo.close();
+  }
+
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return new Response(
+      JSON.stringify({ config_shadow: { sync_state: 'offline' }, cmd: null }),
+      { headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+  try {
+    const api = new ApiClient({ baseUrl: 'https://example.com', token: 'opaque-token' });
+    await api.updateConfig('ecg-01', {
+      thr_low: 46,
+      emergency_phone_1: '120',
+      emergency_phone_2: '',
+    });
+    assert.deepEqual(JSON.parse(requests[0].options.body), {
+      thr_low: 46,
+      emergency_phone_1: '120',
+      emergency_phone_2: '',
+    });
+    api.logout();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('an expired session is reported explicitly, never changed to demonstration data', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(JSON.stringify({ detail: 'token expired' }), { status: 401 });

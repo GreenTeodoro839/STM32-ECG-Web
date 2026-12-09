@@ -291,7 +291,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 ### 6.2 设备配置与指令
 
 - `GET /api/devices/{id}/config` 返回配置影子 `{desired, reported, sync_state}`。`reported` 可为 `null`，`sync_state` 为 `synced`、`pending` 或 `offline`。
-- `PUT /api/devices/{id}/config` 按字段更新期望配置，返回 `{config_shadow, cmd}`。可提交字段为 `thr_low`、`thr_high`、`notch_50hz`、`fs`、`fall_sens`、`temp_high`、`temp_low` 和 `humi_high`。服务端分配 `cfg_ver`，未知字段返回 `422`。在线时 `cmd` 为下发的 `set_cfg` 指令，离线时为 `null`，期望配置会在重连后同步。
+- `PUT /api/devices/{id}/config` 按字段更新期望配置，返回 `{config_shadow, cmd}`。可提交字段为 `thr_low`、`thr_high`、`notch_50hz`、`fs`、`fall_sens`、`temp_high`、`temp_low`、`humi_high`、`emergency_phone_1` 和 `emergency_phone_2`。紧急联系人手机号去除首尾空白后须为空串 `""`（清空/不配置）或 `^[0-9]{3,12}$`（3~12 位纯 ASCII 数字），否则返回 `422`；只修改部分字段时其余字段保持不变。服务端分配 `cfg_ver`，未知字段返回 `422`。在线时 `cmd` 为下发的 `set_cfg` 指令，离线时为 `null`，期望配置会在重连后同步。
 - `POST /api/devices/{id}/cmd` 接收 `{op, params}`，支持 `beep`、`mute`、`unmute`、`sos_ack` 和 `set_dac`。操作参数见 [设备协议](./PROTOCOL.md)第 4.6 节。
 - `mute` 的 `duration_s > 0` 表示静音指定秒数；`duration_s = 0` 表示持续静音，直到下发 `unmute` 或设备本地恢复。
 - `mute` / `unmute` 为直通指令：只下发，不写 `cmd_logs`，不等待 `CMD_ACK`，也不会出现在 `GET /api/devices/{id}/cmds` 中。响应中的 `status` 为 `sent`（已转发）、`offline`（设备离线）或 `failed`（发送失败）。设备静音状态以设备上报的 `mute` 事件为准，对应 `DeviceSnapshot.mute_active`。
