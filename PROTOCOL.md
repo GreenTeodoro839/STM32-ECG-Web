@@ -200,7 +200,6 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
   "posture": "sitting",
   "tilt_deg": 12,
   "motion_score": 14,
-  "steps": 1420,
   "temp_c": 24.6,
   "humi_pct": 52.3,
   "press_hpa": 1013.2,

@@ -400,7 +400,6 @@ class MockDevice:
         self.sos_active = False
         self.posture = "supine" if profile == "brady" else "sitting"
         self.tilt_deg = 8 if profile == "brady" else 12
-        self.steps = 1420 + (abs(hash(device_id)) % 900)
         self.env_base = {
             "temp_c": env_temp,
             "humi_pct": env_humi,
@@ -768,7 +767,6 @@ class MockDevice:
             "posture": self.posture,
             "tilt_deg": self.tilt_deg,
             "motion_score": motion_score,
-            "steps": self.steps + t // 20,
             "temp_c": round(temp, 1),
             "humi_pct": round(humi, 1),
             "press_hpa": round(press, 1),

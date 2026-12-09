@@ -265,7 +265,7 @@ async def run(args):
                 async with websockets.connect(ws_url) as ws:
                     first = json.loads(await asyncio.wait_for(ws.recv(), 3))
                     check(first["type"] == "snapshot" and first["device"]["online"], "WebSocket initial online snapshot")
-                    await device.send(protocol.TELEMETRY, {"posture": "supine", "tilt_deg": 3, "motion_score": 4, "steps": 10, "temp_c": 25.6, "humi_pct": 50, "press_hpa": 1012, "lux": 200, "net": "4g", "csq": 23})
+                    await device.send(protocol.TELEMETRY, {"posture": "supine", "tilt_deg": 3, "motion_score": 4, "temp_c": 25.6, "humi_pct": 50, "press_hpa": 1012, "lux": 200, "net": "4g", "csq": 23})
                     await device.live(0)
                     received = {}
                     for _ in range(20):

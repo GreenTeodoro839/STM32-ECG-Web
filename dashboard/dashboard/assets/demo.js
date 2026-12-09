@@ -268,7 +268,7 @@ function seedDevice(id, name, online, index) {
     capabilities: ['ecg', 'imu', 'env', 'sdram', 'dac'],
     link: { net: '4g', csq: online ? 26 - index * 3 : null, delay_ms: online ? 38 + index * 8 : 0, loss_pct: 0, gaps: 0, last_frame_ms: now() - (online ? 0 : 48 * 60000) },
     vitals: { hr: online ? 72 + index * 6 : 0, rr_ms: online ? Math.round(60000 / (72 + index * 6)) : 0, sqi: online ? 98 : 0, rhythm_code: online ? 1 : 0, rhythm_label: online ? RHYTHM_LABELS[1] : RHYTHM_LABELS[0], beat_count: 1268, ecg_flags: 0 },
-    imu: { posture: online ? 'sitting' : 'unknown', posture_label: online ? '静坐' : '未知', tilt_deg: online ? 4.2 : null, motion_score: online ? 4 : 0, steps: 126, motion_artifact: false },
+    imu: { posture: online ? 'sitting' : 'unknown', posture_label: online ? '静坐' : '未知', tilt_deg: online ? 4.2 : null, motion_score: online ? 4 : 0, motion_artifact: false },
     env: { temp_c: online ? 24.6 : null, humi_pct: online ? 46 : null, press_hpa: online ? 1013.2 : null, press_trend: 'stable', lux: online ? 368 : null, light_state: 'day', env_level: 'comfort', heat_index_c: online ? 24.4 : null },
     sdram: { used_kb: 1360, total_kb: 32768, pending_blocks: 0, syncing: false, sync_pct: 100 },
     sos_active: false, mute_active: false, mute_since_ms: null, mute_source: null, active_alarm_count: 0, highest_severity: 'none',

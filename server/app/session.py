@@ -476,7 +476,6 @@ class DeviceSession:
             "posture": "unknown",
             "tilt_deg": None,
             "motion_score": 0,
-            "steps": 0,
             "motion_artifact": False,
         }
         self.env: dict[str, Any] = {
@@ -579,7 +578,7 @@ class DeviceSession:
             "ecg_flags": 0,
         }
         self.imu.update(
-            posture="unknown", tilt_deg=None, motion_score=0, steps=0, motion_artifact=False
+            posture="unknown", tilt_deg=None, motion_score=0, motion_artifact=False
         )
         self.sdram.update(pending_blocks=0, syncing=False, sync_pct=100.0)
         self.last_block_seq = None
@@ -2284,7 +2283,6 @@ class SessionManager:
         for key, caster in (
             ("tilt_deg", int),
             ("motion_score", int),
-            ("steps", int),
         ):
             value = _safe_number(payload.get(key), caster)
             if value is not None:

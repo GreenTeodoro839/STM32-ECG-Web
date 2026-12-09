@@ -498,16 +498,15 @@ test('six-cell sensor telemetry updates in place and surfaces fall alerts', () =
   h.message({
     type: 'telemetry',
     device: device({
-      imu: { posture: 'walking', posture_label: '活动行走', tilt_deg: 14, motion_score: 42, steps: 128, motion_artifact: true },
+      imu: { posture: 'walking', posture_label: '活动行走', tilt_deg: 14, motion_score: 42, motion_artifact: true },
       env: { temp_c: 29.2, humi_pct: 31, press_hpa: 1025.1, press_trend: 'falling', lux: 3, light_state: 'night', env_level: 'warn', heat_index_c: 28.6 },
     }),
   });
   assert.equal(h.id('page-content').htmlWrites, writes, 'sensor telemetry must not rerender the monitor page');
   assert.equal(h.metric('posture').textContent, '活动行走');
   assert.equal(h.metric('tilt').textContent, '· 14°');
-  assert.equal(h.metric('motion').textContent, '体动干扰 42');
+  assert.equal(h.metric('motion').textContent, '体动干扰');
   assert.equal(h.metric('motion').classList.contains('detail-warn'), true);
-  assert.equal(h.metric('steps').textContent, '· 128 步');
   assert.equal(h.metric('temp').textContent, '29.2');
   assert.equal(h.metric('heat-index').textContent, '· 体感 28.6°');
   assert.equal(h.metric('humi').textContent, '31');
@@ -521,7 +520,17 @@ test('six-cell sensor telemetry updates in place and surfaces fall alerts', () =
   h.message({
     type: 'telemetry',
     device: device({
-      imu: { posture: 'fallen', posture_label: '疑似跌倒', tilt_deg: 82, motion_score: 4, steps: 128, motion_artifact: false },
+      imu: { posture: 'walking', posture_label: '活动行走', tilt_deg: 10, motion_score: 24, motion_artifact: false },
+      env: { temp_c: 26.0, humi_pct: 45, press_hpa: 1025.2, press_trend: 'stable', lux: 180, light_state: 'day', env_level: 'comfort', heat_index_c: 25.8 },
+    }),
+  });
+  assert.equal(h.metric('motion').textContent, '轻度活动');
+  assert.equal(h.metric('motion').classList.contains('detail-warn'), false);
+
+  h.message({
+    type: 'telemetry',
+    device: device({
+      imu: { posture: 'fallen', posture_label: '疑似跌倒', tilt_deg: 82, motion_score: 4, motion_artifact: false },
       env: { temp_c: 26.0, humi_pct: 45, press_hpa: 1025.2, press_trend: 'stable', lux: 180, light_state: 'day', env_level: 'comfort', heat_index_c: 25.8 },
     }),
   });

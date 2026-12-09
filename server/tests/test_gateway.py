@@ -259,7 +259,6 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
             "posture": "walking",
             "tilt_deg": 20,
             "motion_score": 31,
-            "steps": 5000,
             "temp_c": 26.6,
             "humi_pct": 44.0,
             "press_hpa": 1009.5,
@@ -289,6 +288,7 @@ async def test_live_stream_vitals_and_telemetry(gateway, manager, store):
         assert session.sdram["pending_blocks"] == 3
         snapshot = manager.build_snapshot(session)
         assert snapshot["imu"]["posture_label"] == "活动行走"
+        assert "steps" not in snapshot["imu"]
         assert snapshot["env"]["env_level"] == "warn"
         assert snapshot["config_shadow"]["desired"]["cfg_ver"] == 1
     finally:

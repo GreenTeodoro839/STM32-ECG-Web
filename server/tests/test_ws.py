@@ -128,7 +128,6 @@ async def test_ws_device_stream_all_message_types(live_server):
                     "posture": "supine",
                     "tilt_deg": 3,
                     "motion_score": 4,
-                    "steps": 100,
                     "temp_c": 25.6,
                     "humi_pct": 50.0,
                     "press_hpa": 1012.0,
@@ -149,6 +148,7 @@ async def test_ws_device_stream_all_message_types(live_server):
             telemetry = await ws_message(ws, "telemetry")
             assert telemetry["device"]["env"]["temp_c"] == 25.6
             assert telemetry["device"]["imu"]["posture_label"] == "平躺"
+            assert "steps" not in telemetry["device"]["imu"]
 
             await dev.send_json(
                 protocol.EVENT,

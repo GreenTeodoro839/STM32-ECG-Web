@@ -33,13 +33,11 @@ const finite = v => v !== null && v !== undefined && v !== '' && Number.isFinite
 const envBadgeHtml = env => env?.env_level && envLevelNames[env.env_level] ? badge(envLevelNames[env.env_level], envLevelTypes[env.env_level] || '') : '<span class="legend">设备上报</span>';
 const motionLabel = imu => {
   if (!imu) return '—';
-  if (imu.motion_artifact) return finite(imu.motion_score) ? `体动干扰 ${Math.round(Number(imu.motion_score))}` : '体动干扰';
+  if (imu.motion_artifact) return '体动干扰';
   if (!finite(imu.motion_score)) return '—';
-  const score = Math.round(Number(imu.motion_score));
-  return score >= 20 ? `活动 ${score}` : '平静';
+  return Math.round(Number(imu.motion_score)) >= 20 ? '轻度活动' : '平静';
 };
 const tiltSub = imu => finite(imu?.tilt_deg) ? `· ${Math.round(Number(imu.tilt_deg))}°` : '';
-const stepsSub = imu => finite(imu?.steps) ? `· ${Math.round(Number(imu.steps))} 步` : '';
 const heatSub = env => finite(env?.heat_index_c) ? `· 体感 ${val(env.heat_index_c, 1)}°` : '';
 const pressTrendSub = env => finite(env?.press_hpa) && env?.press_trend && pressTrendNames[env.press_trend] ? `· ${pressTrendArrows[env.press_trend]} ${pressTrendNames[env.press_trend]}` : '';
 const lightStateSub = env => finite(env?.lux) && env?.light_state && lightStateNames[env.light_state] ? `· ${lightStateNames[env.light_state]}` : '';
@@ -209,7 +207,7 @@ function monitorPage() {
   <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><a class="text-btn" href="#/history">查看历史</a></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
     <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span id="env-level-slot">${envBadgeHtml(env)}</span></div><dl class="details-grid">
       <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd><b data-live="posture" class="${d.imu?.posture==='fallen'?'detail-alert':''}">${esc(d.imu?.posture_label||postureNames[d.imu?.posture]||'未知')}</b><span class="detail-sub" data-live="tilt">${esc(tiltSub(d.imu))}</span></dd></div></div>
-      <div class="detail"><span class="detail-icon">${icon('motion',18)}</span><div><dt>体动状态</dt><dd><b data-live="motion" class="${d.imu?.motion_artifact?'detail-warn':''}">${esc(motionLabel(d.imu))}</b><span class="detail-sub" data-live="steps">${esc(stepsSub(d.imu))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('motion',18)}</span><div><dt>体动状态</dt><dd><b data-live="motion" class="${d.imu?.motion_artifact?'detail-warn':''}">${esc(motionLabel(d.imu))}</b></dd></div></div>
       <div class="detail"><span class="detail-icon">${icon('thermometer',18)}</span><div><dt>环境温度</dt><dd><b data-live="temp">${val(env.temp_c,1)}</b><span>°C</span><span class="detail-sub" data-live="heat-index">${esc(heatSub(env))}</span></dd></div></div>
       <div class="detail"><span class="detail-icon">${icon('drop',18)}</span><div><dt>环境湿度</dt><dd><b data-live="humi">${val(env.humi_pct,0)}</b><span>%</span></dd></div></div>
       <div class="detail"><span class="detail-icon">${icon('gauge',18)}</span><div><dt>大气压强</dt><dd><b data-live="press">${val(env.press_hpa,1)}</b><span>hPa</span><span class="detail-sub" data-live="press-trend">${esc(pressTrendSub(env))}</span></dd></div></div>
@@ -308,7 +306,7 @@ function updateLive() {
   syncMuteChip();
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{},imu=d.imu||{};
   const stale=!streamIsActive();
-  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:imu.posture_label||postureNames[imu.posture]||'未知',tilt:tiltSub(imu),motion:motionLabel(imu),steps:stepsSub(imu),temp:val(env.temp_c,1),'heat-index':heatSub(env),humi:val(env.humi_pct,0),press:val(env.press_hpa,1),'press-trend':pressTrendSub(env),lux:val(env.lux),'light-state':lightStateSub(env),'render-fps':val(state.chart?.getStats().fps)};
+  const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:imu.posture_label||postureNames[imu.posture]||'未知',tilt:tiltSub(imu),motion:motionLabel(imu),temp:val(env.temp_c,1),'heat-index':heatSub(env),humi:val(env.humi_pct,0),press:val(env.press_hpa,1),'press-trend':pressTrendSub(env),lux:val(env.lux),'light-state':lightStateSub(env),'render-fps':val(state.chart?.getStats().fps)};
   for(const [k,vv]of Object.entries(values))$$(`[data-live="${k}"]`).forEach(el=>setText(el,vv));
   $$('[data-live="posture"]').forEach(el=>el.classList.toggle('detail-alert',imu.posture==='fallen'));
   $$('[data-live="motion"]').forEach(el=>el.classList.toggle('detail-warn',Boolean(imu.motion_artifact)));

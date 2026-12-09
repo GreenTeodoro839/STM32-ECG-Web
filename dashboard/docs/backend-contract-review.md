@@ -37,7 +37,7 @@
   },
   "imu": {
     "posture": "supine", "tilt_deg": 3, "motion_score": 4,
-    "steps": 100, "motion_artifact": false, "posture_label": "平躺"
+    "motion_artifact": false, "posture_label": "平躺"
   },
   "env": {
     "temp_c": 25.6, "humi_pct": 50, "press_hpa": 1012,
