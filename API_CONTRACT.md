@@ -48,6 +48,21 @@ ECG_WEBHOOK_TIMEOUT=8.0
 
 # 配对配置下发等待设备 PAIR_ACK 的超时（秒）
 ECG_PAIR_TIMEOUT_S=10.0
+
+# 微信小程序（可选；留空即关闭绑定 / 快捷登录 / 订阅消息推送）
+# AppID + AppSecret 同时配置后启用账号绑定与快捷登录；再配置模板 ID 后启用订阅消息推送
+ECG_WECHAT_APPID=
+ECG_WECHAT_SECRET=
+ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID=
+# 点击订阅消息后跳转的小程序页面，可包含 #DEVICE_ID# 等占位符
+ECG_WECHAT_SUBSCRIBE_PAGE=
+# developer / trial / formal
+ECG_WECHAT_MINIPROGRAM_STATE=formal
+# 可选：模板字段 -> #TAG# 模板字符串的 JSON 映射
+# 默认 {"thing1":"#BED_NAME# #KIND#","time2":"#TIME#","thing3":"#MESSAGE#"}
+# ECG_WECHAT_SUBSCRIBE_DATA_JSON=
+# ECG_WECHAT_API_BASE=https://api.weixin.qq.com
+# ECG_WECHAT_TIMEOUT=8.0
 ```
 
 ---
@@ -55,7 +70,7 @@ ECG_PAIR_TIMEOUT_S=10.0
 ## 2. 账号鉴权、设备归属与权限分级（RBAC）
 
 ### 2.1 认证规则
-- 除 `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`GET /api/auth/config` 以及临时分享接口 `/api/share/{share_token}...`、`/ws/share/{share_token}` 外，**其余所有业务 REST 与 WebSocket 端点均要求登录**。
+- 除 `GET /api/health`、`POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/wechat/login`、`GET /api/auth/config` 以及临时分享接口 `/api/share/{share_token}...`、`/ws/share/{share_token}` 外，**其余所有业务 REST 与 WebSocket 端点均要求登录**。
 - HTTP 请求头：`Authorization: Bearer <token>`；WebSocket 查询参数：`?token=<token>`（未授权/过期：HTTP 返回 `401`，WS 以关闭码 `4401` 拒绝；无设备权限：HTTP 返回 `403`，WS 以关闭码 `4403` 拒绝）。
 - 密码存储：标准库 `hashlib.pbkdf2_hmac('sha256', ...)` 随机盐哈希存储。
 - Token：HMAC-SHA256 无状态签名，包含 `uid`, `username`, `is_admin`, `exp`，默认有效期 **7 天**。
@@ -88,6 +103,52 @@ ECG_PAIR_TIMEOUT_S=10.0
 | `viewer`（只读查看） | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `manager`（完全管理） | ✅ | ✅ | ✅ | ✅ | 仅查看成员 + 生成/吊销临时链接 | ❌ |
 | `owner`（设备拥有者） | ✅ | ✅ | ✅ | ✅ | ✅（增删改成员角色） | ✅ |
+
+### 2.4 微信小程序账号绑定、快捷登录与订阅消息推送
+
+小程序通过 `wx.login()` 获取一次性 `code`，后端用 `ECG_WECHAT_APPID` / `ECG_WECHAT_SECRET` 调用微信 `jscode2session` 换取 `openid`。**AppSecret 与原始 `openid` 永不出现在任何 API 响应或日志中**（只返回脱敏后的 `openid_masked`）。
+
+`WeChatStatus`：
+```json
+{
+  "configured": true,
+  "push_configured": true,
+  "bound": true,
+  "openid_masked": "oABC***WXYZ",
+  "push_enabled": true,
+  "template_id": "TEMPLATE_ID",
+  "miniprogram_state": "formal",
+  "last_push_at_ms": 1796372400000,
+  "last_push_ok": true,
+  "last_push_errcode": 0,
+  "last_push_error": null,
+  "created_at_ms": 1796372400000,
+  "updated_at_ms": 1796372400000
+}
+```
+- `configured`：AppID + AppSecret 已配置（可绑定 / 快捷登录）。
+- `push_configured`：在上者基础上再配置了 `ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID`（可推送订阅消息）。
+- `openid_masked`：`oABC***WXYZ` 形式；未绑定或未配置为 `null`。
+- `last_push_*`：最近一次订阅消息推送结果（`last_push_ok` / `last_push_errcode` / `last_push_error` 未推送过为 `null`）。
+
+| 方法 | 路径 | 鉴权 | 请求 / 响应 |
+|---|---|---|---|
+| `GET` | `/api/auth/wechat/status` | 需登录 | 当前账号的 `WeChatStatus`（未绑定时 `bound=false`） |
+| `POST` | `/api/auth/wechat/bind` | 需登录 | Req: `{"code": "wx.login code", "push_enabled": true, "force": false}` → `200`: `WeChatStatus`。`code` 无效返回 `400`；该 `openid` 已绑定其他账号返回 `409`（`force=true` 时把绑定转移到当前账号）；微信上游失败返回 `502`；服务端未配置返回 `503` |
+| `PATCH` | `/api/auth/wechat/bind` | 需登录 | Req: `{"push_enabled": false}` → `200`: `WeChatStatus`；未绑定返回 `404` |
+| `DELETE` | `/api/auth/wechat/bind` | 需登录 | 解绑微信（幂等）→ `{"ok": true, "bound": false}` |
+| `POST` | `/api/auth/wechat/login` | **公开** | Req: `{"code": "wx.login code"}` → `200`: `{"token", "user", "expires_at_ms", "wechat": WeChatStatus}`；`openid` 未绑定账号返回 `404`；`code` 无效返回 `400`；上游失败 `502`；未配置 `503` |
+| `POST` | `/api/auth/wechat/test` | 需登录 | Req: `{"device_id": "ecg-01"}`（可选，省略则用模拟数据）→ `200`: `{"ok", "errcode", "errmsg", "status_code", "latency_ms", "error"}`。要求已启用推送（否则 `503`）、当前账号已绑定（否则 `404`）、对 `device_id` 至少为 `viewer`（否则 `403`） |
+
+**与告警规则（`alarm_rules`）的联动**：
+- 规则触发 / 恢复时，除了按 `channel_ids` 推送通用 HTTP 通道外，还会独立向**设备拥有者及全部共享成员中已绑定微信且 `push_enabled=true`** 的账号发送订阅消息；**即使 `channel_ids=[]` 也会推送**。
+- 同样受规则的 `cooldown_s` 冷却与 `notify_on_recover` 恢复通知约束；设备 RBAC（`owner_user_id` + `device_members`）决定收件人，无权限账号不会收到。
+- 每次真实推送写入 `notify_logs`：`channel_id=0`、`channel_name="微信订阅消息"`，可通过 `GET /api/notify-logs` 查询；同时更新 `wechat_bindings.last_push_*`（见 `WeChatStatus`）。
+- 订阅消息是**一次性订阅**：用户每授权一次只能接收一条。若用户未订阅或次数已用完，微信返回 `errcode=43101`，推送记录为失败（`ok=false`，`error` 中保留 `43101`），需要用户在小程序内重新点击订阅授权。
+
+**小程序接入说明**：
+- 账号角色：绑定到 `manager` 角色即可调用 `PUT /api/devices/{id}/config`、`POST /api/events/{id}/ack`、`POST /api/devices/{id}/cmd` 以及规则管理（`POST/PUT/DELETE /api/devices/{id}/rules`）；`viewer` 仅可只读查看（实时 / 历史 / 回放 / CSV）。
+- WebSocket：`wss://<domain>/ws/devices/{device_id}?token=<jwt>`，需解析 `snapshot`、`ecg`、`telemetry`、`event` 消息（另可能收到 `backfill_progress`、`cmd_update`、`config_shadow`）。
 
 ---
 

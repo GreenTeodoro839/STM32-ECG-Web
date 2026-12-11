@@ -68,6 +68,7 @@ from .notifier import NOTIFY_PRESETS, NOTIFY_TOKENS, Notifier, build_test_contex
 from .rules import ALARM_PRESETS, validate_rule
 from .session import DeviceSession, PairingError, SessionManager
 from .store import DuplicateError, Store, iotda_configured
+from .wechat import WeChatClient, WeChatError, binding_to_status
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,24 @@ class CmdBody(BaseModel):
     params: dict[str, Any] = Field(default_factory=dict)
 
 
+class WeChatBindBody(BaseModel):
+    code: str = Field(min_length=1, max_length=128)
+    push_enabled: bool = True
+    force: bool = False
+
+
+class WeChatPushToggleBody(BaseModel):
+    push_enabled: bool
+
+
+class WeChatLoginBody(BaseModel):
+    code: str = Field(min_length=1, max_length=128)
+
+
+class WeChatTestBody(BaseModel):
+    device_id: str | None = Field(default=None, max_length=64)
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
@@ -263,6 +282,38 @@ def _validate_username(username: str) -> str:
             status_code=422, detail="用户名需为 3~32 位字母、数字或下划线"
         )
     return username
+
+
+def _notification_test_context(
+    manager: SessionManager,
+    store: Store,
+    user: dict[str, Any],
+    device_id: str | None,
+) -> dict[str, str]:
+    """Build the ``#TAG#`` test context, optionally from a real device."""
+    context = build_test_context()
+    if not device_id:
+        return context
+    ensure_device_role(store, user, device_id, "viewer")
+    session = manager.get(device_id)
+    device = store.get_device(device_id) or {}
+    context = build_test_context(
+        device_id=device_id,
+        bed_name=str(device.get("bed_name") or device_id),
+        patient_note=str(device.get("patient_note") or ""),
+        now_ms=manager.now_ms(),
+    )
+    if session is not None:
+        snapshot = manager.build_snapshot(session, user)
+        context["#HR#"] = str(snapshot["vitals"].get("hr") or 0)
+        context["#RR#"] = str(snapshot["vitals"].get("rr_ms") or 0)
+        context["#SQI#"] = str(snapshot["vitals"].get("sqi") or 0)
+        context["#POSTURE#"] = snapshot["imu"].get("posture_label") or ""
+        context["#MOTION#"] = str(snapshot["imu"].get("motion_score") or 0)
+        context["#TEMP#"] = str(snapshot["env"].get("temp_c") or "")
+        context["#HUMI#"] = str(snapshot["env"].get("humi_pct") or "")
+        context["#PRESSURE#"] = str(snapshot["env"].get("press_hpa") or "")
+    return context
 
 
 def _validate_url(url: str) -> str:
@@ -578,13 +629,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         is_admin=True,
                     )
             notifier = Notifier(settings, store)
-            manager = SessionManager(settings, store, notifier)
+            wechat = WeChatClient(settings, store)
+            manager = SessionManager(settings, store, notifier, wechat)
             await manager.initialize()
             gateway = GatewayServer(settings, manager)
             await gateway.start()
             app.state.store = store
             app.state.manager = manager
             app.state.notifier = notifier
+            app.state.wechat = wechat
             app.state.gateway = gateway
             heartbeat = asyncio.create_task(_heartbeat_loop(manager))
             yield
@@ -609,6 +662,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.store = None
     app.state.manager = None
     app.state.notifier = None
+    app.state.wechat = None
     app.state.gateway = None
 
     app.add_middleware(
@@ -669,6 +723,115 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             int(user["id"]), hash_password(body.new_password)
         )
         return {"ok": True}
+
+    # -- WeChat Mini Program binding / quick login ---------------------- #
+    @app.get("/api/auth/wechat/status")
+    async def wechat_status(
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        row = _store(request).get_wechat_binding_by_user(int(user["id"]))
+        return binding_to_status(request.app.state.settings, row)
+
+    @app.post("/api/auth/wechat/bind")
+    async def wechat_bind(
+        body: WeChatBindBody,
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        store = _store(request)
+        try:
+            session_data = await request.app.state.wechat.jscode2session(body.code)
+        except WeChatError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail
+            ) from exc
+        try:
+            row = store.upsert_wechat_binding(
+                int(user["id"]),
+                session_data["openid"],
+                unionid=session_data.get("unionid"),
+                push_enabled=body.push_enabled,
+                force=body.force,
+            )
+        except DuplicateError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="该微信已绑定其他账号；如需转移请确认后使用强制绑定",
+            ) from exc
+        return binding_to_status(settings_, row)
+
+    @app.patch("/api/auth/wechat/bind")
+    async def wechat_bind_toggle(
+        body: WeChatPushToggleBody,
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        row = _store(request).update_wechat_push_enabled(
+            int(user["id"]), body.push_enabled
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+        return binding_to_status(request.app.state.settings, row)
+
+    @app.delete("/api/auth/wechat/bind")
+    async def wechat_unbind(
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        _store(request).delete_wechat_binding(int(user["id"]))
+        return {"ok": True, "bound": False}
+
+    @app.post("/api/auth/wechat/login")
+    async def wechat_login(
+        body: WeChatLoginBody, request: Request
+    ) -> dict[str, Any]:
+        settings_ = request.app.state.settings
+        store = _store(request)
+        try:
+            session_data = await request.app.state.wechat.jscode2session(body.code)
+        except WeChatError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail
+            ) from exc
+        binding = store.get_wechat_binding_by_openid(session_data["openid"])
+        if binding is None:
+            raise HTTPException(status_code=404, detail="该微信尚未绑定账号")
+        user_row = store.get_user(int(binding["user_id"]))
+        if user_row is None:
+            raise HTTPException(status_code=404, detail="绑定的账号不存在或已被删除")
+        return {
+            **_token_response(user_row, settings_),
+            "wechat": binding_to_status(settings_, binding),
+        }
+
+    @app.post("/api/auth/wechat/test")
+    async def wechat_test(
+        request: Request,
+        body: WeChatTestBody | None = None,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        store = _store(request)
+        manager = _manager(request)
+        wechat = request.app.state.wechat
+        if wechat is None or not wechat.push_configured:
+            raise HTTPException(status_code=503, detail="服务端未配置微信订阅消息")
+        row = store.get_wechat_binding_by_user(int(user["id"]))
+        if row is None:
+            raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+        device_id = body.device_id if body is not None else None
+        context = _notification_test_context(manager, store, user, device_id)
+        context["#TITLE#"] = f"【{context.get('#BED_NAME#') or ''}】模拟异常测试"
+        context["#KIND#"] = "模拟告警测试"
+        context["#RULE_NAME#"] = "微信模拟测试"
+        return await wechat.send_subscribe_message(
+            openid=str(row["openid"]),
+            user_id=int(user["id"]),
+            context=context,
+            device_id=device_id,
+            rule_name="微信模拟测试",
+        )
 
     # -- health / overview --------------------------------------------- #
     @app.get("/api/health")
@@ -1236,27 +1399,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = _manager(request)
         channel = _owned_channel(store, int(channel_id), int(user["id"]))
         device_id = body.device_id if body is not None else None
-        context = build_test_context()
-        if device_id:
-            ensure_device_role(store, user, device_id, "viewer")
-            session = manager.get(device_id)
-            device = store.get_device(device_id) or {}
-            context = build_test_context(
-                device_id=device_id,
-                bed_name=str(device.get("bed_name") or device_id),
-                patient_note=str(device.get("patient_note") or ""),
-                now_ms=manager.now_ms(),
-            )
-            if session is not None:
-                snapshot = manager.build_snapshot(session, user)
-                context["#HR#"] = str(snapshot["vitals"].get("hr") or 0)
-                context["#RR#"] = str(snapshot["vitals"].get("rr_ms") or 0)
-                context["#SQI#"] = str(snapshot["vitals"].get("sqi") or 0)
-                context["#POSTURE#"] = snapshot["imu"].get("posture_label") or ""
-                context["#MOTION#"] = str(snapshot["imu"].get("motion_score") or 0)
-                context["#TEMP#"] = str(snapshot["env"].get("temp_c") or "")
-                context["#HUMI#"] = str(snapshot["env"].get("humi_pct") or "")
-                context["#PRESSURE#"] = str(snapshot["env"].get("press_hpa") or "")
+        context = _notification_test_context(manager, store, user, device_id)
         return await request.app.state.notifier.test_channel(
             channel, context, device_id=device_id
         )

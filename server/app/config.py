@@ -6,7 +6,10 @@ ones documented in ``API_CONTRACT.md``:
 
     ECG_TCP_HOST, ECG_TCP_PORT, ECG_HTTP_HOST, ECG_HTTP_PORT, ECG_DB_URL,
     ECG_JWT_SECRET, ECG_ALLOW_REGISTER, ECG_ADMIN_USER, ECG_ADMIN_PASS,
-    ECG_DEVICES, ECG_WEBHOOK_ALLOW_PRIVATE, ECG_WEBHOOK_TIMEOUT
+    ECG_DEVICES, ECG_WEBHOOK_ALLOW_PRIVATE, ECG_WEBHOOK_TIMEOUT,
+    ECG_WECHAT_APPID, ECG_WECHAT_SECRET, ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID,
+    ECG_WECHAT_SUBSCRIBE_PAGE, ECG_WECHAT_MINIPROGRAM_STATE,
+    ECG_WECHAT_SUBSCRIBE_DATA_JSON, ECG_WECHAT_API_BASE, ECG_WECHAT_TIMEOUT
 
 No devices are provisioned by default: ``ECG_DEVICES`` is an optional
 *unclaimed* whitelist only.  Devices are normally created through
@@ -15,6 +18,7 @@ No devices are provisioned by default: ``ECG_DEVICES`` is an optional
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -23,6 +27,12 @@ from pathlib import Path
 SERVER_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_DEVICES = ""
+DEFAULT_WECHAT_SUBSCRIBE_DATA: dict[str, str] = {
+    "thing1": "#BED_NAME# #KIND#",
+    "time2": "#TIME#",
+    "thing3": "#MESSAGE#",
+}
+WECHAT_MINIPROGRAM_STATES = frozenset({"developer", "trial", "formal"})
 
 _TRUTHY = {"1", "true", "yes", "on", "y", "t"}
 _FALSY = {"0", "false", "no", "off", "n", "f", ""}
@@ -113,6 +123,17 @@ class Settings:
     webhook_allow_private: bool = True
     webhook_timeout_s: float = 8.0
 
+    # WeChat Mini Program (all optional; blank disables binding / push)
+    wechat_appid: str = ""
+    wechat_secret: str = ""
+    wechat_subscribe_template_id: str = ""
+    wechat_subscribe_page: str = ""
+    wechat_miniprogram_state: str = "formal"
+    #: Optional JSON object mapping template field keys to ``#TAG#`` strings.
+    wechat_subscribe_data_json: str = ""
+    wechat_api_base: str = "https://api.weixin.qq.com"
+    wechat_timeout_s: float = 8.0
+
     # protocol tuning
     hello_timeout_s: float = 5.0
     offline_after_s: float = 10.0
@@ -166,6 +187,35 @@ class Settings:
             admin_user = None
             admin_pass = None
 
+        miniprogram_state = (
+            get("ECG_WECHAT_MINIPROGRAM_STATE", "formal").strip().lower() or "formal"
+        )
+        if miniprogram_state not in WECHAT_MINIPROGRAM_STATES:
+            raise ValueError(
+                "ECG_WECHAT_MINIPROGRAM_STATE must be one of "
+                f"developer / trial / formal, got {miniprogram_state!r}"
+            )
+        subscribe_data_json = get("ECG_WECHAT_SUBSCRIBE_DATA_JSON", "").strip()
+        if subscribe_data_json:
+            try:
+                subscribe_map = json.loads(subscribe_data_json)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "ECG_WECHAT_SUBSCRIBE_DATA_JSON must be a JSON object"
+                ) from exc
+            if not isinstance(subscribe_map, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in subscribe_map.items()
+            ):
+                raise ValueError(
+                    "ECG_WECHAT_SUBSCRIBE_DATA_JSON must be a JSON object "
+                    "with string keys and string values"
+                )
+        api_base = (
+            get("ECG_WECHAT_API_BASE", "https://api.weixin.qq.com").strip().rstrip("/")
+            or "https://api.weixin.qq.com"
+        )
+
         return cls(
             base_dir=base,
             tcp_host=get("ECG_TCP_HOST", "0.0.0.0").strip(),
@@ -183,6 +233,16 @@ class Settings:
                 get("ECG_WEBHOOK_ALLOW_PRIVATE", "true"), True
             ),
             webhook_timeout_s=get_float("ECG_WEBHOOK_TIMEOUT", 8.0),
+            wechat_appid=get("ECG_WECHAT_APPID", "").strip(),
+            wechat_secret=get("ECG_WECHAT_SECRET", "").strip(),
+            wechat_subscribe_template_id=get(
+                "ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID", ""
+            ).strip(),
+            wechat_subscribe_page=get("ECG_WECHAT_SUBSCRIBE_PAGE", "").strip(),
+            wechat_miniprogram_state=miniprogram_state,
+            wechat_subscribe_data_json=subscribe_data_json,
+            wechat_api_base=api_base,
+            wechat_timeout_s=get_float("ECG_WECHAT_TIMEOUT", 8.0),
             hello_timeout_s=get_float("ECG_HELLO_TIMEOUT_S", 5.0),
             offline_after_s=get_float("ECG_OFFLINE_AFTER_S", 10.0),
             cmd_timeout_s=get_float("ECG_CMD_TIMEOUT_S", 8.0),
@@ -204,6 +264,37 @@ class Settings:
     # ------------------------------------------------------------------ #
     def device_token(self, device_id: str) -> str | None:
         return self.devices.get(device_id)
+
+    @property
+    def wechat_bind_configured(self) -> bool:
+        """Binding / quick login need at least an AppID and AppSecret."""
+        return bool(self.wechat_appid and self.wechat_secret)
+
+    @property
+    def wechat_push_configured(self) -> bool:
+        """Subscribe-message push additionally needs the template id."""
+        return bool(
+            self.wechat_appid
+            and self.wechat_secret
+            and self.wechat_subscribe_template_id
+        )
+
+    def wechat_subscribe_data_map(self) -> dict[str, str]:
+        """Template field -> ``#TAG#`` string mapping (validated at load time)."""
+        raw = (self.wechat_subscribe_data_json or "").strip()
+        if not raw:
+            return dict(DEFAULT_WECHAT_SUBSCRIBE_DATA)
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return dict(DEFAULT_WECHAT_SUBSCRIBE_DATA)
+        if not isinstance(parsed, dict):
+            return dict(DEFAULT_WECHAT_SUBSCRIBE_DATA)
+        cleaned: dict[str, str] = {}
+        for key, value in parsed.items():
+            if isinstance(key, str) and isinstance(value, str):
+                cleaned[key] = value
+        return cleaned
 
     def sqlite_path(self) -> Path | None:
         """Absolute filesystem path for a relative sqlite URL."""

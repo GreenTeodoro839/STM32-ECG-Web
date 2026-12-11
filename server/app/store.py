@@ -505,6 +505,24 @@ class Store:
             ){self._suffix}
             """
         )
+        # -- WeChat Mini Program account bindings --------------------------- #
+        self._execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS wechat_bindings (
+                id {self._pk},
+                user_id BIGINT NOT NULL UNIQUE,
+                openid VARCHAR(128) NOT NULL UNIQUE,
+                unionid VARCHAR(128),
+                push_enabled INTEGER NOT NULL DEFAULT 1,
+                last_push_at_ms BIGINT,
+                last_push_ok INTEGER,
+                last_push_errcode INTEGER,
+                last_push_error VARCHAR(255),
+                created_at_ms BIGINT NOT NULL DEFAULT 0,
+                updated_at_ms BIGINT NOT NULL DEFAULT 0
+            ){self._suffix}
+            """
+        )
 
         for name, table, cols in (
             ("idx_vitals_device_t", "vitals_ts", "device_id, t_ms"),
@@ -1845,6 +1863,169 @@ class Store:
             f"SELECT * FROM notify_logs WHERE {' AND '.join(clauses)} "
             "ORDER BY id DESC LIMIT ?",
             params,
+        )
+
+    # ------------------------------------------------------------------ #
+    # WeChat Mini Program bindings
+    # ------------------------------------------------------------------ #
+    def get_wechat_binding_by_user(self, user_id: int) -> dict[str, Any] | None:
+        return self._query_one(
+            "SELECT * FROM wechat_bindings WHERE user_id = ?", (int(user_id),)
+        )
+
+    def get_wechat_binding_by_openid(self, openid: str) -> dict[str, Any] | None:
+        return self._query_one(
+            "SELECT * FROM wechat_bindings WHERE openid = ?", (str(openid),)
+        )
+
+    def upsert_wechat_binding(
+        self,
+        user_id: int,
+        openid: str,
+        *,
+        unionid: str | None = None,
+        push_enabled: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Create or update one account's WeChat binding atomically.
+
+        An OpenID belongs to exactly one account.  Re-binding it to a second
+        account is a conflict unless ``force`` is set, in which case the old
+        account's binding is transferred.
+        """
+        user_id = int(user_id)
+        openid = str(openid)
+        if not openid:
+            raise DatabaseError("openid must not be empty")
+        with self._lock:
+            now = _now_ms()
+            by_openid = self.get_wechat_binding_by_openid(openid)
+            if by_openid is not None and int(by_openid["user_id"]) != user_id:
+                if not force:
+                    raise DuplicateError("openid already bound to another user")
+                self._execute(
+                    "DELETE FROM wechat_bindings WHERE user_id = ?",
+                    (int(by_openid["user_id"]),),
+                )
+            existing = self.get_wechat_binding_by_user(user_id)
+            if existing is None:
+                self._execute(
+                    """
+                    INSERT INTO wechat_bindings
+                        (user_id, openid, unionid, push_enabled,
+                         created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        user_id,
+                        openid,
+                        unionid,
+                        1 if push_enabled else 0,
+                        now,
+                        now,
+                    ),
+                )
+            elif str(existing.get("openid") or "") != openid:
+                # A different WeChat account: previous push history no longer
+                # describes this binding, so clear it.
+                self._execute(
+                    """
+                    UPDATE wechat_bindings
+                    SET openid = ?, unionid = ?, push_enabled = ?,
+                        last_push_at_ms = NULL, last_push_ok = NULL,
+                        last_push_errcode = NULL, last_push_error = NULL,
+                        updated_at_ms = ?
+                    WHERE user_id = ?
+                    """,
+                    (
+                        openid,
+                        unionid,
+                        1 if push_enabled else 0,
+                        now,
+                        user_id,
+                    ),
+                )
+            else:
+                self._execute(
+                    """
+                    UPDATE wechat_bindings
+                    SET openid = ?, unionid = ?, push_enabled = ?,
+                        updated_at_ms = ?
+                    WHERE user_id = ?
+                    """,
+                    (openid, unionid, 1 if push_enabled else 0, now, user_id),
+                )
+            row = self.get_wechat_binding_by_user(user_id)
+            if row is None:  # pragma: no cover - defensive
+                raise DatabaseError("wechat binding upsert lost its row")
+            return row
+
+    def update_wechat_push_enabled(
+        self, user_id: int, push_enabled: bool
+    ) -> dict[str, Any] | None:
+        self._execute(
+            "UPDATE wechat_bindings SET push_enabled = ?, updated_at_ms = ? "
+            "WHERE user_id = ?",
+            (1 if push_enabled else 0, _now_ms(), int(user_id)),
+        )
+        return self.get_wechat_binding_by_user(user_id)
+
+    def delete_wechat_binding(self, user_id: int) -> bool:
+        return (
+            self._execute_rowcount(
+                "DELETE FROM wechat_bindings WHERE user_id = ?", (int(user_id),)
+            )
+            > 0
+        )
+
+    def record_wechat_push_result(
+        self,
+        user_id: int,
+        *,
+        ok: bool,
+        errcode: int | None,
+        error: str | None,
+        at_ms: int | None = None,
+    ) -> None:
+        now = _now_ms() if at_ms is None else int(at_ms)
+        self._execute(
+            """
+            UPDATE wechat_bindings
+            SET last_push_at_ms = ?, last_push_ok = ?, last_push_errcode = ?,
+                last_push_error = ?, updated_at_ms = ?
+            WHERE user_id = ?
+            """,
+            (
+                now,
+                1 if ok else 0,
+                errcode,
+                (str(error)[:255] if error else None),
+                now,
+                int(user_id),
+            ),
+        )
+
+    def list_device_wechat_recipients(
+        self, device_id: str
+    ) -> list[dict[str, Any]]:
+        """Push-enabled bindings of the owner plus every shared member."""
+        return self._query(
+            """
+            SELECT b.* FROM wechat_bindings b
+            WHERE b.push_enabled = 1
+              AND (
+                b.user_id = (
+                    SELECT d.owner_user_id FROM devices d
+                    WHERE d.device_id = ?
+                )
+                OR b.user_id IN (
+                    SELECT m.user_id FROM device_members m
+                    WHERE m.device_id = ?
+                )
+              )
+            ORDER BY b.user_id ASC
+            """,
+            (str(device_id), str(device_id)),
         )
 
     # ------------------------------------------------------------------ #

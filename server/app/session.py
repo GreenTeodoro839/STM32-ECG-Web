@@ -1211,10 +1211,12 @@ class SessionManager:
         settings: Settings,
         store: Store,
         notifier: Any | None = None,
+        wechat: Any | None = None,
     ) -> None:
         self.settings = settings
         self.store = store
         self.notifier = notifier
+        self.wechat = wechat
         self.sessions: dict[str, DeviceSession] = {}
         self.device_tokens: dict[str, str] = {}
         self.broadcaster = Broadcaster()

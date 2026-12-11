@@ -637,15 +637,25 @@ class RuleEvaluator:
             int(value) for value in (rule.get("channel_ids") or []) if value is not None
         ]
         notifier = getattr(self.session.manager, "notifier", None)
-        if notifier is None or not channel_ids:
-            return
-        coro = notifier.send_rule(
-            channel_ids=channel_ids,
-            context=dict(values),
-            device_id=self.session.device_id,
-            rule_name=str(rule.get("name") or ""),
-        )
-        self.session.manager.schedule(coro)
+        if notifier is not None and channel_ids:
+            coro = notifier.send_rule(
+                channel_ids=channel_ids,
+                context=dict(values),
+                device_id=self.session.device_id,
+                rule_name=str(rule.get("name") or ""),
+            )
+            self.session.manager.schedule(coro)
+        # WeChat subscribe-message push is independent of the generic HTTP
+        # channels: bound device members are notified even when the rule has
+        # ``channel_ids=[]``.
+        wechat = getattr(self.session.manager, "wechat", None)
+        if wechat is not None and getattr(wechat, "push_configured", False):
+            coro = wechat.send_rule_to_device_members(
+                device_id=self.session.device_id,
+                context=dict(values),
+                rule_name=str(rule.get("name") or ""),
+            )
+            self.session.manager.schedule(coro)
 
 
 def _json_object(raw: Any) -> dict[str, Any]:
