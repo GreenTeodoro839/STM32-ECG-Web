@@ -970,6 +970,99 @@ async def test_backfill_persists_history_and_reports_progress(gateway, manager, 
         await dev.close()
 
 
+async def test_multi_block_backfill_counts_blocks_not_batches(
+    gateway, manager, store
+):
+    clock = FakeClock()
+    manager.set_clock(clock)
+    tick = 100_000
+    dev = await connect_device(gateway, boot_id="boot-multibf", tick_ms=tick)
+    queue = manager.broadcaster.subscribe_device("ecg-01")
+    try:
+        await send_live(dev, tick + 200, 0, hr=70)
+        clock.advance(200)
+        session = manager.get("ecg-01")
+        await wait_until(lambda: session.last_block_seq == 0 and session.ring)
+        ring_before = list(session.ring)
+        await drain_queue(queue)
+
+        # Each frame packs four 50-sample blocks.  ``remain_blocks`` is in
+        # blocks, so progress must advance four blocks per frame rather than
+        # one batch per frame.
+        origin = tick - 20_000
+        for index in range(2):
+            payload = protocol.encode_ecg_backfill(
+                batch_id=700 + index,
+                block_seq=70 + index * 4,
+                orig_tick_ms=origin + index * 800 + 200,
+                remain_blocks=4 if index == 0 else 0,
+                hr=70 + index,
+                rhythm_code=1,
+                sqi=90,
+                ecg_flags=0x04,
+                rr_ms=900,
+                beat_count=100 + index,
+                samples=[2048 + index] * 200,
+            )
+            await dev.send(
+                protocol.ECG_BACKFILL, payload, tick_ms=tick + 400 + index
+            )
+            ack = await dev.recv_type(protocol.BACKFILL_ACK)
+            assert ack.json == {"batch_id": 700 + index, "ok": True}
+
+        progress = []
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3.0
+        while True:
+            remaining = deadline - loop.time()
+            assert remaining > 0, "backfill_progress was not broadcast"
+            message = await asyncio.wait_for(queue.get(), remaining)
+            if message.get("type") != "backfill_progress":
+                continue
+            progress.append(message)
+            if message["done"]:
+                break
+
+        assert [
+            (
+                message["synced_blocks"],
+                message["pending_blocks"],
+                message["total_blocks"],
+                message["sync_pct"],
+                message["done"],
+            )
+            for message in progress
+        ] == [
+            (4, 4, 8, 50.0, False),
+            (8, 0, 8, 100.0, True),
+        ]
+        assert session.backfill.synced == 8
+        assert session.backfill.total == 8
+        assert session.sdram["pending_blocks"] == 0
+        assert store.count_ecg_blocks("ecg-01") == 8
+        assert list(session.ring) == ring_before
+
+        logs = store.list_link_logs("ecg-01")
+        start = next(row for row in logs if row["event"] == "backfill_start")
+        completion = next(row for row in logs if row["event"] == "backfill_complete")
+        # The first frame carries four blocks and reports four more pending.
+        assert start["pending_blocks"] == 8
+        assert completion["blocks"] == 8
+        assert completion["pending_blocks"] == 0
+
+        # Backfill must never leak into the live ECG stream.
+        await asyncio.sleep(0.1)
+        leaked = [
+            message
+            for message in await drain_queue(queue)
+            if message.get("type") == "ecg"
+        ]
+        assert leaked == []
+    finally:
+        manager.broadcaster.unsubscribe_device("ecg-01", queue)
+        await dev.close()
+
+
 async def test_backfill_fills_missing_event_wave(gateway, manager, store):
     clock = FakeClock()
     manager.set_clock(clock)

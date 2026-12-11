@@ -2654,6 +2654,12 @@ class SessionManager:
                 }
             )
 
+        # ``remain_blocks`` from the firmware is measured in blocks, so count
+        # what this frame actually contributed in the same unit.  A single
+        # ECG_BACKFILL frame may pack up to four blocks; an empty payload
+        # still acknowledges one batch, so fall back to 1.
+        batch_blocks = len(block_rows) if block_rows else 1
+
         # Persist before acknowledging.  INSERT OR IGNORE makes retransmitted
         # batches harmless; a database failure must propagate so the gateway
         # withholds BACKFILL_ACK and the device retries.
@@ -2699,7 +2705,7 @@ class SessionManager:
                         ts_ms=now,
                         event="backfill_start",
                         batch_id=batch_id,
-                        pending_blocks=state.synced + remain + 1,
+                        pending_blocks=state.synced + remain + batch_blocks,
                         detail={
                             "boot_id": session.boot_id,
                             "first_wall_ms": first_wall,
@@ -2707,7 +2713,7 @@ class SessionManager:
                     )
                 except Exception:  # pragma: no cover
                     logger.exception("failed to log backfill start")
-            state.synced += 1
+            state.synced += batch_blocks
             state.pending = remain
             state.total = state.synced + remain
             state.last_batch_id = batch_id
