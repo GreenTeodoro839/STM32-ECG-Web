@@ -584,13 +584,13 @@ def _share_filter(device_id: str) -> Any:
             if device.get("device_id") != device_id:
                 return None
             message = {**message, "device": _sanitize_share_snapshot(device)}
-        elif message.get("type") in ("ecg", "event", "backfill_progress"):
+        elif message.get("type") == "event":
+            event = message.get("event") or {}
+            if event.get("device_id") != device_id:
+                return None
+        elif message.get("type") in ("ecg", "backfill_progress"):
             if message.get("device_id") != device_id:
                 return None
-            if message.get("type") == "event":
-                event = message.get("event") or {}
-                if event.get("device_id") != device_id:
-                    return None
         return message
 
     return predicate

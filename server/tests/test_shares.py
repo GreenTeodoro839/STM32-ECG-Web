@@ -289,6 +289,24 @@ async def test_share_websocket_is_read_only_and_filtered(live_server):
                 assert telemetry["device"]["my_role"] == "share"
                 assert "config_shadow" not in telemetry["device"]
 
+                # Live events identify their device inside the event payload.
+                await dev.send_json(
+                    protocol.EVENT,
+                    {
+                        "event_uid": "share-ws-tachy-1",
+                        "kind": "tachy",
+                        "severity": "high",
+                        "state": "on",
+                        "orig_tick_ms": 1600,
+                        "hr": 132,
+                        "title": "端侧心动过速",
+                        "meta": {},
+                    },
+                )
+                event = await ws_message(ws, "event")
+                assert event["event"]["device_id"] == "ecg-01"
+                assert event["event"]["kind"] == "tachy"
+
                 # Config changes and command updates are never forwarded.
                 changed = await http.put(
                     "/api/devices/ecg-01/config",

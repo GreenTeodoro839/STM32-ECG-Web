@@ -4,6 +4,7 @@ import { ECGChart, accEnvelopeChart, sparkline, trendChart } from './charts.js';
 import { icon } from './icons.js';
 import { renderHistory, mountHistory } from './history.js';
 import { createNotificationUI, describeRule } from './notifications.js';
+import { renderSharingTab, mountSharingTab, shareStatusInfo } from './sharing.js';
 
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
@@ -21,7 +22,7 @@ const dateLabel = () => new Date().toLocaleDateString('zh-CN', {year:'numeric',m
 const relative = ms => !ms ? '尚未连接' : Date.now()-ms < 5000 ? '刚刚更新' : Date.now()-ms < 60000 ? `${Math.floor((Date.now()-ms)/1000)} 秒前` : Date.now()-ms < 3600000 ? `${Math.floor((Date.now()-ms)/60000)} 分钟前` : fmt(ms, true);
 const kindNames = {sos:'紧急呼叫',fall:'跌倒告警',tachy:'心动过速',brady:'心动过缓',arrhythmia:'心律不齐',lead_off:'导联脱落',symptom:'症状标记',env_temp:'环境温度异常',env_humi:'环境湿度异常',env_pressure:'气压变化',offline:'设备离线'};
 const severityNames = {info:'提示',warn:'关注',high:'高',critical:'紧急'};
-const roleNames = {owner:'拥有者',manager:'管理员',viewer:'只读查看'};
+const roleNames = {owner:'拥有者',manager:'协作管理',viewer:'只读查看'};
 const muteSourceNames = {remote_cmd:'云端指令',ap3216c_wave:'挥手',key:'按键',device:'设备上报'};
 const postureNames = {unknown:'未知',supine:'平躺',sitting:'静坐',standing:'站立',walking:'活动',fallen:'疑似跌倒'};
 const envLevelNames = {comfort:'环境舒适',warn:'环境预警',danger:'环境异常'};
@@ -64,6 +65,16 @@ function eventSensorMetaHtml(event, meta = {}) {
 const sourceNames = {edge:'设备上报',offline:'离线监测',cloud:'离线监测'};
 const sourceName = source => sourceNames[source] || '设备上报';
 const routes = {monitor:{title:'实时监测',icon:'pulse'},history:{title:'历史数据',icon:'history'},events:{title:'事件中心',icon:'bell'},devices:{title:'设备管理',icon:'device'},settings:{title:'系统设置',icon:'settings'}};
+function parseRoute(hash) {
+  const name=String(hash||'').replace(/^#\/?/,'').split('?')[0];
+  const share=name.match(/^share\/([^/?#]+)(?:\/(monitor|history|events))?$/);
+  if(share){
+    let token=share[1];
+    try{token=decodeURIComponent(token);}catch{}
+    return {route:'share',shareToken:token,shareTab:share[2]||'monitor'};
+  }
+  return {route:routes[name]?name:'monitor',shareToken:'',shareTab:'monitor'};
+}
 const prefs = {...{seconds:5,amplitude:1,pageSize:8,showFrameRate:false}, ...(storage.read('xinji.preferences') || {})};
 if (![5,10].includes(prefs.seconds)) prefs.seconds = 5;
 if (![8,15,30].includes(prefs.pageSize)) prefs.pageSize = 8;
@@ -74,7 +85,9 @@ const state = {
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
   paused:false, signalAt:0, chart:null, modalChart:null, pageCleanup:null, modalCleanup:null, modalInvoker:null,
   unsubscribe:null, deviceEpoch:0, deviceRevision:0, eventsRevision:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
-  commandsLoaded:false, config:null
+  commandsLoaded:false, config:null,
+  shareToken:'', shareInfo:null, shareTab:'monitor', shareError:'', shareErrorCode:0, shareClient:null,
+  managedShareId:'', managedShareToken:''
 };
 let refreshTimer;
 let trendObserver;
@@ -215,6 +228,68 @@ function monitorPage() {
     </dl><div class="detail-footer">${icon('info',13)}<span id="detail-info">${d.online?'体位与环境信息由板载传感器实时融合':'设备离线，以上为最近一次上报'}</span></div></section></div>`;
   return content+footer();
 }
+function shareExpiryText(expiresAtMs) {
+  if(expiresAtMs==null)return '永久有效';
+  return `有效期至 ${new Date(Number(expiresAtMs)).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})}`;
+}
+function renderShareShell() {
+  const info=state.shareInfo?.share||{};
+  const status=shareStatusInfo({expires_at_ms:info.expires_at_ms},Date.now());
+  $('#app').innerHTML=`<div class="share-shell">
+    <header class="share-topbar"><div class="share-topbar-inner">
+      <a class="share-brand" href="#/share/${encodeURIComponent(state.shareToken)}" aria-label="心迹临时只读分享"><span class="brand-symbol">${icon('pulse',24)}</span><span><span class="brand-name">心迹</span><span class="brand-sub" style="display:block">ECG MONITOR · 临时只读分享</span></span></a>
+      <div class="share-topbar-meta"><span class="badge neutral">${icon('lock',12)}临时只读分享</span>${info.label?`<span class="share-topbar-label">${esc(info.label)}</span>`:''}<span class="badge ${status.badgeType}">${esc(status.label)}</span></div>
+      <a class="btn share-back" href="#/monitor">${icon('chevronLeft',15)}前往工作台</a>
+    </div></header>
+    <main class="page share-page" id="page-content" tabindex="-1"></main>
+  </div>`;
+}
+function shareErrorPanel() {
+  const code=state.shareErrorCode;
+  const title=code===404?'分享链接不存在':code===410?'分享链接已失效':'无法打开只读分享';
+  const action=code===404||code===410?'<a class="btn primary" href="#/monitor">前往工作台</a>':`<button class="btn primary" data-action="share-reload">${icon('refresh',15)}重新加载</button>`;
+  return `<div class="share-error-panel">${icon('lock',36)}<h1>${title}</h1><p>${esc(state.shareError)}</p><div class="share-error-actions">${action}</div></div>`;
+}
+function shareMonitorTab(d,v,env,imu,link) {
+  const hrData=state.recent.filter(x=>x.hr!=null).slice(-60).map(x=>x.hr);
+  const qs=Array.from({length:10},(_,i)=>`<i class="${i<Math.round((v.sqi||0)/10)?'filled':''}"></i>`).join('');
+  return `<span class="screen-reader-only" id="mute-status-live" role="status" aria-live="polite"></span><div id="stream-notice"></div><div class="stats-grid">
+    <section class="stat-card"><div class="stat-head">当前心率${icon('heart')}</div><div class="stat-value"><span class="stat-number" data-live="hr">${val(positive(v.hr))}</span><span class="stat-unit">bpm</span></div><div class="stat-foot"><span data-live="rhythm" class="positive">${esc(v.rhythm_label||'等待设备上报')}</span>${sparkline(hrData,{width:90,height:26})}</div></section>
+    <section class="stat-card"><div class="stat-head">R-R 间期${icon('clock')}</div><div class="stat-value"><span class="stat-number" data-live="rr_ms">${val(positive(v.rr_ms))}</span><span class="stat-unit">ms</span></div><div class="stat-foot"><span>相邻两次心搏间隔</span></div></section>
+    <section class="stat-card"><div class="stat-head">信号质量${icon('signal')}</div><div class="stat-value"><span class="stat-number" data-live="sqi">${val(v.sqi)}</span><span class="stat-unit">/ 100</span></div><div class="stat-foot"><span data-live="quality-text">${v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极'}</span><span class="quality-track" id="quality-track" aria-hidden="true">${qs}</span></div></section>
+    <section class="stat-card"><div class="stat-head">设备连接${icon('wifi')}</div><div class="stat-value"><span class="stat-number connection-value" data-live="online">${d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'}</span><span class="stat-unit">4G</span></div><div class="stat-foot"><span data-live="link">${d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接'}</span>${badge('临时只读','neutral')}</div></section>
+  </div>
+  <section class="panel wave-panel"><div class="panel-heading wave-heading"><div><div class="panel-title"><h2>实时心电图</h2><span class="live-label" id="wave-live-label"><span class="dot"></span>实时</span></div><p class="panel-subtitle">单导联 · <span data-live="fs">${val(d.fs)}</span> Hz 采样</p></div><div class="panel-tools"><div class="segmented" aria-label="波形时间窗口"><button data-action="wave-seconds" data-value="5" class="${prefs.seconds===5?'selected':''}" aria-pressed="${prefs.seconds===5}">5 秒</button><button data-action="wave-seconds" data-value="10" class="${prefs.seconds===10?'selected':''}" aria-pressed="${prefs.seconds===10}">10 秒</button></div><button class="btn small" data-action="pause" id="pause-btn">${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}</button><button class="icon-button" data-action="expand-wave" aria-label="展开波形">${icon('expand',17)}</button></div></div>
+    <div class="wave-wrap"><canvas id="live-canvas" role="img" aria-label="实时心电波形，纵轴为采集电压，单位伏，范围 0 至 3.3 伏；横轴为秒"></canvas><span class="wave-stamp">${demo()?'DEMO SIGNAL':'READ-ONLY SIGNAL'}</span><div id="wave-overlay" class="wave-status hidden"></div></div>
+    <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'采集电压'}</b></span><span>电压 <b>0–3.3 V</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary"><span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
+  </section>
+  <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><button class="text-btn" data-action="share-tab" data-tab="history">查看历史</button></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
+    <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span id="env-level-slot">${envBadgeHtml(env)}</span></div><dl class="details-grid">
+      <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd><b data-live="posture" class="${imu?.posture==='fallen'?'detail-alert':''}">${esc(imu?.posture_label||postureNames[imu?.posture]||'未知')}</b><span class="detail-sub" data-live="tilt">${esc(tiltSub(imu))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('motion',18)}</span><div><dt>体动状态</dt><dd><b data-live="motion" class="${imu?.motion_artifact?'detail-warn':''}">${esc(motionLabel(imu))}</b></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('thermometer',18)}</span><div><dt>环境温度</dt><dd><b data-live="temp">${val(env.temp_c,1)}</b><span>°C</span><span class="detail-sub" data-live="heat-index">${esc(heatSub(env))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('drop',18)}</span><div><dt>环境湿度</dt><dd><b data-live="humi">${val(env.humi_pct,0)}</b><span>%</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('gauge',18)}</span><div><dt>大气压强</dt><dd><b data-live="press">${val(env.press_hpa,1)}</b><span>hPa</span><span class="detail-sub" data-live="press-trend">${esc(pressTrendSub(env))}</span></dd></div></div>
+      <div class="detail"><span class="detail-icon">${icon('sun',18)}</span><div><dt>光照强度</dt><dd><b data-live="lux">${val(env.lux)}</b><span>lux</span><span class="detail-sub" data-live="light-state">${esc(lightStateSub(env))}</span></dd></div></div>
+    </dl><div class="detail-footer">${icon('info',13)}<span id="detail-info">${d.online?'体位与环境信息由板载传感器实时融合':'设备离线，以上为最近一次上报'}</span></div></section></div>`;
+}
+function shareEventsTab() {
+  const rows=filteredEvents();state.eventPage=Math.min(state.eventPage,Math.max(1,Math.ceil(rows.length/prefs.pageSize)));
+  const shown=rows.slice((state.eventPage-1)*prefs.pageSize,state.eventPage*prefs.pageSize);
+  return `<div class="toolbar"><div class="toolbar-main"><div class="segmented">${[['all','全部事件'],['pending','未确认'],['acked','已确认']].map(([key,label])=>`<button data-action="event-filter" data-filter="${key}" class="${state.eventFilter===key?'selected':''}">${label}</button>`).join('')}</div><select data-action="severity" aria-label="按事件等级筛选"><option value="">全部等级</option>${Object.entries(severityNames).map(([k,v])=>`<option value="${k}" ${state.severity===k?'selected':''}>${v}</option>`).join('')}</select></div><button class="btn" data-action="reload-page">${icon('refresh',15)}刷新记录</button></div>
+  ${state.eventError?panelError(state.eventError):''}
+  <section class="panel">${state.pageLoading?'<div class="loading-bar"></div>':''}<div class="table-heading"><h2>近 24 小时事件</h2><div class="event-summary"><span>未确认<b>${state.events.filter(e=>!e.ack_at_ms).length}</b></span><span>已载入<b>${state.events.length}</b></span></div></div>${shown.length?`<div class="table-scroll"><table class="event-table"><thead><tr><th>事件</th><th>发生时间</th><th>等级</th><th>事件状态</th><th>确认状态</th><th>操作</th></tr></thead><tbody>${shown.map(e=>`<tr><td><div class="event-title"><span class="event-symbol ${esc(e.severity)}">${icon(['sos','fall'].includes(e.kind)?'alert':e.kind==='lead_off'?'link':'pulse',16)}</span><span class="table-primary">${esc(e.title||e.label||kindNames[e.kind]||e.kind)}<small class="table-secondary">${esc(sourceName(e.source))}</small></span></div></td><td class="nowrap">${fmt(e.t_start_ms,true)}</td><td>${badge(severityNames[e.severity]||'提示',e.severity)}</td><td>${badge(e.state==='on'&&!e.t_end_ms?'持续中':'已结束',e.state==='on'&&!e.t_end_ms?'warn':'neutral')}</td><td>${e.ack_at_ms?'<span class="muted">已确认</span>':'<span style="color:var(--amber)">未确认</span>'}</td><td><button class="text-btn" data-action="event-detail" data-id="${e.id}">查看详情</button></td></tr>`).join('')}</tbody></table></div>`:empty(state.pageLoading?'正在加载事件':'没有符合条件的事件',state.pageLoading?'请稍候…':'可切换筛选条件，或等待设备上报。','','checkCircle',true)}${pagination(rows.length,state.eventPage,'events')}</section><p class="list-note">临时分享仅支持查看事件与波形回放，不支持确认报警或远程控制。</p>`;
+}
+function sharePage() {
+  if(state.shareError)return shareErrorPanel();
+  if(state.loading||!state.device)return `<div class="panel">${empty('正在打开只读分享','请稍候…','','pulse')}</div>`;
+  const d=state.device,v=d.vitals||{},env=d.env||{},imu=d.imu||{},link=d.link||{},info=state.shareInfo?.share||{};
+  const tabs=[['monitor','实时监测'],['history','历史数据'],['events','事件与回放']];
+  const body=state.shareTab==='history'?renderHistory({...historyOptions(),allowExport:false}):state.shareTab==='events'?shareEventsTab():shareMonitorTab(d,v,env,imu,link);
+  return `<div class="share-header"><div class="share-header-title"><div class="share-header-meta"><span class="badge neutral">${icon('lock',12)}临时只读</span>${badge(d.online?'在线':'离线',d.online?'':'neutral')}<span class="muted">${esc(shareExpiryText(info.expires_at_ms))}</span></div><h1>${esc(d.bed_name||d.device_id)}</h1><p>${esc(d.patient_note||'未填写患者备注')}${info.label?` · ${esc(info.label)}`:''}</p></div><div class="share-header-actions">${icon('shield',15)}<span>免登录只读访问 · 不含设备密钥</span></div></div>
+  <div class="tabs share-tabs" role="tablist" aria-label="分享页面">${tabs.map(([key,label])=>`<button class="tab ${state.shareTab===key?'active':''}" role="tab" aria-selected="${state.shareTab===key}" data-action="share-tab" data-tab="${key}">${label}</button>`).join('')}</div>
+  ${body}${footer()}`;
+}
 function currentRange() { const to=Date.now();return state.historyRange || {from:to-state.historyHours*3600000,to}; }
 function pagination(total, current, kind) {
   const size=prefs.pageSize, pages=Math.max(1,Math.ceil(total/size)); current=Math.min(pages,Math.max(1,current));
@@ -259,7 +334,7 @@ function devicesPage() {
   const rows=state.devices.filter(d=>(state.deviceFilter==='all'||(state.deviceFilter==='online'?d.online:!d.online))&&`${d.bed_name} ${d.device_id} ${d.patient_note}`.toLowerCase().includes(state.deviceQuery.toLowerCase()));
   content+=`<div class="toolbar"><div class="toolbar-main"><div class="segmented">${[['all','全部设备'],['online','在线'],['offline','离线']].map(([key,label])=>`<button data-action="device-filter" data-filter="${key}" class="${state.deviceFilter===key?'selected':''}">${label}${key==='all'?` · ${state.devices.length}`:''}</button>`).join('')}</div><input type="search" id="device-search" data-action="device-search" aria-label="搜索设备" placeholder="搜索名称或设备 ID" value="${esc(state.deviceQuery)}" style="font-size:.8125rem;max-width:240px;padding:10px 12px"></div><button class="icon-button" data-action="reload" aria-label="刷新设备列表">${icon('refresh',18)}</button></div>`;
   if(state.error)content+=panelError(state.error,'reload');
-  content+=rows.length?`<div class="device-grid">${rows.map(d=>`<section class="panel device-card ${d.online?'':'offline'}"><div class="device-card-head"><span class="device-symbol">${icon('device',27)}</span>${badge(d.online?'在线':'离线',d.online?'':'neutral')}</div><h2>${esc(d.bed_name||d.device_id)}</h2><p class="device-id">${esc(d.device_id)}</p><dl class="device-info"><div><dt>设备备注</dt><dd>${esc(d.patient_note||'未填写')}</dd></div><div><dt>传输方式</dt><dd>4G 蜂窝网络</dd></div><div><dt>采样率</dt><dd>${val(d.fs)} Hz</dd></div><div><dt>我的权限</dt><dd>${esc(roleNames[d.my_role]||'查看')}</dd></div><div><dt>最近上报</dt><dd>${esc(relative(d.link?.last_frame_ms))}</dd></div></dl><div class="device-card-actions"><button class="btn ${d.online?'primary':''}" data-action="view-device" data-id="${esc(d.device_id)}">查看监测</button><button class="btn" data-action="manage-device" data-id="${esc(d.device_id)}">${icon('settings',15)}管理</button></div></section>`).join('')}</div>`:`<div class="panel">${empty('没有匹配的设备',state.devices.length?'尝试其他关键词或筛选条件。':'添加设备后，打开设备电源即可在屏幕上看到 6 位配对码。',state.devices.length?'':'<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
+  content+=rows.length?`<div class="device-grid">${rows.map(d=>`<section class="panel device-card ${d.online?'':'offline'}"><div class="device-card-head"><span class="device-symbol">${icon('device',27)}</span>${badge(d.online?'在线':'离线',d.online?'':'neutral')}</div><h2>${esc(d.bed_name||d.device_id)}</h2><p class="device-id">${esc(d.device_id)}</p><dl class="device-info"><div><dt>设备备注</dt><dd>${esc(d.patient_note||'未填写')}</dd></div><div><dt>传输方式</dt><dd>4G 蜂窝网络</dd></div><div><dt>采样率</dt><dd>${val(d.fs)} Hz</dd></div><div><dt>我的权限</dt><dd>${esc(roleNames[d.my_role]||'查看')}</dd></div><div><dt>最近上报</dt><dd>${esc(relative(d.link?.last_frame_ms))}</dd></div></dl><div class="device-card-actions"><button class="btn ${d.online?'primary':''}" data-action="view-device" data-id="${esc(d.device_id)}">查看监测</button><button class="btn" data-action="manage-device" data-id="${esc(d.device_id)}">${icon('settings',15)}管理</button>${manage(d)?`<button class="icon-button device-share-btn" data-action="share-device" data-id="${esc(d.device_id)}" aria-label="共享与分享" title="共享与分享">${icon('share',16)}</button>`:''}</div></section>`).join('')}</div>`:`<div class="panel">${empty('没有匹配的设备',state.devices.length?'尝试其他关键词或筛选条件。':'添加设备后，打开设备电源即可在屏幕上看到 6 位配对码。',state.devices.length?'':'<button class="btn primary" data-action="add-device">添加设备</button>','device')}</div>`;
   content+=`<div class="device-bottom-note">${icon('info',17)}<span>添加设备时输入屏幕上的 6 位配对码，云端会把设备 ID、接入密钥与可选华为云配置写入板子 EEPROM，设备随后自动重启上线。</span></div>`;
   return content+footer();
 }
@@ -276,9 +351,24 @@ function renderPage() {
   state.pageCleanup?.();state.pageCleanup=null;
   trendObserver?.disconnect();cancelAnimationFrame(trendRaf);
   state.chart?.destroy();state.chart=null;
+  if(state.route==='share'){
+    if(!$('#page-content'))return;
+    $('#page-content').innerHTML=sharePage();
+    document.title='临时只读分享 · 心迹 ECG';
+    const container=$('#page-content');
+    if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.chart);}
+    if(state.shareTab==='history'&&state.device)state.pageCleanup=mountHistory(container,{
+      ...historyOptions(),allowExport:false,
+      onRangeChange:(range,hours)=>{state.historyRange=range;state.historyHours=hours||state.historyHours;return loadRouteData();},
+      onRefresh:loadRouteData,showModal,
+      onModalCleanup:cleanup=>{state.modalCleanup=cleanup;}
+    });
+    mountTrends();updateLive();
+    return;
+  }
   if(!$('#page-content'))return;
   $('#page-content').innerHTML = ({monitor:monitorPage,history:historyPage,events:eventsPage,devices:devicesPage,settings:settingsPage}[state.route])();
-  $('#breadcrumb').textContent=routes[state.route].title;
+  const breadcrumb=$('#breadcrumb');if(breadcrumb)breadcrumb.textContent=routes[state.route].title;
   $$('.nav-link').forEach(a=>{const active=a.hash===`#/${state.route}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   document.title=`${routes[state.route].title} · 心迹 ECG`;
   if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.chart);}
@@ -302,7 +392,8 @@ function updateLive() {
   syncDevicePickers();syncChartStreaming();
   const pending=state.events.filter(e=>!e.ack_at_ms).length;
   const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
-  if(state.route!=='monitor'||!state.device)return;
+  const liveView=state.route==='monitor'||(state.route==='share'&&state.shareTab==='monitor');
+  if(!liveView||!state.device)return;
   syncMuteChip();
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{},imu=d.imu||{};
   const stale=!streamIsActive();
@@ -314,9 +405,9 @@ function updateLive() {
   $$('[data-live="online"]').forEach(el=>setHTML(el,d.online?'<span class="dot"></span>在线':'<span class="dot offline"></span>离线'));
   $$('#quality-track i').forEach((el,i)=>el.classList.toggle('filled',i<Math.round((v.sqi||0)/10)));
   const label=$('#wave-live-label');if(label){setHTML(label,state.paused?`${icon('pause',12)}已暂停`:stale?`<span class="dot offline"></span>${d.online?'等待数据':'离线'}`:'<span class="dot"></span>实时');}
-  const overlay=$('#wave-overlay');if(overlay){const text=!d.online?(state.blocks.length?'设备离线 · 保留最近一次波形':'设备离线 · 暂无波形数据'):state.connection==='unauthorized'?'登录已过期，请重新登录':state.connection==='forbidden'?'设备访问权限已变更':!demo()&&state.connection!=='connected'?'实时连接中断，正在重连…':!state.signalAt?'等待首个心电采样包':Date.now()-state.signalAt>6000?'暂未收到新采样 · 显示最近波形':state.paused?'波形已暂停 · 后台仍在接收':'';setText(overlay,text);overlay.classList.toggle('hidden',!text);const expanded=$('#expanded-status');if(expanded){setText(expanded,text);expanded.classList.toggle('hidden',!text);}}
+  const overlay=$('#wave-overlay');if(overlay){const shareFailure=state.route==='share'?(state.shareErrorCode===404?'分享链接不存在，或对应设备已移除':state.shareErrorCode===410?'分享链接已过期或已被吊销':state.shareError):'';const text=shareFailure||(!d.online?(state.blocks.length?'设备离线 · 保留最近一次波形':'设备离线 · 暂无波形数据'):state.connection==='unauthorized'?'登录已过期，请重新登录':state.connection==='forbidden'?'设备访问权限已变更':!demo()&&state.connection!=='connected'?'实时连接中断，正在重连…':!state.signalAt?'等待首个心电采样包':Date.now()-state.signalAt>6000?'暂未收到新采样 · 显示最近波形':state.paused?'波形已暂停 · 后台仍在接收':'');setText(overlay,text);overlay.classList.toggle('hidden',!text);const expanded=$('#expanded-status');if(expanded){setText(expanded,text);expanded.classList.toggle('hidden',!text);}}
   const detail=$('#detail-info');setText(detail,d.online?'体位与环境信息由板载传感器实时融合':'设备离线，以上为最近一次上报');
-  const notice=$('#stream-notice');if(notice){let text='',type='',eventLink=false;if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';eventLink=true;}else if(imu.posture==='fallen'){text='端侧检测到疑似跌倒，请立即确认患者状态。';type='error';eventLink=true;}else if(imu.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon(type==='error'?'alert':'info',17)}<span>${esc(text)}</span></div>${eventLink?'<a href="#/events">查看事件</a>':''}</div>`:'');}
+  const notice=$('#stream-notice');if(notice){let text='',type='',eventLink=false;if(state.error){text=state.error;type='error';}else if(!d.online)text='设备当前离线。指标保留最后一次上报值，重新连接后自动更新。';else if(d.sos_active){text='设备发出了 SOS 紧急呼叫，请查看事件并及时响应。';type='error';eventLink=true;}else if(imu.posture==='fallen'){text='端侧检测到疑似跌倒，请立即确认患者状态。';type='error';eventLink=true;}else if(imu.motion_artifact)text='检测到较强体动，当前心电信号可能受到影响。';else if(d.sdram?.syncing)text=`正在补传离线数据 · ${val(d.sdram.sync_pct)}%`;setHTML(notice,text?`<div class="alert-banner ${type}"><div class="alert-copy">${icon(type==='error'?'alert':'info',17)}<span>${esc(text)}</span></div>${eventLink?(state.route==='share'?'<button type="button" data-action="share-tab" data-tab="events">查看事件</button>':'<a href="#/events">查看事件</a>'):''}</div>`:'');}
 }
 function setDeviceSnapshot(d, {revision}={}) {
   // A delayed REST read must not roll back a newer WebSocket snapshot/boot.
@@ -438,6 +529,19 @@ async function loadDevices({keep=true}={}) {
 }
 async function loadRouteData() {
   const route=state.route,epoch=++state.routeEpoch,deviceEpoch=state.deviceEpoch;
+  if(route==='share'){
+    if(!state.shareToken||state.shareError||state.shareTab==='monitor')return;
+    state.pageLoading=true;
+    if(state.shareTab==='history'){state.historyError='';state.historyLoadedRange=currentRange();state.history=[];}
+    else state.eventError='';
+    renderPage();
+    try{
+      if(state.shareTab==='history'){const rows=await state.client.getPublicShareVitals(state.shareToken,{...state.historyLoadedRange,limit:100000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.history=rows;}
+      else{const eventsRev=state.eventsRevision;const events=await state.client.getPublicShareEvents(state.shareToken,{limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)applyEventRows(events,eventsRev);}
+    }catch(e){if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){if(state.shareTab==='history')state.historyError=errorText(e);else state.eventError=errorText(e);}}
+    finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch&&state.route==='share'){state.pageLoading=false;renderPage();}}
+    return;
+  }
   if(route==='events'&&state.eventsTab==='channels'){
     if(state.authenticated){
       const pending=notifications.loadChannels();renderPage();
@@ -460,8 +564,94 @@ async function loadRouteData() {
   finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){state.pageLoading=false;if(state.route===route)renderPage();}}
 }
 function routeTo() {
-  const name=location.hash.replace(/^#\/?/,'').split('?')[0];state.route=routes[name]?name:'monitor';
+  const parsed=parseRoute(location.hash);
+  if(parsed.route==='share'){
+    enterShareMode(parsed.shareToken,parsed.shareTab).catch(e=>{state.loading=false;state.shareError=errorText(e);state.shareErrorCode=0;renderPage();});
+    return;
+  }
+  if(state.route==='share'){exitShareMode(parsed.route);return;}
+  state.route=parsed.route;
   ++state.routeEpoch;state.pageLoading=false;closeMobileMenu();closeModal();renderPage();loadRouteData();window.scrollTo({top:0});
+}
+async function enterShareMode(token,tab='monitor',{force=false}={}) {
+  const same=state.route==='share'&&state.shareToken===token;
+  if(same&&!force){state.shareTab=tab;renderPage();await loadRouteData();return;}
+  closeModal();closeMobileMenu();
+  ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;
+  state.unsubscribe?.();state.unsubscribe=null;
+  state.client?.close();
+  state.chart?.destroy();state.chart=null;state.modalChart?.destroy();state.modalChart=null;
+  state.route='share';state.shareToken=token;state.shareTab=tab;state.shareInfo=null;state.shareError='';state.shareErrorCode=0;state.shareClient=null;
+  state.device=null;state.devices=[];state.events=[];state.recent=[];state.history=[];state.historyRange=null;state.historyLoadedRange=null;state.blocks=[];state.signalAt=0;state.paused=false;state.connection='connecting';state.error='';state.eventError='';state.historyError='';state.loading=true;state.pageLoading=false;state.eventPage=1;state.authenticated=true;state.deviceRevision=0;state.eventsRevision=0;
+  const client=token.startsWith('shr_demo_')?new DemoClient():new ApiClient();
+  state.shareClient=client;state.client=client;
+  renderShareShell();renderPage();
+  await loadShareData();
+  window.scrollTo({top:0});
+}
+async function loadShareData() {
+  const token=state.shareToken,generation=clientGeneration,client=state.client;
+  state.loading=true;state.shareError='';state.shareErrorCode=0;state.error='';state.eventError='';state.historyError='';
+  renderPage();
+  try{
+    const initial=await client.getPublicShare(token);
+    if(generation!==clientGeneration||state.route!=='share'||state.shareToken!==token)return;
+    state.shareInfo=initial;
+    state.device=initial.device||null;
+    state.devices=state.device?[{...state.device}]:[];
+    state.events=normalizeEvents(initial.active_events||[]);
+    state.loading=false;state.deviceRevision=0;
+    state.connection='connecting';
+    renderShareShell();renderPage();
+    const epoch=++state.deviceEpoch;
+    state.unsubscribe?.();
+    state.unsubscribe=client.subscribeShare(token,{
+      onMessage:message=>onMessage(message,epoch),
+      onState:(value,message)=>{
+        if(generation!==clientGeneration||state.route!=='share'||state.shareToken!==token)return;
+        if(value==='not_found'||value==='expired'){
+          state.shareErrorCode=value==='not_found'?404:410;
+          state.shareError=message||(value==='not_found'?'分享链接不存在，或对应设备已移除。':'分享链接已过期或已被吊销。');
+          state.connection=value;state.signalAt=0;renderPage();return;
+        }
+        state.connection=value;
+        if(value!=='connected')state.signalAt=0;
+        updateLive();
+      }
+    });
+  }catch(error){
+    if(generation!==clientGeneration||state.route!=='share')return;
+    state.loading=false;
+    state.shareErrorCode=error?.status===410?410:error?.status===404?404:0;
+    state.shareError=state.shareErrorCode===410?'该临时分享链接已过期或已被吊销，请联系分享人重新生成。':state.shareErrorCode===404?'分享链接不存在，或对应设备已移除。':errorText(error);
+    renderPage();
+    return;
+  }
+  const results=await Promise.allSettled([
+    client.getPublicShareVitals(token,{from:Date.now()-3600000,to:Date.now(),limit:3600}),
+    client.getPublicShareEvents(token,{limit:1000})
+  ]);
+  if(generation!==clientGeneration||state.route!=='share'||state.shareToken!==token)return;
+  if(results[0].status==='fulfilled')state.recent=results[0].value;
+  if(results[1].status==='fulfilled')applyEventRows(results[1].value,state.eventsRevision);
+  state.loading=false;renderPage();
+  if(state.shareTab!=='monitor')await loadRouteData();
+}
+async function exitShareMode(route='monitor') {
+  closeModal();closeMobileMenu();
+  ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;
+  state.unsubscribe?.();state.unsubscribe=null;
+  state.shareClient?.close();state.shareClient=null;
+  state.client?.close();state.client=null;
+  state.chart?.destroy();state.chart=null;state.modalChart?.destroy();state.modalChart=null;
+  state.route=route;state.shareToken='';state.shareTab='monitor';state.shareInfo=null;state.shareError='';state.shareErrorCode=0;
+  state.device=null;state.devices=[];state.events=[];state.recent=[];state.history=[];state.historyRange=null;state.historyLoadedRange=null;state.blocks=[];state.signalAt=0;state.paused=false;state.loading=true;state.error='';state.eventError='';state.historyError='';state.pageLoading=false;state.eventPage=1;state.deviceRevision=0;state.eventsRevision=0;state.connection='connecting';
+  let session=storage.read('xinji.session',true);
+  if(session?.baseUrl){storage.remove('xinji.session',true);session=null;}
+  if(session?.token){const client=new ApiClient({token:session.token});client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};state.client=client;state.user=session.user;state.authenticated=true;}
+  else{state.client=new DemoClient();state.user=state.client.user;state.authenticated=true;}
+  renderShell();renderPage();
+  await loadDevices({keep:false});
 }
 function closeMobileMenu() { $('#sidebar')?.classList.remove('open');$('#sidebar-overlay')?.classList.remove('open');$('[data-action="menu"]')?.setAttribute('aria-expanded','false'); }
 function showModal(title, content, wide='', setup) {
@@ -498,11 +688,15 @@ function sosResendBlock(event, active) {
 async function openEvent(id) {
   const event=state.events.find(e=>e.id===Number(id));if(!event)return;
   const active=event.state==='on'&&!event.t_end_ms;
-  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${sourceName(event.source)}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div id="event-sensor-meta">${eventSensorMetaHtml(event,event.meta)}</div><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div><div id="event-acc-replay"></div></div>${event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>${sosResendBlock(event,active)}`:`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`}`,'wide',()=>{
+  const readOnly=state.route==='share';
+  const readOnlyNote=readOnly?`<div class="form-info mt-20" id="share-readonly-note">${icon('lock',15)}临时分享链接仅支持只读查看与波形回放。</div>`:'';
+  const ackSection=event.ack_at_ms?`<div class="note-box"><strong>${esc(event.ack_by||'操作者')} · ${fmt(event.ack_at_ms,true)} 已确认</strong>${esc(event.ack_note||'未填写备注')}</div>${readOnly?'':sosResendBlock(event,active)}`:readOnly?'':`<form class="form mt-20" id="ack-form"><div class="field"><label for="ack-note">确认备注 <span class="muted" style="font-weight:400">（选填）</span></label><textarea id="ack-note" name="note" maxlength="512" placeholder="记录处理情况，方便之后回看" ${manage()?'':'disabled'}></textarea></div>${errorSlot}<div class="form-actions"><span class="muted" style="font-size:.75rem;margin-right:auto">${manage()?'确认不会改变事件的发生状态。':'当前设备仅有查看权限。'}</span><button type="submit" class="btn primary" ${manage()?'':'disabled'}>${icon('check',15)}确认事件</button></div></form>`;
+  showModal('事件详情',`<div class="inline">${badge(severityNames[event.severity]||'提示',event.severity)}${badge(active?'持续中':'已结束',active?'warn':'neutral')}<span class="spacer"></span><small class="muted">${esc(state.device?.bed_name)}</small></div><h3 style="font-size:1.25rem;font-weight:550;margin-top:18px">${esc(event.title||event.label||kindNames[event.kind])}</h3><dl class="modal-meta"><div><dt>发生时间</dt><dd>${fmt(event.t_start_ms,true)}</dd></div><div><dt>触发心率</dt><dd>${val(event.hr_trigger)} bpm</dd></div><div><dt>持续时长</dt><dd>${val(event.duration_s,1)} 秒</dd></div><div><dt>事件来源</dt><dd>${sourceName(event.source)}</dd></div><div><dt>确认状态</dt><dd>${event.ack_at_ms?'已确认':'待确认'}</dd></div><div><dt>结束时间</dt><dd>${event.t_end_ms?fmt(event.t_end_ms):'尚未结束'}</dd></div></dl><div id="event-sensor-meta">${eventSensorMetaHtml(event,event.meta)}</div><div style="border-top:1px solid var(--line);padding-top:20px"><h3 style="font-size:.9375rem;font-weight:550">事件波形片段</h3><div id="event-replay">${empty('正在载入波形','请稍候…','','pulse',true)}</div><div id="event-acc-replay"></div></div>${ackSection}${readOnlyNote}`,'wide',()=>{
+    if(readOnly)return;
     bindForm('#ack-form',async data=>{const formElement=$('#ack-form');const result=await state.client.ackEvent(event.id,{note:data.note.trim()});if(!formElement?.isConnected)return;mergeEvent(result.event);closeModal();renderPage();toast(result.cmd?.status==='pending'?'事件已确认，SOS 安抚指令等待设备应答。':'事件已确认。');});
   });
   const target=$('#event-replay'), accTarget=$('#event-acc-replay'), metaTarget=$('#event-sensor-meta');
-  try{const replay=await state.client.getReplay(event.id);if(!target.isConnected)return;
+  try{const replay=readOnly?await state.client.getPublicShareReplay(state.shareToken,event.id):await state.client.getReplay(event.id);if(!target.isConnected)return;
     if(metaTarget&&replay.meta&&Object.keys(replay.meta).length){setHTML(metaTarget,eventSensorMetaHtml(event,{...(event.meta||{}),...replay.meta}));}
     if(accTarget&&replay.acc_mag_g?.length){
       const accFs=Number(replay.acc_fs)>0?Number(replay.acc_fs):8;
@@ -588,15 +782,18 @@ function openAddDevice() {
 function configFields(config) {
   return `<div class="form-grid"><div class="field"><label for="thr-low">心率下限 <span class="muted">bpm</span></label><input type="number" name="thr_low" id="thr-low" min="20" max="220" value="${val(config.thr_low)}" required></div><div class="field"><label for="thr-high">心率上限 <span class="muted">bpm</span></label><input type="number" name="thr_high" id="thr-high" min="30" max="250" value="${val(config.thr_high)}" required></div><div class="field"><label for="cfg-fs">采样率 <span class="muted">Hz</span></label><input type="number" name="fs" id="cfg-fs" min="100" max="1000" value="${val(config.fs)}" required></div><div class="field"><label for="fall-sens">跌倒检测灵敏度</label><select name="fall_sens" id="fall-sens">${[['low','低'],['medium','中'],['high','高']].map(([k,v])=>`<option value="${k}" ${k===config.fall_sens?'selected':''}>${v}</option>`).join('')}</select></div></div><label class="switch"><input type="checkbox" name="notch_50hz" ${config.notch_50hz?'checked':''}><span class="switch-track"></span>50 Hz 工频陷波</label><details><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">环境阈值</summary><div class="form-grid mt-20"><div class="field"><label for="temp-low">温度下限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_low" id="temp-low" value="${val(config.temp_low,1)}" required></div><div class="field"><label for="temp-high">温度上限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_high" id="temp-high" value="${val(config.temp_high,1)}" required></div><div class="field"><label for="humi-high">湿度上限 %</label><input type="number" step=".1" min="0" max="100" name="humi_high" id="humi-high" value="${val(config.humi_high,1)}" required></div></div></details>`;
 }
-async function openDeviceManager(id, tab='basic') {
+async function openDeviceManager(id, tab='basic', shareToken='') {
   const device=state.devices.find(d=>d.device_id===id);if(!device)return;state.managedId=id;state.managedTab=tab;
   const editable=manage(device),isOwner=owner(device);
   if(tab==='pairing'&&!isOwner)tab='basic';
+  if(tab==='sharing'&&!editable)tab='basic';
+  if(tab==='sharing'){if(state.managedShareId!==id)state.managedShareToken='';state.managedShareId=id;if(shareToken)state.managedShareToken=shareToken;}
   const tabItems=[['basic','基本信息'],['config','采集配置'],['commands','远程控制']];
+  if(editable)tabItems.push(['sharing','共享与分享']);
   if(isOwner)tabItems.push(['pairing','配对与云端']);
   const tabs=`<div class="tabs">${tabItems.map(([k,v])=>`<button class="tab ${tab===k?'active':''}" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="${k}">${v}</button>`).join('')}</div>`;
   let body='';
-  if(tab==='basic')body=`<form id="device-edit-form" class="form"><div class="inline">${badge(device.online?'在线':'离线',device.online?'':'neutral')}${badge(roleNames[device.my_role]||'查看','neutral')}<span class="muted" style="font-size:.8125rem">${esc(id)}</span></div><div class="field"><label for="edit-bed">设备名称</label><input id="edit-bed" name="bed_name" maxlength="128" value="${esc(device.bed_name)}" required ${editable?'':'disabled'}></div><div class="field"><label for="edit-note">设备备注</label><textarea id="edit-note" name="patient_note" maxlength="512" ${editable?'':'disabled'}>${esc(device.patient_note)}</textarea></div><div class="form-info">固件版本：${esc(device.fw||'尚未上报')}<br>设备拥有者：${esc(device.owner_username||'—')}<br>华为云 IoTDA：${device.iotda_configured?'已配置':'未启用'}</div>${errorSlot}<div class="form-actions"><button type="submit" class="btn primary" ${editable?'':'disabled'}>保存信息</button></div></form>${isOwner?`<div class="setting-row mt-20"><div><h3>删除设备</h3><p>断开连接并移除设备归属、成员与分享链接。</p></div><button class="btn small danger" data-action="delete-device" data-id="${esc(id)}">删除设备</button></div>`:''}`;
+  if(tab==='basic')body=`<form id="device-edit-form" class="form"><div class="inline">${badge(device.online?'在线':'离线',device.online?'':'neutral')}${badge(roleNames[device.my_role]||'查看','neutral')}<span class="muted" style="font-size:.8125rem">${esc(id)}</span></div><div class="field"><label for="edit-bed">设备名称</label><input id="edit-bed" name="bed_name" maxlength="128" value="${esc(device.bed_name)}" required ${editable?'':'disabled'}></div><div class="field"><label for="edit-note">设备备注</label><textarea id="edit-note" name="patient_note" maxlength="512" ${editable?'':'disabled'}>${esc(device.patient_note)}</textarea></div><div class="form-info">固件版本：${esc(device.fw||'尚未上报')}<br>设备拥有者：${esc(device.owner_username||'—')}<br>华为云 IoTDA：${device.iotda_configured?'已配置':'未启用'}</div>${errorSlot}<div class="form-actions"><button type="submit" class="btn primary" ${editable?'':'disabled'}>保存信息</button></div></form>${isOwner?`<div class="setting-row mt-20"><div><h3>删除设备</h3><p>断开连接并移除设备归属、成员与分享链接。</p></div><button class="btn small danger" data-action="delete-device" data-id="${esc(id)}">删除设备</button></div>`:''}${!isOwner&&state.user?.id!=null?`<div class="setting-row mt-20"><div><h3>退出共享设备</h3><p>退出后，该设备将从你的设备列表中移除，你将无法继续查看其监测数据。</p></div><button class="btn small danger" data-action="leave-device" data-id="${esc(id)}">退出共享</button></div>`:''}`;
   else body=`<div id="device-manager-body">${empty('正在读取设备信息','请稍候…','','settings',true)}</div>`;
   showModal(device.bed_name||id,tabs+body,'wide',()=>{
     if(tab==='basic')bindForm('#device-edit-form',async data=>{const formElement=$('#device-edit-form');await state.client.updateDevice(id,{bed_name:data.bed_name.trim(),patient_note:data.patient_note.trim()});if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('设备信息已保存。');});
@@ -605,6 +802,18 @@ async function openDeviceManager(id, tab='basic') {
   const target=$('#device-manager-body');
   if(id!==state.device?.device_id){state.modalCleanup=state.client.subscribe(id,{onMessage:message=>{if(!target.isConnected)return;if(message.type==='cmd_update'&&message.cmd)updateCommandStatus(message.cmd);if(message.type==='telemetry')updateManagedMuteStatus(message.device);if(message.type==='config_shadow'){state.managedConfig=message.config_shadow;updateConfigSync();}}});}
   try{
+    if(tab==='sharing'){
+      const [members,shares]=await Promise.all([state.client.getMembers(id),state.client.getShares(id)]);
+      if(!target.isConnected)return;
+      const socketCleanup=state.modalCleanup;
+      target.innerHTML=renderSharingTab({device,members,shares,currentUserId:state.user?.id??null,isOwner,isDemo:demo(),lastCreatedToken:state.managedShareToken,now:Date.now()});
+      const sharingCleanup=mountSharingTab(target,{
+        device,client:state.client,isOwner,isDemo:demo(),currentUserId:state.user?.id??null,toast,confirmAction,
+        onRefresh:async createdToken=>{state.managedShareToken=createdToken||'';await openDeviceManager(id,'sharing');}
+      });
+      state.modalCleanup=()=>{sharingCleanup?.();socketCleanup?.();};
+      return;
+    }
     if(tab==='config'){
       const shadow=await state.client.getConfig(id);if(!target.isConnected)return;state.managedConfig=shadow;
       target.innerHTML=`<div class="inline mb-20"><span id="config-sync">${syncBadge(shadow.sync_state)}</span><span class="muted" style="font-size:.8125rem">${device.online?'设备在线，保存后下发配置。':'设备离线，配置将在重连后同步。'}</span></div><form id="config-form" class="form">${configFields(shadow.desired||{})}${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">关闭</button><button type="submit" class="btn primary" ${editable?'':'disabled'}>保存并同步</button></div></form>`;
@@ -762,6 +971,10 @@ async function handleAction(event) {
     else if(action==='manage-device')await openDeviceManager(target.dataset.id);
     else if(action==='device-manager-tab')await openDeviceManager(target.dataset.id,target.dataset.tab);
     else if(action==='delete-device'){const id=target.dataset.id;confirmAction('删除设备',`删除 ${id} 后，将断开设备连接并移除设备归属、成员及分享链接。确定继续？`,'删除设备',async()=>{const formElement=$('#confirm-form');await state.client.deleteDevice(id);if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('设备已删除。');});}
+    else if(action==='leave-device'){const id=target.dataset.id,userId=state.user?.id;if(userId==null)return;confirmAction('退出共享设备','退出后，该设备将从你的设备列表中移除，你将无法继续查看其监测数据。','退出共享',async()=>{const formElement=$('#confirm-form');await state.client.removeMember(id,userId);if(!formElement?.isConnected)return;closeModal();await loadDevices();toast('已退出该设备共享。');});}
+    else if(action==='share-device')await openDeviceManager(target.dataset.id,'sharing');
+    else if(action==='share-tab'){if(state.route!=='share'||!state.shareToken)return;const tab=['monitor','history','events'].includes(target.dataset.tab)?target.dataset.tab:'monitor';state.shareTab=tab;state.eventPage=1;history.replaceState(null,'',`#/share/${encodeURIComponent(state.shareToken)}/${tab}`);renderPage();await loadRouteData();}
+    else if(action==='share-reload')await enterShareMode(state.shareToken,state.shareTab,{force:true});
     else if(action==='send-command')await sendCommand(target);
     else if(action==='unmute-device')await unmuteDevice(target);
     else if(action==='settings-tab'){state.settingsTab=target.dataset.tab;renderPage();}
@@ -787,6 +1000,17 @@ window.addEventListener('beforeunload',()=>{notifications.destroy();state.pageCl
 let refreshCount=0, refreshing=false;
 async function refreshBackground() {
   updateLive();refreshCount++;
+  if(state.route==='share'){
+    if(refreshing||state.loading||!state.shareToken||state.shareError)return;
+    if(state.shareTab==='monitor'&&refreshCount%60===0){
+      refreshing=true;
+      const generation=clientGeneration,epoch=state.deviceEpoch;
+      try{const rows=await state.client.getPublicShareVitals(state.shareToken,{from:Date.now()-3600000,to:Date.now(),limit:3600});if(generation!==clientGeneration||epoch!==state.deviceEpoch||state.route!=='share')return;state.recent=rows;if($('#monitor-trend')){trendObserver?.disconnect();mountTrends();}}
+      catch{}
+      finally{refreshing=false;}
+    }
+    return;
+  }
   if(refreshCount%15||refreshing||state.loading||!state.authenticated||!state.client)return;
   refreshing=true;const generation=clientGeneration,epoch=state.deviceEpoch,revision=state.deviceRevision;
   try{const devices=await state.client.getDevices();if(generation!==clientGeneration||epoch!==state.deviceEpoch)return;
@@ -802,7 +1026,10 @@ async function refreshBackground() {
   }catch{}finally{refreshing=false;}
 }
 async function init() {
-  const route=location.hash.replace(/^#\/?/,'').split('?')[0];state.route=routes[route]?route:'monitor';
+  const parsed=parseRoute(location.hash);
+  refreshTimer=setInterval(refreshBackground,1000);
+  if(parsed.route==='share'){await enterShareMode(parsed.shareToken,parsed.shareTab);return;}
+  state.route=parsed.route;
   let session=storage.read('xinji.session',true);
   // Older builds allowed another service origin. Never send its saved token to this origin.
   if(session?.baseUrl){storage.remove('xinji.session',true);session=null;}
@@ -810,7 +1037,7 @@ async function init() {
   if(session?.token){const client=new ApiClient({token:session.token});client.onUnauthorized=()=>{if(state.client===client)handleUnauthorized();};state.client=client;state.user=session.user;}
   else state.client=new DemoClient();
   state.user=state.user||state.client.user;renderShell();renderPage();
-  const initialClient=state.client;refreshTimer=setInterval(refreshBackground,1000);
+  const initialClient=state.client;
   if(session?.token){try{const me=await initialClient.me();if(initialClient!==state.client)return;state.user=me.user;}catch(e){if(initialClient!==state.client||e.code==='CANCELLED')return;if(state.authenticated){state.error=errorText(e);state.loading=false;renderPage();}return;}}
   if(initialClient===state.client)await loadDevices();
 }

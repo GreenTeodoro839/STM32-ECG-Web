@@ -4,6 +4,17 @@ import { ApiError } from './api.js';
 const STORAGE_KEY = 'xinji.ecg.demo.v2';
 const clone = value => JSON.parse(JSON.stringify(value));
 const now = () => Date.now();
+const MEMBER_ROLES = ['viewer', 'manager'];
+const SHARE_TTL_HOURS = [1, 24, 168, 720];
+function randomHex(bytes = 12) {
+  const crypto = globalThis.crypto;
+  if (crypto?.getRandomValues) {
+    const data = new Uint8Array(bytes);
+    crypto.getRandomValues(data);
+    return [...data].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+  return Array.from({ length: bytes * 2 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+}
 const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80 };
 const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
 const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压变化', offline: '设备离线', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
@@ -329,6 +340,22 @@ export class DemoClient {
     this._data = persisted?.version === 2 && Array.isArray(persisted.devices) && Array.isArray(persisted.events) && persisted.rules ? persisted : seedData();
     if (!this._data.notification_accounts || typeof this._data.notification_accounts !== 'object') this._data.notification_accounts = {};
     this._data.notification_schema = 2;
+    const existingMembers = this._data.members && typeof this._data.members === 'object' ? this._data.members : null;
+    this._data.members = existingMembers || {};
+    const deviceIds = new Set(this._data.devices.map(device => device.device_id));
+    for (const deviceId of Object.keys(this._data.members)) if (!deviceIds.has(deviceId)) delete this._data.members[deviceId];
+    for (const device of this._data.devices) {
+      const list = Array.isArray(this._data.members[device.device_id]) ? this._data.members[device.device_id] : (this._data.members[device.device_id] = []);
+      if (!list.some(member => member.role === 'owner' || Number(member.user_id) === 0)) {
+        list.unshift({ user_id: 0, username: 'demo', display_name: '演示访客', role: 'owner', created_at_ms: this._data.created_at_ms });
+      }
+    }
+    if (!existingMembers && this._data.members['ecg-01'] && !this._data.members['ecg-01'].some(member => Number(member.user_id) === 101)) {
+      this._data.members['ecg-01'].push({ user_id: 101, username: 'family_li', display_name: '家人示例', role: 'viewer', created_at_ms: this._data.created_at_ms });
+    }
+    if (!this._data.shares || typeof this._data.shares !== 'object') this._data.shares = {};
+    for (const deviceId of Object.keys(this._data.shares)) if (!deviceIds.has(deviceId)) delete this._data.shares[deviceId];
+    for (const device of this._data.devices) if (!Array.isArray(this._data.shares[device.device_id])) this._data.shares[device.device_id] = [];
     this._sequence = Math.max(now(), ...Object.values(this._data.rules).flat().map(rule => Number(rule.id) || 0));
     for (const device of this._data.devices) {
       if (device.iotda_host === undefined) device.iotda_host = '';
@@ -407,6 +434,139 @@ export class DemoClient {
   async changePassword() { return { ok: true }; }
   async getDevices() { return this._data.devices.map(device => this._snapshot(device.device_id)); }
   async getDevice(id) { return { ...this._snapshot(id), active_events: clone(this._data.events.filter(event => event.device_id === id && event.state === 'on')) }; }
+
+  _members(id) { return this._data.members[id] || (this._data.members[id] = []); }
+  _findMember(id, userId) { return this._members(id).find(member => Number(member.user_id) === Number(userId)) || null; }
+  _nextUserId() { return Math.max(100, ...Object.values(this._data.members).flat().map(member => Number(member.user_id) || 0)) + 1; }
+  _nextShareId() { return Math.max(0, ...Object.values(this._data.shares).flat().map(share => Number(share.id) || 0)) + 1; }
+  async getMembers(id) { this._requireRole(id); return clone(this._members(id)); }
+  async addMember(id, { username, role } = {}) {
+    this._requireRole(id, true);
+    const name = String(username || '').trim();
+    if (!/^[A-Za-z0-9_]{3,32}$/.test(name)) throw new ApiError('用户名需为 3–32 位字母、数字或下划线。', 422);
+    if (!MEMBER_ROLES.includes(role)) throw new ApiError('成员角色只能是只读查看或协作管理。', 422);
+    const members = this._members(id);
+    if (members.some(member => member.username === name)) throw new ApiError('该账号已是设备成员。', 409);
+    const member = { user_id: this._nextUserId(), username: name, display_name: name, role, created_at_ms: now() };
+    members.push(member);
+    this._persist();
+    return clone(member);
+  }
+  async updateMember(id, userId, { role } = {}) {
+    this._requireRole(id, true);
+    const member = this._findMember(id, userId);
+    if (!member) throw new ApiError('成员不存在。', 404);
+    if (member.role === 'owner' || Number(member.user_id) === 0) throw new ApiError('不可修改拥有者角色。', 403);
+    if (!MEMBER_ROLES.includes(role)) throw new ApiError('成员角色只能是只读查看或协作管理。', 422);
+    member.role = role;
+    this._persist();
+    return clone(member);
+  }
+  async removeMember(id, userId) {
+    const device = this._device(id);
+    const member = this._findMember(id, userId);
+    if (!member) throw new ApiError('成员不存在。', 404);
+    if (member.role === 'owner' || Number(member.user_id) === 0) throw new ApiError('不可移除设备拥有者。', 403);
+    const isOwner = device.my_role === 'owner';
+    if (!isOwner && Number(userId) !== Number(this.user.id)) throw new ApiError('只有拥有者可以移除其他成员。', 403);
+    const members = this._members(id);
+    members.splice(members.indexOf(member), 1);
+    if (!isOwner && Number(userId) === Number(this.user.id)) {
+      this._data.devices = this._data.devices.filter(item => item.device_id !== id);
+      this._data.events = this._data.events.filter(event => event.device_id !== id);
+      delete this._data.rules[id];
+      delete this._data.members[id];
+      delete this._data.shares[id];
+    }
+    this._persist();
+    return { ok: true };
+  }
+  async getShares(id) {
+    this._requireRole(id);
+    return clone([...(this._data.shares[id] || [])].sort((a, b) => Number(b.id) - Number(a.id)));
+  }
+  async createShare(id, { label = '', ttl_hours = null } = {}) {
+    this._requireRole(id);
+    const ttl = ttl_hours === null || ttl_hours === undefined || ttl_hours === '' ? null : Number(ttl_hours);
+    if (ttl !== null && !SHARE_TTL_HOURS.includes(ttl)) throw new ApiError('有效期只能选择 1 小时、24 小时、7 天、30 天或永久。', 422);
+    const created = now();
+    const share = {
+      id: this._nextShareId(), device_id: id, token: `shr_demo_${randomHex(16)}`,
+      label: String(label || '').trim().slice(0, 128), created_by: this.user?.username || 'demo',
+      created_at_ms: created, expires_at_ms: ttl === null ? null : created + ttl * 3600 * 1000,
+      revoked: false, view_count: 0, last_viewed_at_ms: null,
+    };
+    (this._data.shares[id] || (this._data.shares[id] = [])).unshift(share);
+    this._persist();
+    return clone(share);
+  }
+  async revokeShare(id, shareId) {
+    this._requireRole(id);
+    const share = (this._data.shares[id] || []).find(item => Number(item.id) === Number(shareId));
+    if (!share) throw new ApiError('分享链接不存在。', 404);
+    share.revoked = true;
+    this._persist();
+    return { ok: true };
+  }
+  _resolveDemoShare(token) {
+    const share = Object.values(this._data.shares || {}).flat().find(item => item.token === String(token));
+    if (!share) throw new ApiError('分享链接不存在。', 404);
+    if (share.revoked || (share.expires_at_ms != null && Number(share.expires_at_ms) <= now())) throw new ApiError('分享链接已失效。', 410);
+    if (!this._data.devices.some(device => device.device_id === share.device_id)) throw new ApiError('设备不存在。', 404);
+    return share;
+  }
+  _shareSnapshot(deviceId) {
+    const device = this._snapshot(deviceId);
+    delete device.config_shadow;
+    delete device.device_token;
+    device.my_role = 'share';
+    return device;
+  }
+  _touchShare(share) {
+    share.view_count = Number(share.view_count || 0) + 1;
+    share.last_viewed_at_ms = now();
+    this._persist();
+  }
+  async getPublicShare(token) {
+    const share = this._resolveDemoShare(token);
+    this._touchShare(share);
+    return {
+      share: { label: share.label || '', expires_at_ms: share.expires_at_ms ?? null, device_id: share.device_id },
+      device: this._shareSnapshot(share.device_id),
+      active_events: clone(this._data.events.filter(event => event.device_id === share.device_id && event.state === 'on')),
+    };
+  }
+  async getPublicShareVitals(token, query = {}) { const share = this._resolveDemoShare(token); return this.getVitals(share.device_id, query); }
+  async getPublicShareEvents(token, query = {}) { const share = this._resolveDemoShare(token); return this.getEvents(share.device_id, query); }
+  async getPublicShareReplay(token, eventId) {
+    const share = this._resolveDemoShare(token);
+    const event = this._data.events.find(item => item.id === Number(eventId) && item.device_id === share.device_id);
+    if (!event) throw new ApiError('事件不存在。', 404);
+    return this.getReplay(event.id);
+  }
+  subscribeShare(token, { onMessage = () => {}, onState = () => {} } = {}) {
+    let share;
+    try { share = this._resolveDemoShare(token); }
+    catch (error) {
+      onState(error.status === 410 ? 'expired' : 'not_found', error.status === 410 ? '分享链接已过期或已被吊销。' : '分享链接不存在，或对应设备已移除。');
+      return () => {};
+    }
+    this._touchShare(share);
+    const allowed = ['snapshot', 'ecg', 'telemetry', 'event', 'backfill_progress'];
+    return this.subscribe(share.device_id, {
+      onState,
+      onMessage: message => {
+        if (!allowed.includes(message.type)) return;
+        if ((message.type === 'snapshot' || message.type === 'telemetry') && message.device) {
+          onMessage({ ...message, device: this._shareSnapshot(share.device_id) });
+        } else if (message.type === 'event') {
+          if (message.event?.device_id === share.device_id) onMessage(message);
+        } else if (!message.device_id || message.device_id === share.device_id) {
+          onMessage(message);
+        }
+      },
+    });
+  }
 
   async getVitals(id, { from = now() - 3600000, to = now(), limit = 3600 } = {}) {
     const device = this._device(id);
@@ -598,7 +758,10 @@ export class DemoClient {
       device.link.last_frame_ms = now(); device.link.delay_ms = 38;
       device.config_shadow = { desired: clone(DEFAULT_CONFIG), reported: clone(DEFAULT_CONFIG), sync_state: 'synced' };
     }
-    this._data.devices.push(device); this._data.rules[id] = []; this._persist();
+    this._data.devices.push(device); this._data.rules[id] = [];
+    this._data.members[id] = [{ user_id: 0, username: 'demo', display_name: '演示访客', role: 'owner', created_at_ms: now() }];
+    this._data.shares[id] = [];
+    this._persist();
     return { device: this._snapshot(id), device_token: device.device_token };
   }
   async pairDevice(id, body = {}) {
@@ -627,7 +790,8 @@ export class DemoClient {
     this._requireRole(id, true);
     this._data.devices = this._data.devices.filter(device => device.device_id !== id);
     this._data.events = this._data.events.filter(event => event.device_id !== id);
-    delete this._data.rules[id]; this._persist(); return { ok: true };
+    delete this._data.rules[id]; delete this._data.members[id]; delete this._data.shares[id];
+    this._persist(); return { ok: true };
   }
   async getCredentials(id) {
     const device = this._requireRole(id, true);

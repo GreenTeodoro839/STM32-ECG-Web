@@ -6,8 +6,8 @@ import vm from 'node:vm';
 // Execute the production controller with controlled HTTP/WS delivery. Only the
 // imports and automatic startup are isolated; no application function is copied.
 const source = (await readFile(new URL('../dashboard/assets/app.js', import.meta.url), 'utf8'))
-  .replace(/^import .*;\n/gm, '')
-  .replace(/\ninit\(\)\.catch\([^\n]+\);\s*$/, '');
+  .replace(/^import .*;\r?\n/gm, '')
+  .replace(/\r?\ninit\(\)\.catch\([^\r\n]+\);\s*$/, '');
 const copy = value => JSON.parse(JSON.stringify(value));
 const packet = (t0, extra = {}) => ({ type: 'ecg', device_id: 'ecg-01', t0, fs: 250, samples: Array(50).fill(2048), ...extra });
 const device = (extra = {}) => ({
@@ -128,6 +128,7 @@ function monitor(initial = device()) {
     ResizeObserver: class { observe() {} disconnect() {} },
     ApiClient: class {}, DemoClient: class {}, ECGChart: Chart,
     icon: () => '', sparkline: () => '', trendChart: () => '', accEnvelopeChart: (samples, opts = {}) => `<svg data-acc="${samples.length}" data-fs="${opts.fs || 8}"></svg>`, renderHistory: () => '', mountHistory: () => null,
+    renderSharingTab: () => '', mountSharingTab: () => () => {}, shareStatusInfo: () => ({ key: 'active', label: '有效', badgeType: '' }),
     createNotificationUI: () => ({ reset() {}, destroy() {} }),
   });
   vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, loadRouteData, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);

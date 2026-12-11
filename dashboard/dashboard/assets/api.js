@@ -24,6 +24,8 @@ const segment = value => encodeURIComponent(String(value));
 const ruleKeys = ['name', 'preset_key', 'enabled', 'severity', 'trigger_type', 'event_kinds', 'offline_s', 'cooldown_s', 'notify_on_recover', 'title_template', 'message_template', 'channel_ids'];
 const channelKeys = ['name', 'preset_key', 'enabled', 'url', 'request_method', 'request_type', 'request_headers', 'request_body', 'verify_tls'];
 const configKeys = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
+const memberKeys = ['username', 'role'];
+const shareKeys = ['label', 'ttl_hours'];
 const pick = (value, keys) => Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]]));
 function queryString(query = {}) {
   const queryParams = new URLSearchParams();
@@ -146,6 +148,17 @@ export class ApiClient {
   deleteDevice(id) { return this.request(`/api/devices/${segment(id)}`, { method: 'DELETE' }); }
   getCredentials(id) { return this.request(`/api/devices/${segment(id)}/credentials`); }
   exportCsv(id, query = {}) { return this.request(`/api/devices/${segment(id)}/export.csv${queryString(query)}`, { blob: true, timeout: 45000 }); }
+  async getMembers(id) { return (await this.request(`/api/devices/${segment(id)}/members`)).members || []; }
+  addMember(id, body) { return this.request(`/api/devices/${segment(id)}/members`, { method: 'POST', body: pick(body, memberKeys) }); }
+  updateMember(id, userId, body) { return this.request(`/api/devices/${segment(id)}/members/${segment(userId)}`, { method: 'PATCH', body: pick(body, ['role']) }); }
+  removeMember(id, userId) { return this.request(`/api/devices/${segment(id)}/members/${segment(userId)}`, { method: 'DELETE' }); }
+  async getShares(id) { return (await this.request(`/api/devices/${segment(id)}/shares`)).shares || []; }
+  createShare(id, body = {}) { return this.request(`/api/devices/${segment(id)}/shares`, { method: 'POST', body: pick(body, shareKeys) }); }
+  revokeShare(id, shareId) { return this.request(`/api/devices/${segment(id)}/shares/${segment(shareId)}`, { method: 'DELETE' }); }
+  getPublicShare(token) { return this.request(`/api/share/${segment(token)}`, { auth: false }); }
+  getPublicShareVitals(token, query = {}) { return this.request(`/api/share/${segment(token)}/vitals${queryString(query)}`, { auth: false }); }
+  getPublicShareEvents(token, query = {}) { return this.request(`/api/share/${segment(token)}/events${queryString(query)}`, { auth: false }); }
+  getPublicShareReplay(token, eventId) { return this.request(`/api/share/${segment(token)}/events/${segment(eventId)}/replay`, { auth: false }); }
 
   /** The unsubscribe function cancels both the current socket and all retries. */
   subscribe(id, { onMessage = () => {}, onState = () => {} } = {}) {
@@ -192,6 +205,77 @@ export class ApiClient {
           onState('unauthorized', '登录已过期，请重新登录。'); this.onUnauthorized(); return;
         }
         if (event.code === 4403) { onState('forbidden', '无权查看此设备，或设备已移除。'); return; }
+        const delay = Math.min(30000, 1000 * 2 ** Math.min(retries++, 5));
+        onState('reconnecting', `${Math.round(delay / 1000)} 秒后重新连接`);
+        retryTimer = setTimeout(connect, delay);
+      };
+    };
+    const stop = () => {
+      if (stopped) return;
+      stopped = true; clearTimeout(retryTimer); clearTimeout(openTimer);
+      if (socket) {
+        socket.onmessage = socket.onerror = socket.onclose = null;
+        socket.close(1000, 'Client disconnected'); socket = null;
+      }
+      this._subscriptions.delete(stop);
+    };
+    this._subscriptions.add(stop);
+    connect();
+    return stop;
+  }
+
+  /**
+   * Public read-only share stream. The share token lives in the path, so no
+   * Authorization header or `?token=` query parameter is ever sent.
+   * 4404 (missing) and 4410 (revoked/expired) are permanent and never retried.
+   */
+  subscribeShare(token, { onMessage = () => {}, onState = () => {} } = {}) {
+    let stopped = false;
+    let socket = null;
+    let retryTimer = null;
+    let openTimer = null;
+    let retries = 0;
+    let hasConnected = false;
+    const connect = () => {
+      if (stopped) return;
+      onState(hasConnected || retries ? 'reconnecting' : 'connecting');
+      let url;
+      try {
+        url = new URL(`${this.baseUrl}/ws/share/${segment(token)}`, globalThis.location?.origin || 'http://localhost');
+        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+        socket = new WebSocket(url);
+      } catch {
+        onState('closed', '无法创建实时连接，请检查服务地址。');
+        return;
+      }
+      const current = socket;
+      let received = false;
+      openTimer = setTimeout(() => {
+        if (!stopped && socket === current && !received) current.close();
+      }, 15000);
+      current.onmessage = event => {
+        if (stopped || socket !== current) return;
+        let message;
+        try { message = JSON.parse(event.data); } catch { return; }
+        if (!received) {
+          received = true; retries = 0; hasConnected = true;
+          clearTimeout(openTimer); onState('connected');
+        }
+        onMessage(message);
+      };
+      current.onerror = () => { /* onclose owns reconnect scheduling. */ };
+      current.onclose = event => {
+        clearTimeout(openTimer);
+        if (stopped || socket !== current) return;
+        socket = null;
+        if (event.code === 4404) {
+          onState('not_found', '分享链接不存在，或对应设备已移除。');
+          return;
+        }
+        if (event.code === 4410) {
+          onState('expired', '分享链接已过期或已被吊销。');
+          return;
+        }
         const delay = Math.min(30000, 1000 * 2 ** Math.min(retries++, 5));
         onState('reconnecting', `${Math.round(delay / 1000)} 秒后重新连接`);
         retryTimer = setTimeout(connect, delay);

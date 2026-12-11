@@ -167,7 +167,7 @@
 
 ## 已发现的实现注意点
 
-1. `/ws/share/{token}` 的 `_share_filter` 在处理 event 时先检查外层 `device_id`，而事件广播只在 `event.device_id` 内有 ID，因此分享流的后续 event 消息可能被过滤。若实现只读分享，应额外定期读取 REST events，或先修后端；普通单床流无此问题。
+1. ~~`/ws/share/{token}` 的 `_share_filter` 在处理 event 时先检查外层 `device_id`，而事件广播只在 `event.device_id` 内有 ID，因此分享流的后续 event 消息可能被过滤。~~ 已修复：`_share_filter` 现在单独从 `event.device_id` 校验事件归属，分享流可正常收到 `event` 消息（见 `server/tests/test_shares.py`）。
 2. `/ws/ward` 波形下采样后固定宣称 `fs:125`，当原设备采样率并非 125 的合适整数倍时可能不精确。主监测页面优先使用单床 WS 的真实 fs。
 3. 创建账号/服务启动均不自动绑定设备；真实连接后的空设备列表是正常状态，应提供“添加设备”入口，不能偷偷填入模拟设备。
 4. 网络断开后不要保留“实时连接”标签或继续用模拟波形填补真实设备；演示模式应有清楚标识，与真实连接模式独立。

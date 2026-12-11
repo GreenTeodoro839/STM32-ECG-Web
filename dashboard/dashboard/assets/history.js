@@ -118,12 +118,12 @@ function summaryRows(summary) {
   </tr>`).join('');
 }
 
-export function renderHistory({ rows = [], range, hours = 1, customRange = false, loading = false, error = '', demo = false } = {}) {
+export function renderHistory({ rows = [], range, hours = 1, customRange = false, loading = false, error = '', demo = false, allowExport = true } = {}) {
   const summary = summarizeHistory(rows, range, { hours });
   return `<div class="hist-view" aria-busy="${loading}">
     <div class="hist-toolbar">
       <div class="hist-range-controls"><div class="segmented" aria-label="历史时间范围">${[1, 6, 24].map((value) => `<button type="button" data-action="hist-range" data-hours="${value}" class="${!customRange && hours === value ? 'selected' : ''}" aria-pressed="${!customRange && hours === value}">近 ${value} 小时</button>`).join('')}</div><button type="button" class="btn ${customRange ? 'hist-custom-selected' : ''}" data-action="hist-custom-range">${icon('calendar', 16)}自定义时间</button></div>
-      <div class="hist-toolbar-actions"><button type="button" class="icon-button" data-action="hist-refresh" aria-label="刷新历史数据" ${loading ? 'disabled' : ''}>${icon('refresh', 17)}</button><button type="button" class="btn" data-action="hist-export" ${loading || !summary.count ? 'disabled' : ''}>${icon('download', 16)}导出原始 CSV</button></div>
+      <div class="hist-toolbar-actions"><button type="button" class="icon-button" data-action="hist-refresh" aria-label="刷新历史数据" ${loading ? 'disabled' : ''}>${icon('refresh', 17)}</button>${allowExport ? `<button type="button" class="btn" data-action="hist-export" ${loading || !summary.count ? 'disabled' : ''}>${icon('download', 16)}导出原始 CSV</button>` : ''}</div>
     </div>
     ${error ? `<div class="hist-error" role="alert">${icon('info', 18)}<span>${escapeHTML(error)}</span></div>` : ''}
     <section class="panel hist-trend-panel">
@@ -135,7 +135,7 @@ export function renderHistory({ rows = [], range, hours = 1, customRange = false
     </section>
     <section class="panel hist-summary-panel">
       <div class="hist-panel-heading"><div><h2>时段摘要</h2><p>每 ${durationLabel(summary.bucketMs)}一段 · 点开片段可直接定位到任意分钟</p></div><span class="hist-segment-count">${summary.buckets.length} 个时段</span></div>
-      ${summary.count ? `<div class="hist-summary-scroll"><table class="hist-summary-table"><thead><tr><th>时间段</th><th>平均心率</th><th class="hist-optional">心率范围</th><th class="hist-optional">平均 SQI</th><th>记录数</th><th><span class="hist-sr-only">操作</span></th></tr></thead><tbody>${summaryRows(summary)}</tbody></table></div><div class="hist-summary-foot">已将 ${summary.count.toLocaleString('zh-CN')} 条原始记录整理为 ${summary.buckets.length} 个时段，按时间倒序。导出保留全部原始记录。</div>` : empty('暂无时段摘要', '有记录后，按时间段汇总平均值与范围。')}
+      ${summary.count ? `<div class="hist-summary-scroll"><table class="hist-summary-table"><thead><tr><th>时间段</th><th>平均心率</th><th class="hist-optional">心率范围</th><th class="hist-optional">平均 SQI</th><th>记录数</th><th><span class="hist-sr-only">操作</span></th></tr></thead><tbody>${summaryRows(summary)}</tbody></table></div><div class="hist-summary-foot">已将 ${summary.count.toLocaleString('zh-CN')} 条原始记录整理为 ${summary.buckets.length} 个时段，按时间倒序。${allowExport ? '导出保留全部原始记录。' : ''}</div>` : empty('暂无时段摘要', '有记录后，按时间段汇总平均值与范围。')}
     </section>
     ${rows.length >= 100000 ? '<p class="hist-limit-note">已达到单次查询 100,000 条的上限。请缩小时间范围，以获得该时段的完整记录。</p>' : ''}
   </div>`;
