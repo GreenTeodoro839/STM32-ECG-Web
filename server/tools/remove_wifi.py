@@ -30,8 +30,8 @@ JSON_ROWS = {
     "cmd_logs": ("cmd_id", ("params_json",), "params_json LIKE ?", ('%"net_policy"%',)),
     "notify_channels": (
         "id",
-        ("url", "request_headers_json", "request_body"),
-        "url LIKE ? OR request_headers_json LIKE ? OR request_body LIKE ?",
+        ("name", "target", "secret"),
+        "name LIKE ? OR target LIKE ? OR secret LIKE ?",
         ("%#NET#%", "%#NET#%", "%#NET#%"),
     ),
     "events": (
@@ -78,7 +78,9 @@ def _changes(table: str, row: dict[str, Any]) -> dict[str, Any] | None:
     elif table == "cmd_logs":
         cleaned = {"params_json": _rewrite_json(row["params_json"], _remove_policy)}
     elif table == "notify_channels":
-        cleaned = {key: _replace_token(row[key]) for key in ("url", "request_headers_json", "request_body")}
+        cleaned = {
+            key: _replace_token(row[key]) for key in ("name", "target", "secret")
+        }
     else:
         cleaned = {"meta_json": _rewrite_json(row["meta_json"], _clean_rule_event)}
     return {key: value for key, value in cleaned.items() if row[key] != value}

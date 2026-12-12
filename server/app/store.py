@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote, urlsplit
 
-from .models import WAVE_KINDS
+from .models import NOTIFY_EVENT_KINDS, WAVE_KINDS
 
 __all__ = ["Store", "DatabaseError", "DuplicateError", "iotda_configured"]
 
@@ -439,48 +439,41 @@ class Store:
             ){self._suffix}
             """
         )
-        # -- alarm rules (event push / offline guard) & notification channels #
-        # The rule engine no longer evaluates metric conditions.  A database
-        # created by an older release is rebuilt per the no-compatibility
-        # policy: dropping the table is safe because rules are pure
-        # notification policy and can be re-created from the presets.
-        self._drop_legacy_alarm_rules()
+        # -- personal notification subscriptions ------------------------- #
+        # The old rule engine is retired: every member configures their own
+        # 11-event subscription instead of sharing per-device rules.
+        self._execute("DROP TABLE IF EXISTS alarm_rules")
         self._execute(
             f"""
-            CREATE TABLE IF NOT EXISTS alarm_rules (
+            CREATE TABLE IF NOT EXISTS notify_subscriptions (
                 id {self._pk},
+                user_id BIGINT NOT NULL,
                 device_id VARCHAR(64) NOT NULL,
-                name VARCHAR(128) NOT NULL,
-                preset_key VARCHAR(64),
                 enabled INTEGER NOT NULL DEFAULT 1,
-                severity VARCHAR(16) NOT NULL DEFAULT 'warn',
-                trigger_type VARCHAR(16) NOT NULL DEFAULT 'event',
-                event_kinds_json TEXT,
-                offline_s INTEGER,
-                cooldown_s INTEGER NOT NULL DEFAULT 60,
+                event_kinds_json TEXT NOT NULL,
+                cooldown_s INTEGER NOT NULL DEFAULT 300,
                 notify_on_recover INTEGER NOT NULL DEFAULT 0,
-                title_template VARCHAR(255),
-                message_template TEXT,
-                channel_ids_json TEXT,
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
-                updated_at_ms BIGINT NOT NULL DEFAULT 0
+                updated_at_ms BIGINT NOT NULL DEFAULT 0,
+                UNIQUE(user_id, device_id)
             ){self._suffix}
             """
         )
+        # -- notification channels (4 built-in providers) ------------------ #
+        # The pre-provider generic HTTP layout is incompatible; rebuild it.
+        if self._legacy_notify_channels():
+            self._execute("DROP TABLE notify_channels")
         self._execute(
             f"""
             CREATE TABLE IF NOT EXISTS notify_channels (
                 id {self._pk},
                 owner_user_id BIGINT NOT NULL,
+                provider VARCHAR(32) NOT NULL,
                 name VARCHAR(128) NOT NULL,
-                preset_key VARCHAR(64),
+                target VARCHAR(1024) NOT NULL,
+                secret VARCHAR(255) NOT NULL DEFAULT '',
+                scope VARCHAR(16) NOT NULL DEFAULT 'all',
                 enabled INTEGER NOT NULL DEFAULT 1,
-                url VARCHAR(1024) NOT NULL,
-                request_method VARCHAR(8) NOT NULL DEFAULT 'POST',
-                request_type VARCHAR(8) NOT NULL DEFAULT 'json',
-                request_headers_json TEXT,
-                request_body TEXT,
-                verify_tls INTEGER NOT NULL DEFAULT 1,
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
             ){self._suffix}
@@ -505,6 +498,7 @@ class Store:
             ){self._suffix}
             """
         )
+        self._ensure_notify_log_columns()
         # -- WeChat Mini Program account bindings --------------------------- #
         self._execute(
             f"""
@@ -514,6 +508,8 @@ class Store:
                 openid VARCHAR(128) NOT NULL UNIQUE,
                 unionid VARCHAR(128),
                 push_enabled INTEGER NOT NULL DEFAULT 1,
+                scope VARCHAR(16) NOT NULL DEFAULT 'urgent',
+                quota_exhausted INTEGER NOT NULL DEFAULT 0,
                 last_push_at_ms BIGINT,
                 last_push_ok INTEGER,
                 last_push_errcode INTEGER,
@@ -523,6 +519,7 @@ class Store:
             ){self._suffix}
             """
         )
+        self._ensure_wechat_columns()
 
         for name, table, cols in (
             ("idx_vitals_device_t", "vitals_ts", "device_id, t_ms"),
@@ -536,25 +533,51 @@ class Store:
             ("idx_devices_owner", "devices", "owner_user_id"),
             ("idx_members_user", "device_members", "user_id"),
             ("idx_shares_device", "device_shares", "device_id"),
-            ("idx_rules_device", "alarm_rules", "device_id"),
+            ("idx_notify_subs_device", "notify_subscriptions", "device_id, user_id"),
             ("idx_channels_owner", "notify_channels", "owner_user_id"),
             ("idx_notify_logs_owner", "notify_logs", "owner_user_id, id"),
         ):
             self._create_index(name, table, cols)
 
-    def _drop_legacy_alarm_rules(self) -> None:
-        """Drop an ``alarm_rules`` table left by the retired condition engine."""
+    def _table_columns(self, table: str) -> set[str]:
+        """Return the current column names (both SQLite and MySQL)."""
         try:
             if self.dialect == "mysql":
-                rows = self._query("SHOW COLUMNS FROM alarm_rules")
-                existing = {str(row.get("Field")) for row in rows}
-            else:
-                rows = self._query("PRAGMA table_info(alarm_rules)")
-                existing = {str(row.get("name")) for row in rows}
+                rows = self._query(f"SHOW COLUMNS FROM {table}")
+                return {str(row.get("Field")) for row in rows}
+            rows = self._query(f"PRAGMA table_info({table})")
+            return {str(row.get("name")) for row in rows}
         except Exception:
-            return
-        if existing and "conditions_json" in existing:
-            self._execute("DROP TABLE alarm_rules")
+            return set()
+
+    def _legacy_notify_channels(self) -> bool:
+        """A pre-provider ``notify_channels`` table must be rebuilt."""
+        existing = self._table_columns("notify_channels")
+        if not existing:
+            return False
+        return "provider" not in existing or "request_method" in existing
+
+    def _ensure_wechat_columns(self) -> None:
+        """Losslessly add the subscription-scope / quota columns."""
+        self._ensure_columns(
+            "wechat_bindings",
+            (
+                ("scope", "VARCHAR(16) NOT NULL DEFAULT 'urgent'"),
+                ("quota_exhausted", "INTEGER NOT NULL DEFAULT 0"),
+            ),
+        )
+
+    def _ensure_notify_log_columns(self) -> None:
+        """Losslessly extend ``notify_logs`` for the provider-aware layout."""
+        self._ensure_columns(
+            "notify_logs",
+            (
+                ("provider", "VARCHAR(32) NOT NULL DEFAULT ''"),
+                ("event_kind", "VARCHAR(32)"),
+                ("state", "VARCHAR(16)"),
+                ("message_preview", "TEXT"),
+            ),
+        )
 
     def _ensure_device_columns(self) -> None:
         """Add v2 device columns to databases created by an older release."""
@@ -1473,10 +1496,12 @@ class Store:
         return row.get("username") if row else None
 
     def delete_device(self, device_id: str) -> None:
-        """Delete a device and its RBAC / rule / share / ECG block tables."""
+        """Delete a device and its RBAC / subscription / share / ECG tables."""
         self._execute("DELETE FROM device_members WHERE device_id = ?", (device_id,))
         self._execute("DELETE FROM device_shares WHERE device_id = ?", (device_id,))
-        self._execute("DELETE FROM alarm_rules WHERE device_id = ?", (device_id,))
+        self._execute(
+            "DELETE FROM notify_subscriptions WHERE device_id = ?", (device_id,)
+        )
         self._execute("DELETE FROM ecg_blocks WHERE device_id = ?", (device_id,))
         self._execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
 
@@ -1535,6 +1560,10 @@ class Store:
     def remove_member(self, device_id: str, user_id: int) -> None:
         self._execute(
             "DELETE FROM device_members WHERE device_id = ? AND user_id = ?",
+            (device_id, int(user_id)),
+        )
+        self._execute(
+            "DELETE FROM notify_subscriptions WHERE device_id = ? AND user_id = ?",
             (device_id, int(user_id)),
         )
 
@@ -1605,122 +1634,144 @@ class Store:
         )
 
     # ------------------------------------------------------------------ #
-    # alarm rules (notification push policy + offline guard)
+    # personal notification subscriptions
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _rule_values(fields: dict[str, Any]) -> tuple[Any, ...]:
-        offline_s = fields.get("offline_s")
-        try:
-            offline_s = int(offline_s) if offline_s is not None else None
-        except (TypeError, ValueError):
-            offline_s = None
-        return (
-            str(fields.get("name") or "")[:128],
-            fields.get("preset_key"),
-            1 if fields.get("enabled", True) else 0,
-            str(fields.get("severity") or "warn")[:16],
-            "offline" if str(fields.get("trigger_type")) == "offline" else "event",
-            _dumps([str(kind) for kind in (fields.get("event_kinds") or [])]),
-            offline_s,
-            max(0, int(fields.get("cooldown_s") or 0)),
-            1 if fields.get("notify_on_recover") else 0,
-            str(fields.get("title_template") or "")[:255],
-            str(fields.get("message_template") or ""),
-            _dumps([int(value) for value in (fields.get("channel_ids") or [])]),
-        )
-
-    def create_rule(self, device_id: str, fields: dict[str, Any]) -> dict[str, Any]:
-        now = _now_ms()
-        values = self._rule_values(fields)
-        last_id = self._execute(
-            """
-            INSERT INTO alarm_rules
-                (device_id, name, preset_key, enabled, severity, trigger_type,
-                 event_kinds_json, offline_s, cooldown_s, notify_on_recover,
-                 title_template, message_template, channel_ids_json,
-                 created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (device_id, *values, now, now),
-        )
-        row = self.get_rule(int(last_id)) if last_id else None
-        if row is None:  # pragma: no cover - defensive
-            raise DatabaseError("alarm rule insert did not return a row")
-        return row
-
-    def get_rule(self, rule_id: int) -> dict[str, Any] | None:
-        return self._query_one(
-            "SELECT * FROM alarm_rules WHERE id = ?", (int(rule_id),)
-        )
-
-    def get_rule_for_device(
-        self, device_id: str, rule_id: int
+    def get_notify_subscription(
+        self, user_id: int, device_id: str
     ) -> dict[str, Any] | None:
         return self._query_one(
-            "SELECT * FROM alarm_rules WHERE id = ? AND device_id = ?",
-            (int(rule_id), device_id),
+            "SELECT * FROM notify_subscriptions "
+            "WHERE user_id = ? AND device_id = ?",
+            (int(user_id), str(device_id)),
         )
 
-    def list_rules(self, device_id: str) -> list[dict[str, Any]]:
-        return self._query(
-            "SELECT * FROM alarm_rules WHERE device_id = ? ORDER BY id ASC",
-            (device_id,),
-        )
-
-    def list_enabled_rules(self, device_id: str) -> list[dict[str, Any]]:
-        return self._query(
-            "SELECT * FROM alarm_rules WHERE device_id = ? AND enabled = 1 "
-            "ORDER BY id ASC",
-            (device_id,),
-        )
-
-    def update_rule(self, rule_id: int, fields: dict[str, Any]) -> dict[str, Any]:
-        values = self._rule_values(fields)
-        self._execute(
-            """
-            UPDATE alarm_rules
-            SET name = ?, preset_key = ?, enabled = ?, severity = ?,
-                trigger_type = ?, event_kinds_json = ?, offline_s = ?,
-                cooldown_s = ?, notify_on_recover = ?, title_template = ?,
-                message_template = ?, channel_ids_json = ?, updated_at_ms = ?
-            WHERE id = ?
-            """,
-            (*values, _now_ms(), int(rule_id)),
-        )
-        row = self.get_rule(int(rule_id))
+    def upsert_notify_subscription(
+        self, user_id: int, device_id: str, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        user_id = int(user_id)
+        device_id = str(device_id)
+        now = _now_ms()
+        enabled = 1 if fields.get("enabled", True) else 0
+        kinds = [str(kind) for kind in (fields.get("event_kinds") or [])]
+        cooldown_s = max(0, int(fields.get("cooldown_s") or 300))
+        notify_on_recover = 1 if fields.get("notify_on_recover") else 0
+        existing = self.get_notify_subscription(user_id, device_id)
+        if existing is None:
+            self._execute(
+                """
+                INSERT INTO notify_subscriptions
+                    (user_id, device_id, enabled, event_kinds_json, cooldown_s,
+                     notify_on_recover, created_at_ms, updated_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    user_id,
+                    device_id,
+                    enabled,
+                    _dumps(kinds),
+                    cooldown_s,
+                    notify_on_recover,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            self._execute(
+                """
+                UPDATE notify_subscriptions
+                SET enabled = ?, event_kinds_json = ?, cooldown_s = ?,
+                    notify_on_recover = ?, updated_at_ms = ?
+                WHERE user_id = ? AND device_id = ?
+                """,
+                (
+                    enabled,
+                    _dumps(kinds),
+                    cooldown_s,
+                    notify_on_recover,
+                    now,
+                    user_id,
+                    device_id,
+                ),
+            )
+        row = self.get_notify_subscription(user_id, device_id)
         if row is None:  # pragma: no cover - defensive
-            raise DatabaseError("alarm rule update lost its row")
+            raise DatabaseError("notify subscription upsert lost its row")
         return row
 
-    def delete_rule(self, device_id: str, rule_id: int) -> bool:
-        existing = self.get_rule_for_device(device_id, rule_id)
-        if existing is None:
-            return False
-        self._execute(
-            "DELETE FROM alarm_rules WHERE id = ? AND device_id = ?",
-            (int(rule_id), device_id),
-        )
-        return True
+    def list_device_notify_subscriptions(
+        self, device_id: str
+    ) -> list[dict[str, Any]]:
+        """Owner + every member with their effective subscription.
 
-    def remove_channel_from_rules(self, channel_id: int) -> None:
-        channel_id = int(channel_id)
-        rows = self._query("SELECT id, channel_ids_json FROM alarm_rules")
+        Members without a saved row get the default: all 11 kinds enabled,
+        ``cooldown_s=300`` and no recovery push.
+        """
+        rows = self._query(
+            """
+            SELECT q.user_id, q.`role`, q.device_id, u.username,
+                   s.id AS sub_id, s.enabled AS sub_enabled,
+                   s.event_kinds_json AS sub_event_kinds_json,
+                   s.cooldown_s AS sub_cooldown_s,
+                   s.notify_on_recover AS sub_notify_on_recover,
+                   s.updated_at_ms AS sub_updated_at_ms
+            FROM (
+                SELECT d.owner_user_id AS user_id, 'owner' AS `role`,
+                       d.device_id AS device_id
+                FROM devices d
+                WHERE d.device_id = ? AND d.owner_user_id IS NOT NULL
+                UNION
+                SELECT m.user_id, m.`role`, m.device_id
+                FROM device_members m
+                WHERE m.device_id = ?
+            ) q
+            LEFT JOIN notify_subscriptions s
+                   ON s.user_id = q.user_id AND s.device_id = q.device_id
+            LEFT JOIN users u ON u.id = q.user_id
+            ORDER BY CASE q.`role`
+                         WHEN 'owner' THEN 0 WHEN 'manager' THEN 1 ELSE 2
+                     END,
+                     q.user_id ASC
+            """,
+            (str(device_id), str(device_id)),
+        )
+        subscriptions: list[dict[str, Any]] = []
+        seen: set[int] = set()
         for row in rows:
-            try:
-                raw = row.get("channel_ids_json")
-                ids = json.loads(raw) if raw else []
-            except (TypeError, ValueError):
-                ids = []
-            if not isinstance(ids, list):
+            user_id = int(row["user_id"])
+            if user_id in seen:
                 continue
-            cleaned = [int(value) for value in ids if int(value) != channel_id]
-            if len(cleaned) == len(ids):
-                continue
-            self._execute(
-                "UPDATE alarm_rules SET channel_ids_json = ?, updated_at_ms = ? "
-                "WHERE id = ?",
-                (_dumps(cleaned), _now_ms(), int(row["id"])),
+            seen.add(user_id)
+            has_sub = row.get("sub_id") is not None
+            if has_sub:
+                try:
+                    parsed = json.loads(row.get("sub_event_kinds_json") or "[]")
+                except (TypeError, ValueError):
+                    parsed = []
+                kinds = [str(kind) for kind in parsed] if isinstance(parsed, list) else []
+            else:
+                kinds = list(NOTIFY_EVENT_KINDS)
+            subscriptions.append(
+                {
+                    "user_id": user_id,
+                    "device_id": str(row.get("device_id") or device_id),
+                    "username": row.get("username"),
+                    "role": row.get("role") or "viewer",
+                    "enabled": bool(row.get("sub_enabled")) if has_sub else True,
+                    "event_kinds": kinds,
+                    "cooldown_s": (
+                        int(row.get("sub_cooldown_s") or 300)
+                        if has_sub
+                        else 300
+                    ),
+                    "notify_on_recover": (
+                        bool(row.get("sub_notify_on_recover")) if has_sub else False
+                    ),
+                    "updated_at_ms": (
+                        int(row.get("sub_updated_at_ms") or 0) if has_sub else 0
+                    ),
+                }
             )
+        return subscriptions
 
     # ------------------------------------------------------------------ #
     # notification channels & logs
@@ -1729,26 +1780,21 @@ class Store:
         self, owner_user_id: int, fields: dict[str, Any]
     ) -> dict[str, Any]:
         now = _now_ms()
-        headers = fields.get("request_headers") or {}
         last_id = self._execute(
             """
             INSERT INTO notify_channels
-                (owner_user_id, name, preset_key, enabled, url, request_method,
-                 request_type, request_headers_json, request_body, verify_tls,
+                (owner_user_id, provider, name, target, secret, scope, enabled,
                  created_at_ms, updated_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(owner_user_id),
+                str(fields.get("provider") or "")[:32],
                 str(fields.get("name") or "")[:128],
-                fields.get("preset_key"),
+                str(fields.get("target") or "")[:1024],
+                str(fields.get("secret") or "")[:255],
+                str(fields.get("scope") or "all")[:16],
                 1 if fields.get("enabled", True) else 0,
-                str(fields.get("url") or ""),
-                str(fields.get("request_method") or "POST")[:8],
-                str(fields.get("request_type") or "json")[:8],
-                _dumps(headers if isinstance(headers, dict) else {}),
-                str(fields.get("request_body") or ""),
-                1 if fields.get("verify_tls", True) else 0,
                 now,
                 now,
             ),
@@ -1769,37 +1815,32 @@ class Store:
             (int(owner_user_id),),
         )
 
-    def get_channels_by_ids(self, channel_ids: Iterable[int]) -> list[dict[str, Any]]:
-        ids = [int(value) for value in channel_ids]
-        if not ids:
-            return []
-        placeholders = ", ".join("?" for _ in ids)
+    def list_enabled_channels_for_user(
+        self, owner_user_id: int
+    ) -> list[dict[str, Any]]:
         return self._query(
-            f"SELECT * FROM notify_channels WHERE id IN ({placeholders}) "
-            "ORDER BY id ASC",
-            ids,
+            "SELECT * FROM notify_channels "
+            "WHERE owner_user_id = ? AND enabled = 1 ORDER BY id ASC",
+            (int(owner_user_id),),
         )
 
-    def update_channel(self, channel_id: int, fields: dict[str, Any]) -> dict[str, Any]:
-        headers = fields.get("request_headers") or {}
+    def update_channel(
+        self, channel_id: int, fields: dict[str, Any]
+    ) -> dict[str, Any]:
         self._execute(
             """
             UPDATE notify_channels
-            SET name = ?, preset_key = ?, enabled = ?, url = ?,
-                request_method = ?, request_type = ?, request_headers_json = ?,
-                request_body = ?, verify_tls = ?, updated_at_ms = ?
+            SET provider = ?, name = ?, target = ?, secret = ?, scope = ?,
+                enabled = ?, updated_at_ms = ?
             WHERE id = ?
             """,
             (
+                str(fields.get("provider") or "")[:32],
                 str(fields.get("name") or "")[:128],
-                fields.get("preset_key"),
+                str(fields.get("target") or "")[:1024],
+                str(fields.get("secret") or "")[:255],
+                str(fields.get("scope") or "all")[:16],
                 1 if fields.get("enabled", True) else 0,
-                str(fields.get("url") or ""),
-                str(fields.get("request_method") or "POST")[:8],
-                str(fields.get("request_type") or "json")[:8],
-                _dumps(headers if isinstance(headers, dict) else {}),
-                str(fields.get("request_body") or ""),
-                1 if fields.get("verify_tls", True) else 0,
                 _now_ms(),
                 int(channel_id),
             ),
@@ -1811,7 +1852,6 @@ class Store:
 
     def delete_channel(self, channel_id: int) -> None:
         self._execute("DELETE FROM notify_channels WHERE id = ?", (int(channel_id),))
-        self.remove_channel_from_rules(int(channel_id))
 
     def insert_notify_log(
         self,
@@ -1820,21 +1860,25 @@ class Store:
         channel_name: str,
         owner_user_id: int,
         device_id: str | None,
-        rule_name: str,
         title: str,
         ok: bool,
         status_code: int | None,
         latency_ms: int | None,
         response_preview: str | None,
         error: str | None,
+        rule_name: str = "",
+        provider: str = "",
+        event_kind: str | None = None,
+        state: str | None = None,
+        message_preview: str | None = None,
     ) -> dict[str, Any]:
         last_id = self._execute(
             """
             INSERT INTO notify_logs
                 (channel_id, channel_name, owner_user_id, device_id, rule_name,
                  title, ok, status_code, latency_ms, response_preview, error,
-                 created_at_ms)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 provider, event_kind, state, message_preview, created_at_ms)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 int(channel_id),
@@ -1848,6 +1892,10 @@ class Store:
                 latency_ms,
                 response_preview,
                 error,
+                str(provider or "")[:32],
+                event_kind,
+                state,
+                message_preview,
                 _now_ms(),
             ),
         )
@@ -1889,6 +1937,10 @@ class Store:
             "SELECT * FROM wechat_bindings WHERE user_id = ?", (int(user_id),)
         )
 
+    def list_user_wechat_binding(self, user_id: int) -> dict[str, Any] | None:
+        """Alias kept for the notification dispatcher / API layers."""
+        return self.get_wechat_binding_by_user(int(user_id))
+
     def get_wechat_binding_by_openid(self, openid: str) -> dict[str, Any] | None:
         return self._query_one(
             "SELECT * FROM wechat_bindings WHERE openid = ?", (str(openid),)
@@ -1928,9 +1980,9 @@ class Store:
                 self._execute(
                     """
                     INSERT INTO wechat_bindings
-                        (user_id, openid, unionid, push_enabled,
-                         created_at_ms, updated_at_ms)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                        (user_id, openid, unionid, push_enabled, scope,
+                         quota_exhausted, created_at_ms, updated_at_ms)
+                    VALUES (?, ?, ?, ?, 'urgent', 0, ?, ?)
                     """,
                     (
                         user_id,
@@ -1948,6 +2000,7 @@ class Store:
                     """
                     UPDATE wechat_bindings
                     SET openid = ?, unionid = ?, push_enabled = ?,
+                        quota_exhausted = 0,
                         last_push_at_ms = NULL, last_push_ok = NULL,
                         last_push_errcode = NULL, last_push_error = NULL,
                         updated_at_ms = ?
@@ -1966,25 +2019,61 @@ class Store:
                     """
                     UPDATE wechat_bindings
                     SET openid = ?, unionid = ?, push_enabled = ?,
+                        quota_exhausted = CASE WHEN ? = 1 THEN 0
+                                               ELSE quota_exhausted END,
                         updated_at_ms = ?
                     WHERE user_id = ?
                     """,
-                    (openid, unionid, 1 if push_enabled else 0, now, user_id),
+                    (
+                        openid,
+                        unionid,
+                        1 if push_enabled else 0,
+                        1 if push_enabled else 0,
+                        now,
+                        user_id,
+                    ),
                 )
             row = self.get_wechat_binding_by_user(user_id)
             if row is None:  # pragma: no cover - defensive
                 raise DatabaseError("wechat binding upsert lost its row")
             return row
 
+    def update_wechat_preferences(
+        self,
+        user_id: int,
+        *,
+        scope: str | None = None,
+        push_enabled: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """Update the subscription scope / push switch without touching identity."""
+        updates: list[str] = []
+        params: list[Any] = []
+        if scope is not None:
+            updates.append("scope = ?")
+            params.append(str(scope)[:16])
+        if push_enabled is not None:
+            updates.append("push_enabled = ?")
+            params.append(1 if push_enabled else 0)
+            if push_enabled:
+                # Re-authorising in the Mini Program resets the 43101 marker.
+                updates.append("quota_exhausted = 0")
+        if not updates:
+            return self.get_wechat_binding_by_user(user_id)
+        updates.append("updated_at_ms = ?")
+        params.append(_now_ms())
+        params.append(int(user_id))
+        self._execute(
+            f"UPDATE wechat_bindings SET {', '.join(updates)} WHERE user_id = ?",
+            params,
+        )
+        return self.get_wechat_binding_by_user(user_id)
+
     def update_wechat_push_enabled(
         self, user_id: int, push_enabled: bool
     ) -> dict[str, Any] | None:
-        self._execute(
-            "UPDATE wechat_bindings SET push_enabled = ?, updated_at_ms = ? "
-            "WHERE user_id = ?",
-            (1 if push_enabled else 0, _now_ms(), int(user_id)),
+        return self.update_wechat_preferences(
+            user_id, push_enabled=bool(push_enabled)
         )
-        return self.get_wechat_binding_by_user(user_id)
 
     def delete_wechat_binding(self, user_id: int) -> bool:
         return (
@@ -2004,45 +2093,30 @@ class Store:
         at_ms: int | None = None,
     ) -> None:
         now = _now_ms() if at_ms is None else int(at_ms)
-        self._execute(
-            """
-            UPDATE wechat_bindings
-            SET last_push_at_ms = ?, last_push_ok = ?, last_push_errcode = ?,
-                last_push_error = ?, updated_at_ms = ?
-            WHERE user_id = ?
-            """,
-            (
-                now,
-                1 if ok else 0,
-                errcode,
-                (str(error)[:255] if error else None),
-                now,
-                int(user_id),
-            ),
+        if ok:
+            quota_exhausted = 0
+        elif errcode == 43101:
+            quota_exhausted = 1
+        else:
+            quota_exhausted = None
+        sql = (
+            "UPDATE wechat_bindings "
+            "SET last_push_at_ms = ?, last_push_ok = ?, last_push_errcode = ?, "
+            "last_push_error = ?, updated_at_ms = ?"
         )
-
-    def list_device_wechat_recipients(
-        self, device_id: str
-    ) -> list[dict[str, Any]]:
-        """Push-enabled bindings of the owner plus every shared member."""
-        return self._query(
-            """
-            SELECT b.* FROM wechat_bindings b
-            WHERE b.push_enabled = 1
-              AND (
-                b.user_id = (
-                    SELECT d.owner_user_id FROM devices d
-                    WHERE d.device_id = ?
-                )
-                OR b.user_id IN (
-                    SELECT m.user_id FROM device_members m
-                    WHERE m.device_id = ?
-                )
-              )
-            ORDER BY b.user_id ASC
-            """,
-            (str(device_id), str(device_id)),
-        )
+        params: list[Any] = [
+            now,
+            1 if ok else 0,
+            errcode,
+            (str(error)[:255] if error else None),
+            now,
+        ]
+        if quota_exhausted is not None:
+            sql += ", quota_exhausted = ?"
+            params.append(quota_exhausted)
+        sql += " WHERE user_id = ?"
+        params.append(int(user_id))
+        self._execute(sql, params)
 
     # ------------------------------------------------------------------ #
     def close(self) -> None:

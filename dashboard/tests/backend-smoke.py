@@ -121,22 +121,34 @@ check((await api.getConfig('node-smoke')).sync_state === 'offline', 'config shad
 check((await api.command('node-smoke','mute',{duration_s:60})).status === 'offline', 'offline command state');
 check(Array.isArray(await api.getCommands('node-smoke')), 'command audit array');
 check(Array.isArray(await api.getLinks('node-smoke')), 'link audit array');
-const presets = await api.getPresets();
-check(Array.isArray(presets.presets), 'rule preset wrapper');
-const notifyPresets = await api.getNotifyPresets();
-check(notifyPresets.presets.length === 7 && notifyPresets.tokens.some(t=>t.tag==='#MESSAGE#'), 'notification preset and token contract');
-const channel = await api.saveChannel({name:'Disabled local contract fixture',preset_key:'webhook',enabled:false,url:'https://example.com/ecg-contract-fixture',request_method:'POST',request_type:'json',request_headers:{'X-Fixture':'local-only'},request_body:'{"title":"#TITLE#","message":"#MESSAGE#"}',verify_tls:true});
-check(channel.enabled === false && channel.request_headers['X-Fixture'] === 'local-only', 'disabled notification channel creation');
-const editedChannel = await api.saveChannel({...channel,name:'Updated contract fixture',request_method:'PUT',request_type:'text',request_body:'#TITLE#\n#MESSAGE#'});
-check(editedChannel.request_method==='PUT' && editedChannel.request_type==='text' && editedChannel.verify_tls, 'full notification channel update');
-check((await api.getChannels()).some(c=>c.id===channel.id), 'account notification channel list');
+check(typeof api.getPresets === 'undefined' && typeof api.getNotifyPresets === 'undefined' && typeof api.getRules === 'undefined' && typeof api.saveRule === 'undefined' && typeof api.deleteRule === 'undefined', 'legacy rule and preset APIs removed');
+const defaultSettings = await api.getNotifySettings('node-smoke');
+check(defaultSettings.device_id === 'node-smoke' && defaultSettings.enabled === true && defaultSettings.event_kinds.length === 11 && defaultSettings.cooldown_s === 300 && defaultSettings.notify_on_recover === false && defaultSettings.offline_threshold_s > 0, 'default personal notification settings');
+const savedSettings = await api.saveNotifySettings('node-smoke', {enabled:true,event_kinds:['sos','fall','tachy'],cooldown_s:60,notify_on_recover:true,ignored:true});
+check(savedSettings.event_kinds.length === 3 && savedSettings.cooldown_s === 60 && savedSettings.notify_on_recover === true, 'personal notification settings update');
+let invalidSettings = false;
+try { await api.saveNotifySettings('node-smoke', {...savedSettings, cooldown_s:120}); }
+catch(e) { invalidSettings = e instanceof ApiError && e.status === 422; }
+check(invalidSettings, 'invalid cooldown rejected');
+const account = await api.getChannels();
+check(!!account.wechat && Array.isArray(account.channels), 'notification account wrapper includes wechat status');
+check(account.wechat.configured === false && account.wechat.bound === false, 'unconfigured wechat status');
+const channel = await api.saveChannel({provider:'feishu',name:'Disabled local contract fixture',target:'https://example.com/ecg-contract-fixture',secret:'',scope:'urgent',enabled:false});
+check(channel.enabled === false && channel.provider === 'feishu' && channel.scope === 'urgent' && channel.has_secret === false, 'disabled notification channel creation');
+const editedChannel = await api.saveChannel({...channel,name:'Updated contract fixture',scope:'all'});
+check(editedChannel.name === 'Updated contract fixture' && editedChannel.scope === 'all' && editedChannel.enabled === false, 'notification channel update');
+check((await api.getChannels()).channels.some(c=>c.id===channel.id), 'account notification channel list');
 check(Array.isArray(await api.getNotifyLogs({channel_id:channel.id,limit:10})), 'notification log filter and wrapper');
-const rule = await api.saveRule('node-smoke',{name:'Node测试规则',enabled:false,severity:'warn',trigger_type:'event',event_kinds:['tachy','brady'],cooldown_s:60,notify_on_recover:true,title_template:'#BED_NAME# · #RULE_NAME#',message_template:'心率 #HR# bpm，#STATE#',channel_ids:[channel.id]});
-const changed = await api.saveRule('node-smoke',{...rule,name:'Node规则已更新'});
-check(changed.name === 'Node规则已更新' && changed.trigger_type === 'event' && changed.event_kinds.length === 2 && changed.notify_on_recover && changed.title_template === '#BED_NAME# · #RULE_NAME#' && changed.message_template === '心率 #HR# bpm，#STATE#' && changed.channel_ids.includes(channel.id), 'full rule create/update preserves trigger, templates, recovery, and channel binding');
-check((await api.getRules('node-smoke')).length === 1, 'unwrapped rule list');
-check((await api.deleteRule('node-smoke',rule.id)).ok, 'rule deletion');
-check((await api.deleteChannel(channel.id)).ok && !(await api.getChannels()).some(c=>c.id===channel.id), 'notification channel deletion');
+check(Array.isArray(await api.getNotifyLogs({channel_id:0,limit:10})), 'wechat log filter accepts channel_id=0');
+let wechatTestUnconfigured = false;
+try { await api.testWeChat(); }
+catch(e) { wechatTestUnconfigured = e instanceof ApiError && e.status === 503; }
+check(wechatTestUnconfigured, 'wechat test reports unconfigured push');
+let preferencesUnbound = false;
+try { await api.updateWeChatPreferences({scope:'all'}); }
+catch(e) { preferencesUnbound = e instanceof ApiError && e.status === 404; }
+check(preferencesUnbound, 'wechat preferences require a binding');
+check((await api.deleteChannel(channel.id)).ok && !(await api.getChannels()).channels.some(c=>c.id===channel.id), 'notification channel deletion');
 const vitals = await api.getVitals(cfg.device,{from:cfg.from,to:cfg.to,limit:100});
 check(vitals.length > 0 && vitals[0].hr === 74, 'real TCP sample history');
 const events = await api.getEvents(cfg.device,{from:cfg.from,to:cfg.to,limit:100});
@@ -248,14 +260,94 @@ async def run(args):
                 offline_cmd = await data("POST", prefix + "/cmd", {"op": "beep", "params": {"pattern": "short"}})
                 check(offline_cmd["status"] == "offline", "offline command is not claimed as executed")
                 check(isinstance(await data("GET", prefix + "/vitals"), list) and isinstance(await data("GET", prefix + "/events"), list), "history endpoints return arrays")
-                check(isinstance((await data("GET", "/api/alarm-presets"))["presets"], list), "alarm preset wrapper")
-                rule = await data("POST", prefix + "/rules", {"name": "隔离测试规则", "enabled": False, "trigger_type": "event", "event_kinds": ["tachy"], "cooldown_s": 60, "channel_ids": []}, expected=201)
-                updated_rule = await data("PUT", prefix + f"/rules/{rule['id']}", {"name": "已更新规则", "trigger_type": "event", "event_kinds": ["tachy"], "cooldown_s": 60, "channel_ids": []})
-                check(updated_rule["name"] == "已更新规则" and updated_rule["event_kinds"] == ["tachy"], "rule create and full update")
-                check(len((await data("GET", prefix + "/rules"))["rules"]) == 1, "rule list wrapper")
-                await data("DELETE", prefix + f"/rules/{rule['id']}")
-                check((await data("GET", prefix + "/rules"))["rules"] == [], "rule deletion")
-                check((await data("GET", "/api/notify-channels"))["channels"] == [] and (await data("GET", "/api/notify-logs"))["logs"] == [], "no notification channel or outbound notification")
+                await request("GET", "/api/alarm-presets", expected=404)
+                await request("GET", "/api/notify-presets", expected=404)
+                await request("GET", prefix + "/rules", expected=404)
+                check(True, "removed alarm preset and rule endpoints return 404")
+                default_settings = await data("GET", prefix + "/notify-settings")
+                check(
+                    default_settings["enabled"] is True
+                    and len(default_settings["event_kinds"]) == 11
+                    and set(default_settings["event_kinds"]) == {
+                        "sos", "fall", "tachy", "brady", "arrhythmia", "lead_off",
+                        "offline", "symptom", "env_temp", "env_humi", "env_pressure",
+                    }
+                    and default_settings["cooldown_s"] == 300
+                    and default_settings["notify_on_recover"] is False
+                    and default_settings["offline_threshold_s"] >= 1,
+                    "default personal notification settings",
+                )
+                saved_settings = await data("PUT", prefix + "/notify-settings", {
+                    "enabled": True, "event_kinds": ["sos", "fall", "tachy"],
+                    "cooldown_s": 60, "notify_on_recover": True,
+                })
+                check(
+                    saved_settings["event_kinds"] == ["sos", "fall", "tachy"]
+                    and saved_settings["cooldown_s"] == 60
+                    and saved_settings["notify_on_recover"] is True,
+                    "personal notification settings update",
+                )
+                await request("PUT", prefix + "/notify-settings", {"enabled": True, "event_kinds": ["sos"], "cooldown_s": 120}, expected=422)
+                await request("PUT", prefix + "/notify-settings", {"enabled": True, "event_kinds": ["bogus"], "cooldown_s": 300}, expected=422)
+                check(True, "invalid subscription values rejected")
+                account = await data("GET", "/api/notify-channels")
+                check(
+                    "wechat" in account and account["channels"] == []
+                    and account["wechat"]["configured"] is False
+                    and account["wechat"]["bound"] is False,
+                    "notification account wrapper and disabled wechat status",
+                )
+                channel = await data("POST", "/api/notify-channels", {
+                    "provider": "feishu", "name": "隔离测试推送",
+                    "target": "https://example.com/ecg-contract-fixture",
+                    "secret": "", "scope": "urgent", "enabled": False,
+                }, expected=201)
+                check(
+                    channel["enabled"] is False and channel["provider"] == "feishu"
+                    and channel["scope"] == "urgent" and channel["has_secret"] is False,
+                    "disabled notification channel creation",
+                )
+                updated_channel = await data("PUT", f"/api/notify-channels/{channel['id']}", {
+                    "provider": "feishu", "name": "已更新推送",
+                    "target": "https://example.com/ecg-contract-fixture",
+                    "secret": "", "scope": "all", "enabled": False,
+                })
+                check(
+                    updated_channel["name"] == "已更新推送" and updated_channel["scope"] == "all",
+                    "notification channel update",
+                )
+                listed_channels = (await data("GET", "/api/notify-channels"))["channels"]
+                check(any(item["id"] == channel["id"] for item in listed_channels), "account notification channel list")
+                check(
+                    (await data("GET", "/api/notify-logs", query={"channel_id": 0, "limit": 10}))["logs"] == [],
+                    "wechat-only log filter accepts channel_id=0",
+                )
+                viewer_name = "viewer_" + secrets.token_hex(4)
+                viewer_password = secrets.token_urlsafe(24)
+                viewer_registered = await data("POST", "/api/auth/register", {
+                    "username": viewer_name, "password": viewer_password, "display_name": "只读家人",
+                }, auth=False)
+                await data("POST", prefix + "/members", {"username": viewer_name, "role": "viewer"}, expected=201)
+                viewer_headers = {"Authorization": "Bearer " + viewer_registered["token"]}
+                viewer_settings = await http.get(prefix + "/notify-settings", headers=viewer_headers)
+                check(
+                    viewer_settings.status_code == 200 and len(viewer_settings.json()["event_kinds"]) == 11,
+                    "viewer reads own notification settings",
+                )
+                viewer_update = await http.put(prefix + "/notify-settings", headers=viewer_headers, json={
+                    "enabled": False, "event_kinds": ["sos"], "cooldown_s": 900, "notify_on_recover": False,
+                })
+                check(
+                    viewer_update.status_code == 200
+                    and viewer_update.json()["event_kinds"] == ["sos"]
+                    and viewer_update.json()["cooldown_s"] == 900,
+                    "viewer can update own notification settings",
+                )
+                await data("DELETE", f"/api/notify-channels/{channel['id']}")
+                check(
+                    not any(item["id"] == channel["id"] for item in (await data("GET", "/api/notify-channels"))["channels"]),
+                    "notification channel deletion",
+                )
                 reader, writer = await asyncio.open_connection("127.0.0.1", tcp_port)
                 device = LoopbackDevice(protocol, reader, writer)
                 await device.send(protocol.HELLO, {"id": device_id, "token": device_token, "boot_id": "smoke-boot", "net": "4g", "fs": 250, "n": 50, "fw": "smoke", "cfg_ver": config["config_shadow"]["desired"]["cfg_ver"], "cap": list(protocol.CAPABILITIES)})
@@ -354,8 +446,16 @@ async def run(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", required=True)
-    parser.add_argument("--api-module")
+    parser.add_argument(
+        "--backend",
+        default=str(Path(__file__).resolve().parents[2] / "server"),
+        help="supplied backend server directory (defaults to the sibling Web/server)",
+    )
+    parser.add_argument(
+        "--api-module",
+        default=str(Path(__file__).resolve().parents[1] / "dashboard" / "assets" / "api.js"),
+        help="frontend ApiClient module (defaults to this dashboard build)",
+    )
     options = parser.parse_args()
     try:
         asyncio.run(run(options))

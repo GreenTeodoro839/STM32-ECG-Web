@@ -1,7 +1,7 @@
 /** Explicit, browser-local demonstration data. Never used as a live-data fallback. */
 import { ApiError } from './api.js';
 
-const STORAGE_KEY = 'xinji.ecg.demo.v2';
+const STORAGE_KEY = 'xinji.ecg.demo.v3';
 const clone = value => JSON.parse(JSON.stringify(value));
 const now = () => Date.now();
 const MEMBER_ROLES = ['viewer', 'manager'];
@@ -17,244 +17,120 @@ function randomHex(bytes = 12) {
 }
 const DEFAULT_CONFIG = { cfg_ver: 1, thr_low: 50, thr_high: 120, notch_50hz: true, fs: 250, fall_sens: 'medium', temp_high: 32, temp_low: 14, humi_high: 80 };
 const CONFIG_KEYS = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
-const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状标记', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压变化', offline: '设备离线', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
+const LABELS = { tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐', lead_off: '导联脱落', symptom: '症状打标', env_temp: '环境温度异常', env_humi: '环境湿度异常', env_pressure: '气压骤变预警', offline: '设备离线', sos: 'SOS 紧急呼叫', fall: '跌倒告警' };
 const RHYTHM_LABELS = { 0: '未知', 1: '窦性心律正常', 2: '心动过速', 3: '心动过缓', 4: '心律不齐 / 疑似早搏', 5: '导联脱落 / 无信号' };
 
-// These templates are copied field-for-field from the supplied backend rules.py / notifier.py.
-const baseRule = { enabled: true, preset_key: null, severity: 'warn', trigger_type: 'event', event_kinds: ['sos', 'fall'], offline_s: 60, cooldown_s: 60, notify_on_recover: false, title_template: '', message_template: '', channel_ids: [] };
-const PRESETS = [
-  {
-    "preset_key": "sos_fall",
-    "name": "SOS / 跌倒急救推送",
-    "description": "设备上报 SOS 呼救或跌倒事件时立即推送急救通知。",
-    "enabled": true,
-    "severity": "critical",
-    "trigger_type": "event",
-    "event_kinds": [
-      "sos",
-      "fall"
-    ],
-    "offline_s": null,
-    "cooldown_s": 30,
-    "notify_on_recover": false,
-    "title_template": "【#BED_NAME#】紧急： #KIND#",
-    "message_template": "#TIME# #BED_NAME# 发生 #KIND#（患者 #PATIENT_NOTE#），当前心率 #HR# bpm，姿态 #POSTURE#，请立即查看！",
-    "channel_ids": []
-  },
-  {
-    "preset_key": "hr_rhythm",
-    "name": "心率与心律异常推送",
-    "description": "设备本地判定心动过速、心动过缓或心律异常并上报事件时推送通知。",
-    "enabled": true,
-    "severity": "high",
-    "trigger_type": "event",
-    "event_kinds": [
-      "tachy",
-      "brady",
-      "arrhythmia"
-    ],
-    "offline_s": null,
-    "cooldown_s": 120,
-    "notify_on_recover": true,
-    "title_template": "【#BED_NAME#】#RULE_NAME#",
-    "message_template": "#TIME# 设备上报 #KIND#（#STATE#），心率 #HR# bpm（R-R #RR# ms，信号质量 #SQI#），姿态 #POSTURE#，体动 #MOTION#。",
-    "channel_ids": []
-  },
-  {
-    "preset_key": "lead_env",
-    "name": "导联脱落与环境预警推送",
-    "description": "设备上报导联脱落或温度、湿度、气压异常事件时推送通知。",
-    "enabled": true,
-    "severity": "warn",
-    "trigger_type": "event",
-    "event_kinds": [
-      "lead_off",
-      "env_temp",
-      "env_humi",
-      "env_pressure"
-    ],
-    "offline_s": null,
-    "cooldown_s": 300,
-    "notify_on_recover": true,
-    "title_template": "【#BED_NAME#】#RULE_NAME#",
-    "message_template": "#TIME# 设备上报 #KIND#（#STATE#），室温 #TEMP#°C、湿度 #HUMI#%、气压 #PRESSURE# hPa，环境评级 #ENV_LEVEL#，信号质量 #SQI#。",
-    "channel_ids": []
-  },
-  {
-    "preset_key": "link_offline",
-    "name": "设备离线守卫",
-    "description": "设备离线超过 60 秒时推送通知，恢复在线后自动解除并推送恢复通知。",
-    "enabled": true,
-    "severity": "warn",
-    "trigger_type": "offline",
-    "event_kinds": [],
-    "offline_s": 60,
-    "cooldown_s": 300,
-    "notify_on_recover": true,
-    "title_template": "【#BED_NAME#】#RULE_NAME#",
-    "message_template": "#TIME# 设备 #DEVICE_ID# 的离线告警已#STATE#，已离线 #OFFLINE_S# 秒，请检查设备供电与 4G 信号。",
-    "channel_ids": []
+const NOTIFY_KIND_KEYS = ['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'offline', 'symptom', 'env_temp', 'env_humi', 'env_pressure'];
+const NOTIFY_COOLDOWNS = [60, 300, 900];
+const NOTIFY_PROVIDERS = ['serverchan', 'wecom', 'dingtalk', 'feishu'];
+const PROVIDER_RESPONSE = {
+  serverchan: '{"code":0,"message":"","data":{"pushid":"demo"}}',
+  wecom: '{"errcode":0,"errmsg":"ok"}',
+  dingtalk: '{"errcode":0,"errmsg":"ok"}',
+  feishu: '{"code":0,"msg":"success","data":{}}',
+};
+const EVENT_PHRASES = {
+  sos: '患者触发紧急求助，请立即确认安全。',
+  fall: '检测到疑似跌倒（冲击 3.4 g），请立即确认患者安全。',
+  tachy: '心率 128 bpm，超过设备设定上限 120 bpm。',
+  brady: '心率 46 bpm，低于设备设定下限 50 bpm。',
+  arrhythmia: '检测到疑似早搏或节律异常，请留意。',
+  lead_off: '电极接触中断，当前无有效心电信号，请检查贴片。',
+  offline: '设备已离线超过 60 秒，请检查供电与 4G 信号。',
+  symptom: '患者记录：身体不适。',
+  env_temp: '室温 33.2 °C，环境评级：异常。',
+  env_humi: '湿度 86 %，环境评级：预警。',
+  env_pressure: '气压 1 小时内变化 -6.2 hPa。',
+};
+
+function defaultSubscription(deviceId = '') {
+  return {
+    device_id: String(deviceId || ''),
+    enabled: true,
+    event_kinds: [...NOTIFY_KIND_KEYS],
+    cooldown_s: 300,
+    notify_on_recover: false,
+    offline_threshold_s: 60,
+    updated_at_ms: 0,
+  };
+}
+function defaultWechat(timestamp = now()) {
+  return {
+    configured: true,
+    push_configured: true,
+    bound: true,
+    openid_masked: 'oDemo***8888',
+    push_enabled: true,
+    scope: 'urgent',
+    quota_exhausted: false,
+    template_id: 'DEMO_SUBSCRIBE_TEMPLATE',
+    miniprogram_state: 'formal',
+    last_push_at_ms: null,
+    last_push_ok: null,
+    last_push_errcode: null,
+    last_push_error: null,
+    created_at_ms: timestamp,
+    updated_at_ms: timestamp,
+  };
+}
+function dueDate(ms) {
+  return new Date(ms).toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+function composeDemoMessage(device, kind = 'test', state = 'test', timestamp = now()) {
+  const bed = device?.bed_name || device?.device_id || '客厅监护';
+  const time = dueDate(timestamp);
+  if (kind === 'test') {
+    return {
+      title: `【${bed}】心迹测试提醒`,
+      message: `【${bed}】心迹测试提醒\n${time}\n这是一条测试提醒，收到即表示推送方式配置正确。`,
+    };
   }
-];
-const NOTIFY_PRESETS = [
-  {
-    "preset_key": "bark",
-    "name": "Bark（iOS 推送）",
-    "description": "GET 请求，标题与正文直接拼接在 URL 路径中。",
-    "url": "https://api.day.app/YOUR_KEY/#TITLE#/#MESSAGE#?group=ECG监护",
-    "request_method": "GET",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "wecom",
-    "name": "企业微信群机器人",
-    "description": "POST JSON 到群机器人 webhook。",
-    "url": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY",
-    "request_method": "POST",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "{\"msgtype\":\"text\",\"text\":{\"content\":\"#TITLE#\\n#MESSAGE#\"}}",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "feishu",
-    "name": "飞书自定义机器人",
-    "description": "POST JSON 到飞书群机器人 webhook。",
-    "url": "https://open.feishu.cn/open-apis/bot/v2/hook/YOUR_TOKEN",
-    "request_method": "POST",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "{\"msg_type\":\"text\",\"content\":{\"text\":\"#TITLE#\\n#MESSAGE#\"}}",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "dingtalk",
-    "name": "钉钉群机器人",
-    "description": "POST JSON 到钉钉群机器人 webhook。",
-    "url": "https://oapi.dingtalk.com/robot/send?access_token=YOUR_TOKEN",
-    "request_method": "POST",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "{\"msgtype\":\"text\",\"text\":{\"content\":\"#TITLE#\\n#MESSAGE#\"}}",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "telegram",
-    "name": "Telegram Bot",
-    "description": "POST JSON 到 Telegram Bot API sendMessage。",
-    "url": "https://api.telegram.org/botYOUR_BOT_TOKEN/sendMessage",
-    "request_method": "POST",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "{\"chat_id\":\"YOUR_CHAT_ID\",\"text\":\"#TITLE#\\n#MESSAGE#\"}",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "pushplus",
-    "name": "PushPlus 微信推送",
-    "description": "GET 请求，标题与正文作为查询参数。",
-    "url": "https://www.pushplus.plus/send?token=YOUR_TOKEN&title=#TITLE#&content=#MESSAGE#&template=html",
-    "request_method": "GET",
-    "request_type": "json",
-    "request_headers": {},
-    "request_body": "",
-    "verify_tls": true
-  },
-  {
-    "preset_key": "webhook",
-    "name": "通用 Webhook",
-    "description": "POST 结构化 JSON 到任意自建服务。",
-    "url": "https://example.com/ecg-webhook",
-    "request_method": "POST",
-    "request_type": "json",
-    "request_headers": {
-      "X-Source": "ECG-IoT"
-    },
-    "request_body": "{\"title\":\"#TITLE#\",\"message\":\"#MESSAGE#\",\"device_id\":\"#DEVICE_ID#\",\"bed_name\":\"#BED_NAME#\",\"rule_name\":\"#RULE_NAME#\",\"severity\":\"#SEVERITY#\",\"kind\":\"#KIND#\",\"state\":\"#STATE#\",\"hr\":#HR#,\"time\":\"#TIME#\"}",
-    "verify_tls": true
+  const title = `【${bed}】${LABELS[kind] || '健康提醒'}`;
+  const phrase = state === 'off' ? '相关提醒已恢复。' : (EVENT_PHRASES[kind] || '请打开心迹查看详情。');
+  return { title, message: `${title}\n${time}\n${phrase}` };
+}
+function validateDemoNotifySettings(input = {}) {
+  const kinds = [];
+  const rawKinds = input.event_kinds === undefined ? NOTIFY_KIND_KEYS : input.event_kinds;
+  if (!Array.isArray(rawKinds)) throw new ApiError('event_kinds 必须是事件类型数组。', 422);
+  for (const raw of rawKinds) {
+    const kind = String(raw || '').trim();
+    if (!NOTIFY_KIND_KEYS.includes(kind)) throw new ApiError(`不支持的事件类型: ${kind || '(空)'}`, 422);
+    if (!kinds.includes(kind)) kinds.push(kind);
   }
-];
-const NOTIFY_TOKENS = [
-  {
-    "tag": "#TITLE#",
-    "label": "规则渲染后的标题"
-  },
-  {
-    "tag": "#MESSAGE#",
-    "label": "规则渲染后的正文"
-  },
-  {
-    "tag": "#BED_NAME#",
-    "label": "床位名称"
-  },
-  {
-    "tag": "#DEVICE_ID#",
-    "label": "设备 ID"
-  },
-  {
-    "tag": "#PATIENT_NOTE#",
-    "label": "患者备注"
-  },
-  {
-    "tag": "#RULE_NAME#",
-    "label": "规则名称"
-  },
-  {
-    "tag": "#SEVERITY#",
-    "label": "严重级别"
-  },
-  {
-    "tag": "#KIND#",
-    "label": "事件类型"
-  },
-  {
-    "tag": "#STATE#",
-    "label": "触发 或 恢复"
-  },
-  {
-    "tag": "#TIME#",
-    "label": "本地时间 YYYY-MM-DD HH:mm:ss"
-  },
-  {
-    "tag": "#TIMESTAMP#",
-    "label": "Unix 毫秒时间戳"
-  },
-  {
-    "tag": "#HR#",
-    "label": "当前心率 bpm"
-  },
-  {
-    "tag": "#RR#",
-    "label": "R-R 间期 ms"
-  },
-  {
-    "tag": "#SQI#",
-    "label": "信号质量 0~100"
-  },
-  {
-    "tag": "#POSTURE#",
-    "label": "当前体位中文标签"
-  },
-  {
-    "tag": "#MOTION#",
-    "label": "体动强度 0~100"
-  },
-  {
-    "tag": "#TEMP#",
-    "label": "环境温度 °C"
-  },
-  {
-    "tag": "#HUMI#",
-    "label": "环境湿度 %"
-  },
-  {
-    "tag": "#PRESSURE#",
-    "label": "气压 hPa"
+  const cooldown = Number(input.cooldown_s === undefined ? 300 : input.cooldown_s);
+  if (!NOTIFY_COOLDOWNS.includes(cooldown)) throw new ApiError('cooldown_s 必须是 60、300 或 900。', 422);
+  return {
+    enabled: input.enabled === undefined ? true : Boolean(input.enabled),
+    event_kinds: kinds,
+    cooldown_s: cooldown,
+    notify_on_recover: Boolean(input.notify_on_recover),
+  };
+}
+function validateDemoChannel(input = {}) {
+  const provider = String(input.provider || '');
+  if (!NOTIFY_PROVIDERS.includes(provider)) throw new ApiError('请选择推送平台。', 422);
+  const name = String(input.name || '').trim();
+  if (!name || name.length > 128) throw new ApiError('请填写 1–128 字的推送方式名称。', 422);
+  const target = String(input.target || '').trim();
+  if (!target || target.length > 1024) throw new ApiError('请填写有效的推送地址或 SendKey。', 422);
+  const httpUrl = value => {
+    try {
+      const url = new URL(value);
+      return ['http:', 'https:'].includes(url.protocol) && Boolean(url.hostname);
+    } catch { return false; }
+  };
+  if (provider === 'serverchan') {
+    if (!httpUrl(target) && !/^[A-Za-z0-9_-]{8,128}$/.test(target)) throw new ApiError('Server酱 SendKey 格式不正确。', 422);
+  } else if (!httpUrl(target)) {
+    throw new ApiError('Webhook 地址必须是 http(s) URL。', 422);
   }
-];
+  const secret = String(input.secret || '').trim();
+  if (secret.length > 255) throw new ApiError('加签密钥最多 255 字。', 422);
+  const scope = input.scope === undefined ? 'all' : String(input.scope);
+  if (!['urgent', 'all'].includes(scope)) throw new ApiError('接收级别只能是 urgent 或 all。', 422);
+  return { provider, name, target, secret, scope, enabled: input.enabled === undefined ? true : Boolean(input.enabled) };
+}
 
 /**
  * Synthetic P–QRS–T waveform; units are raw 12-bit ADC counts, not millivolts.
@@ -329,14 +205,21 @@ function seedData() {
       duration_s: ongoing ? (timestamp - tStart) / 1000 : kind === 'symptom' ? 0 : 18 + (index % 5) * 7,
       hr_trigger: kind === 'tachy' ? 126 : kind === 'brady' ? 48 : 74,
       hr_min: kind === 'brady' ? 46 : 68, hr_max: kind === 'tachy' ? 129 : 82,
-      meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : kind === 'offline' ? { offline_s: 88, rule_name: '设备离线守卫' } : {},
+      meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : kind === 'offline' ? { offline_s: 88 } : {},
       has_wave: !['env_temp', 'offline'].includes(kind), has_acc: false,
       ack_by: acknowledged ? '演示访客' : null, ack_at_ms: acknowledged ? tStart + 65000 : null,
       ack_note: acknowledged ? '已查看本次记录。' : null, ack_latency_s: acknowledged ? 65 : null,
     };
   });
-  const rules = Object.fromEntries(devices.map((device, index) => [device.device_id, [0, 1, 3].map((preset, j) => ({ ...clone(PRESETS[preset]), id: index * 10 + j + 1, device_id: device.device_id, created_at_ms: timestamp - 86400000, updated_at_ms: timestamp - 86400000 }))]));
-  return { version: 2, created_at_ms: timestamp, devices, events, rules };
+  const notify_settings = Object.fromEntries(devices.map(device => [device.device_id, defaultSubscription(device.device_id)]));
+  return {
+    version: 3,
+    created_at_ms: timestamp,
+    devices,
+    events,
+    notify_settings,
+    notifications: { wechat: defaultWechat(timestamp), channels: [], logs: [] },
+  };
 }
 
 export class DemoClient {
@@ -347,12 +230,22 @@ export class DemoClient {
     this._pending = new Set();
     let persisted;
     try { persisted = JSON.parse(globalThis.localStorage?.getItem(STORAGE_KEY) || 'null'); } catch { persisted = null; }
-    this._data = persisted?.version === 2 && Array.isArray(persisted.devices) && Array.isArray(persisted.events) && persisted.rules ? persisted : seedData();
-    if (!this._data.notification_accounts || typeof this._data.notification_accounts !== 'object') this._data.notification_accounts = {};
-    this._data.notification_schema = 2;
+    this._data = persisted?.version === 3 && Array.isArray(persisted.devices) && Array.isArray(persisted.events)
+      && persisted.notify_settings && persisted.notifications ? persisted : seedData();
+    const deviceIds = new Set(this._data.devices.map(device => device.device_id));
+    if (!this._data.notify_settings || typeof this._data.notify_settings !== 'object') this._data.notify_settings = {};
+    for (const deviceId of Object.keys(this._data.notify_settings)) if (!deviceIds.has(deviceId)) delete this._data.notify_settings[deviceId];
+    for (const device of this._data.devices) {
+      if (!this._data.notify_settings[device.device_id]) this._data.notify_settings[device.device_id] = defaultSubscription(device.device_id);
+    }
+    const storedNotifications = this._data.notifications && typeof this._data.notifications === 'object' ? this._data.notifications : {};
+    this._data.notifications = {
+      wechat: { ...defaultWechat(this._data.created_at_ms || now()), ...(storedNotifications.wechat || {}) },
+      channels: Array.isArray(storedNotifications.channels) ? storedNotifications.channels : [],
+      logs: Array.isArray(storedNotifications.logs) ? storedNotifications.logs : [],
+    };
     const existingMembers = this._data.members && typeof this._data.members === 'object' ? this._data.members : null;
     this._data.members = existingMembers || {};
-    const deviceIds = new Set(this._data.devices.map(device => device.device_id));
     for (const deviceId of Object.keys(this._data.members)) if (!deviceIds.has(deviceId)) delete this._data.members[deviceId];
     for (const device of this._data.devices) {
       const list = Array.isArray(this._data.members[device.device_id]) ? this._data.members[device.device_id] : (this._data.members[device.device_id] = []);
@@ -366,7 +259,11 @@ export class DemoClient {
     if (!this._data.shares || typeof this._data.shares !== 'object') this._data.shares = {};
     for (const deviceId of Object.keys(this._data.shares)) if (!deviceIds.has(deviceId)) delete this._data.shares[deviceId];
     for (const device of this._data.devices) if (!Array.isArray(this._data.shares[device.device_id])) this._data.shares[device.device_id] = [];
-    this._sequence = Math.max(now(), ...Object.values(this._data.rules).flat().map(rule => Number(rule.id) || 0));
+    this._sequence = Math.max(
+      now(),
+      ...this._data.notifications.channels.map(channel => Number(channel.id) || 0),
+      ...this._data.notifications.logs.map(log => Number(log.id) || 0),
+    );
     for (const device of this._data.devices) {
       if (device.iotda_host === undefined) device.iotda_host = '';
       if (device.iotda_port === undefined) device.iotda_port = 1883;
@@ -384,18 +281,16 @@ export class DemoClient {
     const age = now() - this._data.created_at_ms;
     if (age > 86400000) {
       for (const event of this._data.events) for (const field of ['t_start_ms', 't_end_ms', 'ack_at_ms']) if (event[field] != null) event[field] += age;
+      for (const log of this._data.notifications.logs) if (log.created_at_ms != null) log.created_at_ms += age;
+      if (this._data.notifications.wechat.last_push_at_ms != null) this._data.notifications.wechat.last_push_at_ms += age;
       this._data.created_at_ms = now();
     }
     this._persist();
   }
   _persist() { try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(this._data)); } catch { /* Private browsing and storage quota must not break the demo. */ } }
-  _notificationAccount() {
-    const key = `user:${this.user?.username || 'demo'}`;
-    return this._data.notification_accounts[key] ||= { channels: [], logs: [] };
-  }
   _channel(id) {
-    const channel = this._notificationAccount().channels.find(item => item.id === Number(id));
-    if (!channel) throw new ApiError('通知渠道不存在或无权使用。', 404);
+    const channel = this._data.notifications.channels.find(item => item.id === Number(id));
+    if (!channel) throw new ApiError('推送方式不存在或无权使用。', 404);
     return channel;
   }
   _device(id) {
@@ -438,6 +333,12 @@ export class DemoClient {
   _later(fn, delay) {
     const timer = setTimeout(() => { this._pending.delete(timer); fn(); }, delay);
     this._pending.add(timer); return timer;
+  }
+  _pushLog(entry) {
+    const logs = this._data.notifications.logs;
+    logs.unshift({ ...entry, id: ++this._sequence, created_at_ms: now(), simulated: true });
+    this._data.notifications.logs = logs.slice(0, 500);
+    this._persist();
   }
   async health() { return { ok: true, ts_ms: now(), devices_online: this._data.devices.filter(device => device.online).length, devices_total: this._data.devices.length }; }
   async authConfig() { return { allow_register: true }; }
@@ -487,7 +388,7 @@ export class DemoClient {
     if (!isOwner && Number(userId) === Number(this.user.id)) {
       this._data.devices = this._data.devices.filter(item => item.device_id !== id);
       this._data.events = this._data.events.filter(event => event.device_id !== id);
-      delete this._data.rules[id];
+      delete this._data.notify_settings[id];
       delete this._data.members[id];
       delete this._data.shares[id];
     }
@@ -678,83 +579,109 @@ export class DemoClient {
     if (!this._device(id).link.last_frame_ms) return [];
     return [{ id: 2, device_id: id, ts_ms: this._data.created_at_ms - 1300000, event: 'backfill_complete', batch_id: 'demo-sync-01', blocks: 64, pending_blocks: 0, detail: { boot_id: `demo-boot-${id}`, filled_from_ms: this._data.created_at_ms - 1320000, filled_to_ms: this._data.created_at_ms - 1307200, sync_pct: 100 } }, { id: 1, device_id: id, ts_ms: this._data.created_at_ms - 1310000, event: 'backfill_start', batch_id: 'demo-sync-01', blocks: null, pending_blocks: 64, detail: { boot_id: `demo-boot-${id}`, first_wall_ms: this._data.created_at_ms - 1320000 } }].slice(0, limit);
   }
-  async getRules(id) { this._device(id); return clone(this._data.rules[id] || []); }
-  async getPresets() { return { presets: clone(PRESETS) }; }
-  async saveRule(id, rule) {
-    this._requireRole(id);
-    if (!String(rule.name || '').trim()) throw new ApiError('请填写规则名称。', 422);
-    const rules = this._data.rules[id] || (this._data.rules[id] = []);
-    let existing = rule.id != null ? rules.find(item => item.id === Number(rule.id)) : null;
-    if (rule.id != null && !existing) throw new ApiError('规则不存在。', 404);
-    const result = { ...clone(baseRule), ...clone(rule), id: existing?.id || ++this._sequence, device_id: id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
-    const kinds = ['sos', 'fall', 'tachy', 'brady', 'arrhythmia', 'lead_off', 'symptom', 'env_temp', 'env_humi', 'env_pressure'];
-    if (!['event', 'offline'].includes(result.trigger_type) || !['info', 'warn', 'high', 'critical'].includes(result.severity)) throw new ApiError('触发方式或事件等级无效。', 422);
-    if (!Number.isInteger(result.cooldown_s) || result.cooldown_s < 0 || result.cooldown_s > 604800) throw new ApiError('再次提醒间隔超出范围。', 422);
-    if (result.name.length > 128 || (result.title_template || '').length > 255 || (result.message_template || '').length > 4000) throw new ApiError('规则名称或通知内容超出长度限制。', 422);
-    if (result.trigger_type === 'event') {
-      result.event_kinds = [...new Set((result.event_kinds || []).map(String).filter(Boolean))];
-      if (!result.event_kinds.length) throw new ApiError('请至少选择一个设备上报事件。', 422);
-      if (result.event_kinds.some(kind => !kinds.includes(kind))) throw new ApiError('不支持的端侧事件类型。', 422);
-      result.offline_s = null;
-    } else {
-      result.event_kinds = [];
-      result.offline_s = Number(result.offline_s ?? 60);
-      if (!Number.isInteger(result.offline_s) || result.offline_s < 1 || result.offline_s > 2592000) throw new ApiError('离线超时必须是正整数秒。', 422);
-    }
-    result.channel_ids = [...new Set((result.channel_ids || []).map(Number))];
-    const owned = new Set(this._notificationAccount().channels.map(channel => channel.id));
-    if (result.channel_ids.some(channelId => !owned.has(channelId))) throw new ApiError('通知渠道不存在或无权使用，已保留原有绑定，请由渠道拥有者调整。', 422);
-    if (existing) rules.splice(rules.indexOf(existing), 1, result); else rules.push(result);
-    this._persist(); return clone(result);
+
+  // -- personal notification settings ------------------------------------ //
+  async getNotifySettings(id) {
+    this._device(id);
+    return clone(this._data.notify_settings[id] || defaultSubscription(id));
   }
-  async deleteRule(id, ruleId) {
-    this._requireRole(id);
-    const rules = this._data.rules[id] || [];
-    const index = rules.findIndex(rule => rule.id === Number(ruleId));
-    if (index < 0) throw new ApiError('规则不存在。', 404);
-    rules.splice(index, 1); this._persist(); return { ok: true };
+  async saveNotifySettings(id, settings = {}) {
+    this._device(id);
+    const fields = validateDemoNotifySettings(settings);
+    const row = { device_id: id, ...fields, offline_threshold_s: 60, updated_at_ms: now() };
+    this._data.notify_settings[id] = row;
+    this._persist();
+    return clone(row);
   }
-  async getNotifyPresets() { return { presets: clone(NOTIFY_PRESETS), placeholders: clone(NOTIFY_TOKENS), tokens: clone(NOTIFY_TOKENS) }; }
-  async getChannels() { return clone(this._notificationAccount().channels); }
-  async saveChannel(channel) {
-    const account = this._notificationAccount();
+
+  // -- account-level notification channels ------------------------------- //
+  async getChannels() {
+    return { wechat: clone(this._data.notifications.wechat), channels: clone(this._data.notifications.channels) };
+  }
+  async saveChannel(channel = {}) {
+    const fields = validateDemoChannel(channel);
     const existing = channel.id != null ? this._channel(channel.id) : null;
-    const body = {
-      name: String(channel.name || '').trim(), preset_key: channel.preset_key || null, enabled: channel.enabled !== false,
-      url: String(channel.url || '').trim(), request_method: channel.request_method || 'POST', request_type: channel.request_type || 'json',
-      request_headers: clone(channel.request_headers || {}), request_body: String(channel.request_body || ''), verify_tls: channel.verify_tls !== false,
+    const result = {
+      ...fields,
+      id: existing?.id || ++this._sequence,
+      owner_user_id: existing?.owner_user_id ?? this.user.id,
+      has_secret: Boolean(fields.secret),
+      created_at_ms: existing?.created_at_ms || now(),
+      updated_at_ms: now(),
     };
-    let url;
-    try { url = new URL(body.url); } catch { throw new ApiError('通知 URL 必须是 HTTP 或 HTTPS 地址。', 422); }
-    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || body.url.length > 1024) throw new ApiError('通知 URL 必须是 HTTP 或 HTTPS 地址，且不超过 1024 字。', 422);
-    if (!body.name || body.name.length > 128 || (body.preset_key || '').length > 64) throw new ApiError('请填写有效的渠道名称。', 422);
-    if (!['GET', 'POST', 'PUT'].includes(body.request_method) || !['json', 'form', 'text'].includes(body.request_type)) throw new ApiError('请求方法或格式无效。', 422);
-    if (!body.request_headers || Array.isArray(body.request_headers) || typeof body.request_headers !== 'object' || Object.values(body.request_headers).some(value => typeof value !== 'string')) throw new ApiError('请求头必须是字符串键值对象。', 422);
-    if (body.request_body.length > 20000) throw new ApiError('请求正文不能超过 20000 字。', 422);
-    const result = { ...body, id: existing?.id || ++this._sequence, owner_user_id: this.user.id, created_at_ms: existing?.created_at_ms || now(), updated_at_ms: now() };
-    if (existing) account.channels.splice(account.channels.indexOf(existing), 1, result); else account.channels.push(result);
-    this._persist(); return clone(result);
+    if (existing) this._data.notifications.channels.splice(this._data.notifications.channels.indexOf(existing), 1, result);
+    else this._data.notifications.channels.push(result);
+    this._persist();
+    return clone(result);
   }
   async deleteChannel(id) {
     const channel = this._channel(id);
-    const account = this._notificationAccount();
-    account.channels.splice(account.channels.indexOf(channel), 1);
-    for (const rules of Object.values(this._data.rules)) for (const rule of rules) rule.channel_ids = (rule.channel_ids || []).filter(channelId => Number(channelId) !== channel.id);
-    this._persist(); return { ok: true };
+    this._data.notifications.channels.splice(this._data.notifications.channels.indexOf(channel), 1);
+    this._persist();
+    return { ok: true };
   }
   async testChannel(id, { device_id } = {}) {
     const channel = this._channel(id);
-    if (device_id) this._device(device_id);
-    // Local simulation only. Never fetch a channel URL, even when a real URL was entered.
-    const unconfigured = /YOUR_[A-Z_]+/.test(`${channel.url} ${channel.request_body}`);
-    const result = { ok: !unconfigured, status_code: unconfigured ? null : 200, latency_ms: 0, response_preview: unconfigured ? null : '演示模拟：请求已通过本地配置检查，未向任何外部服务发送通知。', error: unconfigured ? '演示校验失败：请先替换预设中的 YOUR_* 配置项。' : null, simulated: true };
-    this._notificationAccount().logs.unshift({ ...result, id: ++this._sequence, channel_id: channel.id, channel_name: channel.name, device_id: device_id || null, rule_name: '通道测试', title: '【ECG 监护】测试通知（演示）', created_at_ms: now() });
-    this._notificationAccount().logs = this._notificationAccount().logs.slice(0, 500);
-    this._persist(); return clone(result);
+    const device = device_id ? this._device(device_id) : this._data.devices[0];
+    // Local simulation only. Never fetch a channel target, even when a real URL was entered.
+    const { title, message } = composeDemoMessage(device, 'test', 'test');
+    const statusCode = 200, latency = 42;
+    const responsePreview = PROVIDER_RESPONSE[channel.provider] || '{"ok":true}';
+    const result = { ok: true, status_code: statusCode, latency_ms: latency, response_preview: responsePreview, message_preview: message, error: null, simulated: true };
+    this._pushLog({
+      channel_id: channel.id, channel_name: channel.name, provider: channel.provider,
+      device_id: device_id || null, event_kind: 'test', state: 'test', title,
+      message_preview: message, ok: true, status_code: statusCode, latency_ms: latency,
+      response_preview: responsePreview, error: null,
+    });
+    return clone(result);
+  }
+  async updateWeChatPreferences(body = {}) {
+    const wechat = this._data.notifications.wechat;
+    if (!wechat.bound) throw new ApiError('尚未绑定微信账号', 404);
+    if (body.scope === undefined && body.push_enabled === undefined) throw new ApiError('至少需要修改一个字段', 422);
+    if (body.scope !== undefined && !['urgent', 'all'].includes(body.scope)) throw new ApiError('scope 只能是 urgent 或 all', 422);
+    if (body.push_enabled === true && !String(body.code || '').trim()) throw new ApiError('开启微信推送需要提供 wx.login 凭证 code', 422);
+    if (body.push_enabled !== undefined) wechat.push_enabled = Boolean(body.push_enabled);
+    if (body.scope !== undefined) wechat.scope = body.scope;
+    if (body.push_enabled === true) wechat.quota_exhausted = false;
+    wechat.updated_at_ms = now();
+    this._persist();
+    return clone(wechat);
+  }
+  async testWeChat({ device_id } = {}) {
+    const wechat = this._data.notifications.wechat;
+    if (!wechat.push_configured) throw new ApiError('服务端未配置微信订阅消息', 503);
+    if (!wechat.bound) throw new ApiError('尚未绑定微信账号', 404);
+    const device = device_id ? this._device(device_id) : this._data.devices[0];
+    const quota = wechat.quota_exhausted;
+    const { title, message } = composeDemoMessage(device, 'test', 'test');
+    const errcode = quota ? 43101 : 0;
+    const error = quota ? '微信返回 43101：用户未授权或一次性订阅次数已用完。' : null;
+    const statusCode = quota ? null : 200;
+    const latency = 42;
+    wechat.last_push_at_ms = now();
+    wechat.last_push_ok = !quota;
+    wechat.last_push_errcode = errcode;
+    wechat.last_push_error = error;
+    wechat.updated_at_ms = now();
+    if (quota) wechat.quota_exhausted = true;
+    const result = { ok: !quota, errcode, errmsg: quota ? 'user refuse to accept the msg' : 'ok', status_code: statusCode, latency_ms: latency, message_preview: message, error, simulated: true };
+    this._pushLog({
+      channel_id: 0, channel_name: '微信订阅消息', provider: 'wechat',
+      device_id: device_id || null, event_kind: 'test', state: 'test', title,
+      message_preview: message, ok: !quota, status_code: statusCode, latency_ms: latency,
+      response_preview: JSON.stringify({ errcode, errmsg: result.errmsg }), error,
+    });
+    return clone(result);
   }
   async getNotifyLogs({ channel_id, device_id, limit = 50 } = {}) {
-    return clone(this._notificationAccount().logs.filter(log => (channel_id == null || channel_id === '' || log.channel_id === Number(channel_id)) && (!device_id || log.device_id === device_id)).slice(0, Math.min(500, Math.max(1, Number(limit) || 50))));
+    const channelFilter = channel_id === undefined || channel_id === null || channel_id === '' ? null : Number(channel_id);
+    return clone(this._data.notifications.logs
+      .filter(log => (channelFilter === null || Number(log.channel_id) === channelFilter) && (!device_id || log.device_id === device_id))
+      .slice(0, Math.min(500, Math.max(1, Number(limit) || 50))));
   }
+
   async createDevice(body = {}) {
     const id = String(body.device_id || `ecg-${(++this._sequence).toString(36).slice(-6)}`).trim();
     if (!/^[A-Za-z0-9_.-]{1,64}$/.test(id)) throw new ApiError('设备 ID 仅支持字母、数字、点、下划线和短横线。', 422);
@@ -772,7 +699,8 @@ export class DemoClient {
       device.link.last_frame_ms = now(); device.link.delay_ms = 38;
       device.config_shadow = { desired: clone(DEFAULT_CONFIG), reported: clone(DEFAULT_CONFIG), sync_state: 'synced' };
     }
-    this._data.devices.push(device); this._data.rules[id] = [];
+    this._data.devices.push(device);
+    this._data.notify_settings[id] = defaultSubscription(id);
     this._data.members[id] = [{ user_id: 0, username: 'demo', display_name: '演示访客', role: 'owner', created_at_ms: now() }];
     this._data.shares[id] = [];
     this._persist();
@@ -804,7 +732,7 @@ export class DemoClient {
     this._requireRole(id, true);
     this._data.devices = this._data.devices.filter(device => device.device_id !== id);
     this._data.events = this._data.events.filter(event => event.device_id !== id);
-    delete this._data.rules[id]; delete this._data.members[id]; delete this._data.shares[id];
+    delete this._data.notify_settings[id]; delete this._data.members[id]; delete this._data.shares[id];
     this._persist(); return { ok: true };
   }
   async getCredentials(id) {
@@ -825,7 +753,7 @@ export class DemoClient {
     const columns = ['timestamp_ms', 'iso_time', 'device', 'hr_bpm', 'rr_ms', 'sqi', 'posture', 'motion_score', 'temp_c', 'humi_pct', 'press_hpa', 'lux', 'env_level', 'net', 'source'];
     const quote = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
     const lines = records.map(row => [row.t_ms, new Date(row.t_ms).toISOString(), id, row.hr, row.rr_ms, row.sqi, row.posture, row.motion_score, row.temp_c, row.humi_pct, row.press_hpa, row.lux, row.env_level, row.net, row.source].map(quote).join(','));
-    return new Blob(['\uFEFF', columns.join(','), '\r\n', lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+    return new Blob(['﻿', columns.join(','), '\r\n', lines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
   }
 
   subscribe(id, { onMessage = () => {}, onState = () => {} } = {}) {

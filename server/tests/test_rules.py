@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from urllib.parse import parse_qs, urlsplit
+import json
+from urllib.parse import urlsplit
 
-import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app import protocol
 from app.api import create_app
-from app.models import kind_label
-from app.rules import validate_rule
+from app.models import NOTIFY_EVENT_KINDS
 from tests.support import (
     AsyncHttpServer,
     FakeClock,
@@ -19,19 +18,6 @@ from tests.support import (
     register_user,
     wait_until,
 )
-
-
-def _live_payload(block_seq: int, hr: int, rhythm: int = 1, sqi: int = 96) -> bytes:
-    return protocol.encode_ecg_live(
-        block_seq=block_seq,
-        hr=hr,
-        rhythm_code=rhythm,
-        sqi=sqi,
-        ecg_flags=0x04,
-        rr_ms=810,
-        beat_count=block_seq + 1,
-        samples=[2048 + ((index * 5) % 40) - 20 for index in range(50)],
-    )
 
 
 async def _prepare(client, app, *, device_id: str = "ecg-rules"):
@@ -44,13 +30,22 @@ async def _prepare(client, app, *, device_id: str = "ecg-rules"):
     return alice, created, clock
 
 
-async def _connect(app, device_id: str, device_token: str) -> TcpDevice:
+async def _connect(app, device_id: str, device_token: str, *, boot: str = "boot-rules") -> TcpDevice:
     dev = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)
-    await dev.hello(device_id, device_token, boot_id="boot-rules", tick_ms=1000)
+    await dev.hello(device_id, device_token, boot_id=boot, tick_ms=1000)
     return dev
 
 
-async def _send_event(dev: TcpDevice, kind: str, *, state: str = "on", uid: str | None = None, tick: int = 2000, hr: int | None = None):
+async def _send_event(
+    dev: TcpDevice,
+    kind: str,
+    *,
+    state: str = "on",
+    uid: str | None = None,
+    tick: int = 2000,
+    hr: int | None = None,
+    meta: dict | None = None,
+):
     payload = {
         "event_uid": uid or f"rule-{kind}-{state}-{tick}",
         "kind": kind,
@@ -61,41 +56,30 @@ async def _send_event(dev: TcpDevice, kind: str, *, state: str = "on", uid: str 
     }
     if hr is not None:
         payload["hr"] = hr
+    if meta is not None:
+        payload["meta"] = meta
     await dev.send_json(protocol.EVENT, payload)
     await asyncio.sleep(0.05)
 
 
-async def _create_rule(client, headers, device_id: str, **fields):
-    payload = {
-        "name": "测试推送规则",
-        "severity": "high",
-        "trigger_type": "event",
-        "event_kinds": ["tachy"],
-        "cooldown_s": 0,
-        "notify_on_recover": False,
-        "title_template": "【#BED_NAME#】#RULE_NAME##STATE#",
-        "message_template": "#TIME# #RULE_NAME# #STATE# #KIND# 心率 #HR#",
-        "channel_ids": [],
-    }
-    payload.update(fields)
-    response = await client.post(
-        f"/api/devices/{device_id}/rules", json=payload, headers=headers
-    )
-    assert response.status_code == 201, response.text
-    return response.json()
-
-
-async def _channel(client, headers, server: AsyncHttpServer, name: str = "测试通道") -> int:
+async def _channel(
+    client,
+    headers,
+    server: AsyncHttpServer,
+    *,
+    name: str,
+    path: str,
+    scope: str = "all",
+) -> int:
     response = await client.post(
         "/api/notify-channels",
         json={
+            "provider": "wecom",
             "name": name,
-            "url": f"{server.url}/hook?state=#STATE#&title=#TITLE#&kind=#KIND#",
-            "request_method": "GET",
-            "request_type": "json",
-            "request_headers": {},
-            "request_body": "",
-            "verify_tls": True,
+            "target": f"{server.url}{path}",
+            "secret": "",
+            "scope": scope,
+            "enabled": True,
         },
         headers=headers,
     )
@@ -103,360 +87,294 @@ async def _channel(client, headers, server: AsyncHttpServer, name: str = "测试
     return int(response.json()["id"])
 
 
-def _logs(store, user_id: int) -> list[dict]:
-    return store.list_notify_logs(int(user_id), limit=50)
-
-
-def _queries(server: AsyncHttpServer) -> list[dict]:
+def _requests(server: AsyncHttpServer, path: str) -> list[dict]:
     return [
-        parse_qs(urlsplit(request["path"]).query) for request in server.requests
+        request
+        for request in server.requests
+        if urlsplit(request["path"]).path == path
     ]
 
 
-async def test_alarm_presets_are_pure_notification_policies(empty_client, empty_app):
-    alice = await register_user(empty_client, "alice", "secret123", "爱丽丝")
-    response = await empty_client.get("/api/alarm-presets", headers=alice["headers"])
-    assert response.status_code == 200
-    presets = response.json()["presets"]
-    assert [item["preset_key"] for item in presets] == [
-        "sos_fall",
-        "hr_rhythm",
-        "lead_env",
-        "link_offline",
-    ]
-    by_key = {item["preset_key"]: item for item in presets}
-    assert by_key["sos_fall"]["event_kinds"] == ["sos", "fall"]
-    assert by_key["sos_fall"]["severity"] == "critical"
-    assert by_key["sos_fall"]["notify_on_recover"] is False
-    assert by_key["hr_rhythm"]["event_kinds"] == ["tachy", "brady", "arrhythmia"]
-    assert by_key["lead_env"]["event_kinds"] == [
-        "lead_off",
-        "env_temp",
-        "env_humi",
-        "env_pressure",
-    ]
-    assert by_key["link_offline"]["trigger_type"] == "offline"
-    assert by_key["link_offline"]["offline_s"] == 60
-    assert by_key["link_offline"]["notify_on_recover"] is True
-    for preset in presets:
-        assert preset["title_template"] and preset["message_template"]
-        # The retired metric-condition engine must not leak into the presets.
-        assert "conditions" not in preset
-        assert "logic" not in preset
-        assert "duration_s" not in preset
-        assert "ignore_motion_artifact" not in preset
+def _content(request: dict) -> str:
+    payload = json.loads(request["body"].decode("utf-8"))
+    return payload["markdown"]["content"]
 
 
-async def test_event_rule_pushes_without_creating_rule_events(
+async def _put_settings(client, headers, device_id: str, **fields):
+    payload = {
+        "enabled": True,
+        "event_kinds": list(NOTIFY_EVENT_KINDS),
+        "cooldown_s": 300,
+        "notify_on_recover": False,
+    }
+    payload.update(fields)
+    return await client.put(
+        f"/api/devices/{device_id}/notify-settings",
+        json=payload,
+        headers=headers,
+    )
+
+
+async def test_personal_notify_settings_defaults_and_independent_updates(
     empty_client, empty_app
 ):
     client = empty_client
-    store = empty_app.state.store
-    alice, created, _clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-event"
+    alice = await register_user(client, "alice", "secret123", "爱丽丝")
+    bob = await register_user(client, "bob")
+    carol = await register_user(client, "carol")
+    created = await create_device(
+        client, alice["headers"], device_id="ecg-notify-settings"
     )
     device_id = created["device"]["device_id"]
-    token = created["device_token"]
-    server = await AsyncHttpServer().start()
-    try:
-        channel_id = await _channel(client, alice["headers"], server)
-        rule = await _create_rule(
-            client,
-            alice["headers"],
-            device_id,
-            name="SOS 推送",
-            severity="critical",
-            event_kinds=["sos", "fall"],
-            cooldown_s=30,
-            channel_ids=[channel_id],
+    for username, role in (("bob", "viewer"), ("carol", "manager")):
+        response = await client.post(
+            f"/api/devices/{device_id}/members",
+            json={"username": username, "role": role},
+            headers=alice["headers"],
         )
-        assert rule["trigger_type"] == "event"
-        assert rule["event_kinds"] == ["sos", "fall"]
-        assert rule["offline_s"] is None
+        assert response.status_code == 201, response.text
 
-        dev = await _connect(empty_app, device_id, token)
-        try:
-            await _send_event(dev, "sos", hr=95)
-            logs = await wait_until(
-                lambda: _logs(store, alice["user"]["id"]),
-                message="event rule notification was never logged",
-            )
-            assert len(logs) == 1
-            query = _queries(server)[0]
-            assert query["state"] == ["触发"]
-            assert query["kind"] == [kind_label("sos")]
-            assert "SOS 推送" in query["title"][0]
+    for account in (alice, bob, carol):
+        response = await client.get(
+            f"/api/devices/{device_id}/notify-settings",
+            headers=account["headers"],
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["device_id"] == device_id
+        assert body["enabled"] is True
+        assert body["event_kinds"] == list(NOTIFY_EVENT_KINDS)
+        assert len(body["event_kinds"]) == 11
+        assert body["cooldown_s"] == 300
+        assert body["notify_on_recover"] is False
+        assert body["offline_threshold_s"] == 60
+        assert body["updated_at_ms"] == 0
 
-            # The device EVENT is the single events row; rules never insert.
-            events = store.list_events(device_id=device_id, limit=20)
-            assert [row["kind"] for row in events] == ["sos"]
-            assert events[0]["source"] == "edge"
-            assert store.list_events(device_id=device_id, kind="rule") == []
-
-            # A retransmission must not duplicate the push.
-            await _send_event(dev, "sos", uid="rule-sos-on-2000", hr=95)
-            await asyncio.sleep(0.1)
-            assert len(_logs(store, alice["user"]["id"])) == 1
-
-            # A non-subscribed event kind is ignored.
-            await _send_event(dev, "tachy", uid="rule-tachy-1", hr=150)
-            await asyncio.sleep(0.1)
-            assert len(_logs(store, alice["user"]["id"])) == 1
-        finally:
-            await dev.close()
-    finally:
-        await server.stop()
-
-
-async def test_live_ecg_never_creates_cloud_alarms_even_with_rules(
-    empty_client, empty_app
-):
-    """High/low HR or lead-off ECG_LIVE frames must stay cloud-silent."""
-    client = empty_client
-    store = empty_app.state.store
-    manager = empty_app.state.manager
-    alice, created, clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-no-cloud"
+    # Every role configures their own row: viewer/manager/owner never collide.
+    bob_update = await _put_settings(
+        client,
+        bob["headers"],
+        device_id,
+        event_kinds=["sos", "fall"],
+        cooldown_s=60,
+        notify_on_recover=True,
     )
-    device_id = created["device"]["device_id"]
-    token = created["device_token"]
-    await _create_rule(
+    assert bob_update.status_code == 200, bob_update.text
+    alice_update = await _put_settings(
         client,
         alice["headers"],
         device_id,
-        name="心率推送",
-        event_kinds=["tachy", "brady", "arrhythmia"],
+        event_kinds=["tachy"],
+        cooldown_s=900,
     )
-    await _create_rule(
+    assert alice_update.status_code == 200
+    carol_update = await _put_settings(
         client,
-        alice["headers"],
+        carol["headers"],
         device_id,
-        name="导联推送",
-        event_kinds=["lead_off"],
+        enabled=False,
+        event_kinds=["offline"],
     )
-    dev = await _connect(empty_app, device_id, token)
-    try:
-        # Sustained tachycardia frames without an EVENT.
-        for index in range(12):
-            clock.advance(1000)
-            await dev.send(
-                protocol.ECG_LIVE,
-                _live_payload(index * 5, hr=155, rhythm=2, sqi=96),
-                tick_ms=2000 + index * 1000,
-            )
-            await asyncio.sleep(0.05)
-        await wait_until(
-            lambda: manager.get(device_id).last_block_seq == 55,
-            message="live frames were not processed",
+    assert carol_update.status_code == 200
+
+    bob_row = (
+        await client.get(
+            f"/api/devices/{device_id}/notify-settings", headers=bob["headers"]
         )
-        # Bradycardia frames.
-        for index in range(12):
-            clock.advance(1000)
-            await dev.send(
-                protocol.ECG_LIVE,
-                _live_payload((12 + index) * 5, hr=40, rhythm=3, sqi=96),
-                tick_ms=14000 + index * 1000,
-            )
-            await asyncio.sleep(0.05)
-        # Lead-off / no-signal frames.
-        for index in range(12):
-            clock.advance(1000)
-            await dev.send(
-                protocol.ECG_LIVE,
-                _live_payload((24 + index) * 5, hr=0, rhythm=5, sqi=5),
-                tick_ms=26000 + index * 1000,
-            )
-            await asyncio.sleep(0.05)
-        await asyncio.sleep(0.2)
-        await manager.heartbeat_tick()
+    ).json()
+    assert bob_row["event_kinds"] == ["sos", "fall"]
+    assert bob_row["cooldown_s"] == 60
+    assert bob_row["notify_on_recover"] is True
+    assert bob_row["updated_at_ms"] > 0
 
-        assert store.list_events(device_id=device_id, limit=50) == []
-        assert _logs(store, alice["user"]["id"]) == []
-        assert manager.get(device_id).active_events == {}
-    finally:
-        await dev.close()
+    alice_row = (
+        await client.get(
+            f"/api/devices/{device_id}/notify-settings", headers=alice["headers"]
+        )
+    ).json()
+    assert alice_row["event_kinds"] == ["tachy"]
+    assert alice_row["cooldown_s"] == 900
+    carol_row = (
+        await client.get(
+            f"/api/devices/{device_id}/notify-settings", headers=carol["headers"]
+        )
+    ).json()
+    assert carol_row["enabled"] is False
+    assert carol_row["event_kinds"] == ["offline"]
+
+    bad_kind = await _put_settings(
+        client, bob["headers"], device_id, event_kinds=["bogus"]
+    )
+    assert bad_kind.status_code == 422
+    bad_cooldown = await _put_settings(
+        client, bob["headers"], device_id, cooldown_s=120
+    )
+    assert bad_cooldown.status_code == 422
+
+    # Removing a member drops their subscription row.
+    removed = await client.delete(
+        f"/api/devices/{device_id}/members/{bob['user']['id']}",
+        headers=alice["headers"],
+    )
+    assert removed.status_code == 200
+    assert (
+        empty_app.state.store.get_notify_subscription(
+            int(bob["user"]["id"]), device_id
+        )
+        is None
+    )
+
+    # Deleting the device drops every remaining subscription row.
+    assert (
+        await client.delete(
+            f"/api/devices/{device_id}", headers=alice["headers"]
+        )
+    ).status_code == 200
+    assert (
+        empty_app.state.store.get_notify_subscription(
+            int(alice["user"]["id"]), device_id
+        )
+        is None
+    )
 
 
-async def test_event_rule_cooldown_and_recovery_notification(
-    empty_client, empty_app
-):
+async def test_event_dispatch_cooldown_scope_and_recovery(empty_client, empty_app):
     client = empty_client
-    store = empty_app.state.store
     alice, created, clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-recover"
+        client, empty_app, device_id="ecg-dispatch"
     )
     device_id = created["device"]["device_id"]
     token = created["device_token"]
+    bob = await register_user(client, "bob")
+    await client.post(
+        f"/api/devices/{device_id}/members",
+        json={"username": "bob", "role": "viewer"},
+        headers=alice["headers"],
+    )
     server = await AsyncHttpServer().start()
     try:
-        channel_id = await _channel(client, alice["headers"], server)
-        await _create_rule(
-            client,
-            alice["headers"],
-            device_id,
-            name="恢复推送",
-            event_kinds=["tachy"],
-            cooldown_s=60,
-            notify_on_recover=True,
-            channel_ids=[channel_id],
+        await _channel(
+            client, alice["headers"], server, name="alice", path="/alice"
         )
+        await _channel(client, bob["headers"], server, name="bob", path="/bob")
+        # alice cools down for 15 minutes, bob only 60 s.
+        assert (await _put_settings(
+            client, alice["headers"], device_id,
+            cooldown_s=900, notify_on_recover=True,
+        )).status_code == 200
+        assert (await _put_settings(
+            client, bob["headers"], device_id,
+            cooldown_s=60, notify_on_recover=False,
+        )).status_code == 200
+
         dev = await _connect(empty_app, device_id, token)
         try:
-            await _send_event(dev, "tachy", uid="tachy-on-1", tick=2100, hr=150)
+            await _send_event(dev, "tachy", uid="tachy-1", tick=2100, hr=150)
             await wait_until(
-                lambda: len(_logs(store, alice["user"]["id"])) == 1,
-                message="trigger notification was not logged",
+                lambda: len(_requests(server, "/alice")) == 1
+                and len(_requests(server, "/bob")) == 1,
+                message="trigger did not reach both members",
             )
-            await _send_event(dev, "tachy", state="off", uid="tachy-on-1", tick=2200)
-            await wait_until(
-                lambda: len(_logs(store, alice["user"]["id"])) == 2,
-                message="recovery notification was not logged",
-            )
-            states = [query["state"][0] for query in _queries(server)]
-            assert states == ["触发", "恢复"]
-            assert _queries(server)[1]["kind"] == ["心动过速"]
+            alice_trigger = _content(_requests(server, "/alice")[0])
+            assert "心动过速" in alice_trigger
+            assert "触发心率 150 bpm" in alice_trigger
 
-            # Cooldown suppresses a re-trigger immediately after recovery.
-            clock.advance(10_000)
-            await _send_event(dev, "tachy", uid="tachy-on-2", tick=2300, hr=151)
-            await asyncio.sleep(0.1)
-            assert len(_logs(store, alice["user"]["id"])) == 2
-
+            # Within alice's 900 s cooldown but past bob's 60 s one.
             clock.advance(61_000)
-            await _send_event(dev, "tachy", uid="tachy-on-3", tick=2400, hr=152)
+            await _send_event(dev, "tachy", uid="tachy-2", tick=2200, hr=151)
             await wait_until(
-                lambda: len(_logs(store, alice["user"]["id"])) == 3,
-                message="rule did not re-trigger after cooldown",
+                lambda: len(_requests(server, "/bob")) == 2,
+                message="bob did not re-trigger after his cooldown",
             )
-            assert [query["state"][0] for query in _queries(server)] == [
-                "触发",
-                "恢复",
-                "触发",
-            ]
+            await asyncio.sleep(0.1)
+            assert len(_requests(server, "/alice")) == 1
+
+            # Cooldown is per (user, kind): brady is a separate bucket.
+            await _send_event(dev, "brady", uid="brady-1", tick=2300, hr=42)
+            await wait_until(
+                lambda: len(_requests(server, "/alice")) == 2
+                and len(_requests(server, "/bob")) == 3,
+                message="per-kind cooldown did not isolate brady",
+            )
+
+            # sos / fall never cool down, even seconds apart.
+            await _send_event(dev, "sos", uid="sos-1", tick=2400, hr=95)
+            await _send_event(dev, "sos", uid="sos-2", tick=2500, hr=96)
+            await wait_until(
+                lambda: len(_requests(server, "/alice")) == 4,
+                message="sos was incorrectly throttled",
+            )
+
+            # Recovery only for members who opted in (alice), never for bob.
+            before_bob = len(_requests(server, "/bob"))
+            clock.advance(1000)
+            await _send_event(
+                dev, "tachy", state="off", uid="tachy-1", tick=2600
+            )
+            await wait_until(
+                lambda: len(_requests(server, "/alice")) == 5,
+                message="recovery notification did not reach alice",
+            )
+            await asyncio.sleep(0.1)
+            recovery = _content(_requests(server, "/alice")[-1])
+            assert "已恢复" in recovery
+            assert "心率已" in recovery
+            assert len(_requests(server, "/bob")) == before_bob
+        finally:
+            await dev.close()
+
+        # ``scope="urgent"`` channels skip routine events but get urgent ones.
+        await _put_settings(
+            client, bob["headers"], device_id,
+            event_kinds=list(NOTIFY_EVENT_KINDS), cooldown_s=60,
+        )
+        await _channel(
+            client, bob["headers"], server,
+            name="bob urgent", path="/bob-urgent", scope="urgent",
+        )
+        dev = await _connect(empty_app, device_id, token, boot="boot-scope")
+        try:
+            await _send_event(dev, "env_temp", uid="env-1", tick=3000)
+            await asyncio.sleep(0.2)
+            assert _requests(server, "/bob-urgent") == []
+            await _send_event(dev, "fall", uid="fall-1", tick=3100)
+            await wait_until(
+                lambda: len(_requests(server, "/bob-urgent")) == 1,
+                message="urgent-scope channel missed a fall",
+            )
         finally:
             await dev.close()
     finally:
         await server.stop()
 
 
-async def test_offline_rule_triggers_and_recovers(empty_client, empty_app):
-    client = empty_client
-    store = empty_app.state.store
-    manager = empty_app.state.manager
-    alice, created, clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-offline"
-    )
-    device_id = created["device"]["device_id"]
-    token = created["device_token"]
-    server = await AsyncHttpServer().start()
-    try:
-        channel_id = await _channel(client, alice["headers"], server)
-        rule = await _create_rule(
-            client,
-            alice["headers"],
-            device_id,
-            name="离线守卫",
-            severity="warn",
-            trigger_type="offline",
-            event_kinds=[],
-            offline_s=5,
-            cooldown_s=0,
-            notify_on_recover=True,
-            channel_ids=[channel_id],
-        )
-        assert rule["offline_s"] == 5
-        assert rule["event_kinds"] == []
-
-        dev = await _connect(empty_app, device_id, token)
-        await dev.close()
-        await wait_until(
-            lambda: manager.get(device_id).online is False,
-            message="device did not go offline",
-        )
-        clock.advance(6000)
-        await manager.heartbeat_tick()
-        row = await wait_until(
-            lambda: (
-                store.list_events(device_id=device_id, kind="offline", limit=5)
-                or [None]
-            )[0],
-            message="offline rule never fired",
-        )
-        assert row["state"] == "on"
-        assert row["source"] == "offline"
-        assert manager.get(device_id).active_events[int(row["id"])]["kind"] == "offline"
-        await wait_until(
-            lambda: len(_logs(store, alice["user"]["id"])) == 1,
-            message="offline trigger notification was not logged",
-        )
-        assert _queries(server)[0]["state"] == ["触发"]
-
-        # A second heartbeat while still offline must not duplicate the event.
-        clock.advance(2000)
-        await manager.heartbeat_tick()
-        assert (
-            len(store.list_events(device_id=device_id, kind="offline", limit=10))
-            == 1
-        )
-
-        recovered_dev = await _connect(empty_app, device_id, token)
-        try:
-            await wait_until(
-                lambda: store.get_event(int(row["id"]))["state"] == "off",
-                message="offline event did not recover after reconnect",
-            )
-            await wait_until(
-                lambda: len(_logs(store, alice["user"]["id"])) == 2,
-                message="offline recovery notification was not logged",
-            )
-            assert [query["state"][0] for query in _queries(server)] == [
-                "触发",
-                "恢复",
-            ]
-            assert manager.get(device_id).active_events == {}
-        finally:
-            await recovered_dev.close()
-    finally:
-        await server.stop()
-
-
-async def test_offline_rule_covers_never_connected_device(
+async def test_offline_guard_never_fires_for_never_connected_device(
     empty_client, empty_app
 ):
     client = empty_client
     store = empty_app.state.store
     manager = empty_app.state.manager
     alice, created, clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-never-online"
+        client, empty_app, device_id="ecg-guard-never"
     )
     device_id = created["device"]["device_id"]
-    await _create_rule(
-        client,
-        alice["headers"],
-        device_id,
-        name="从未上线守卫",
-        trigger_type="offline",
-        event_kinds=[],
-        offline_s=5,
-        cooldown_s=0,
-    )
-    clock.advance(6000)
-    await manager.heartbeat_tick()
-    row = await wait_until(
-        lambda: (
-            store.list_events(device_id=device_id, kind="offline", limit=5)
-            or [None]
-        )[0],
-        message="offline rule never fired for a never-connected device",
-    )
-    assert row["state"] == "on"
-    assert row["source"] == "offline"
-    meta = store.get_event(int(row["id"]))["meta_json"]
-    assert '"offline_s"' in meta
+    server = await AsyncHttpServer().start()
+    try:
+        await _channel(
+            client, alice["headers"], server, name="offline", path="/offline"
+        )
+        clock.advance(600_000)
+        await manager.heartbeat_tick()
+        await asyncio.sleep(0.2)
+        assert store.list_events(device_id=device_id, kind="offline") == []
+        assert _requests(server, "/offline") == []
+        assert manager.get(device_id).dispatcher.offline_event_id is None
+    finally:
+        await server.stop()
 
 
-async def test_offline_event_is_adopted_after_service_restart(tmp_path):
-    settings = build_settings(tmp_path, devices={}, offline_after_s=0.2)
+async def test_offline_guard_triggers_recovers_and_reports_real_duration(tmp_path):
+    settings = build_settings(tmp_path, devices={}, offline_guard_s=5.0)
     app = create_app(settings)
     async with app.router.lifespan_context(app):
         async with AsyncClient(
@@ -464,33 +382,118 @@ async def test_offline_event_is_adopted_after_service_restart(tmp_path):
         ) as http:
             alice = await register_user(http, "alice", "secret123", "爱丽丝")
             created = await create_device(
-                http, alice["headers"], device_id="ecg-rules-restart"
+                http, alice["headers"], device_id="ecg-guard"
             )
             device_id = created["device"]["device_id"]
             token = created["device_token"]
             clock = FakeClock()
             app.state.manager.set_clock(clock)
-            await http.post(
-                f"/api/devices/{device_id}/rules",
-                json={
-                    "name": "重启接管守卫",
-                    "trigger_type": "offline",
-                    "offline_s": 5,
-                    "cooldown_s": 0,
-                    "notify_on_recover": True,
-                },
-                headers=alice["headers"],
+            server = await AsyncHttpServer().start()
+            try:
+                await _channel(
+                    http, alice["headers"], server,
+                    name="离线通道", path="/offline",
+                )
+                assert (await _put_settings(
+                    http, alice["headers"], device_id,
+                    notify_on_recover=True,
+                )).status_code == 200
+
+                dev = await TcpDevice.connect(
+                    "127.0.0.1", app.state.gateway.port
+                )
+                await dev.hello(device_id, token, boot_id="boot-guard", tick_ms=1000)
+                await dev.close()
+                await wait_until(
+                    lambda: app.state.manager.get(device_id).online is False,
+                    message="device did not go offline",
+                )
+                clock.advance(6_000)
+                await app.state.manager.heartbeat_tick()
+                row = await wait_until(
+                    lambda: (
+                        app.state.store.list_events(
+                            device_id=device_id, kind="offline", limit=5
+                        )
+                        or [None]
+                    )[0],
+                    message="offline guard never fired",
+                )
+                assert row["state"] == "on"
+                assert row["source"] == "offline"
+                meta = json.loads(row["meta_json"])
+                assert meta["offline_s"] >= 5
+                await wait_until(
+                    lambda: len(_requests(server, "/offline")) == 1,
+                    message="offline trigger push was not sent",
+                )
+                trigger = _content(_requests(server, "/offline")[0])
+                assert "设备已离线超过" in trigger
+                assert "请检查供电与 4G 信号" in trigger
+
+                clock.advance(2_000)
+                await app.state.manager.heartbeat_tick()
+                assert (
+                    len(
+                        app.state.store.list_events(
+                            device_id=device_id, kind="offline", limit=10
+                        )
+                    )
+                    == 1
+                )
+
+                # Reconnect: close + recovery with the real offline duration.
+                clock.advance(10_000)
+                dev2 = await TcpDevice.connect(
+                    "127.0.0.1", app.state.gateway.port
+                )
+                await dev2.hello(
+                    device_id, token, boot_id="boot-guard", tick_ms=30_000
+                )
+                try:
+                    await wait_until(
+                        lambda: app.state.store.get_event(int(row["id"]))["state"]
+                        == "off",
+                        message="offline event did not close on reconnect",
+                    )
+                    await wait_until(
+                        lambda: len(_requests(server, "/offline")) == 2,
+                        message="offline recovery push was not sent",
+                    )
+                    recovery = _content(_requests(server, "/offline")[-1])
+                    assert "已重新上线" in recovery
+                    assert "请检查供电" not in recovery
+                    assert "本次离线约" in recovery
+                    assert "约 0 秒" not in recovery
+                finally:
+                    await dev2.close()
+            finally:
+                await server.stop()
+
+
+async def test_offline_event_is_adopted_after_service_restart(tmp_path):
+    settings = build_settings(tmp_path, devices={}, offline_guard_s=5.0)
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            alice = await register_user(http, "alice", "secret123", "爱丽丝")
+            created = await create_device(
+                http, alice["headers"], device_id="ecg-guard-restart"
             )
-            dev = await TcpDevice.connect(
-                "127.0.0.1", app.state.gateway.port
-            )
+            device_id = created["device"]["device_id"]
+            token = created["device_token"]
+            clock = FakeClock()
+            app.state.manager.set_clock(clock)
+            dev = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)
             await dev.hello(device_id, token, boot_id="boot-restart", tick_ms=1000)
             await dev.close()
             await wait_until(
                 lambda: app.state.manager.get(device_id).online is False,
                 message="device did not go offline",
             )
-            clock.advance(6000)
+            clock.advance(6_000)
             await app.state.manager.heartbeat_tick()
             row = await wait_until(
                 lambda: (
@@ -499,7 +502,7 @@ async def test_offline_event_is_adopted_after_service_restart(tmp_path):
                     )
                     or [None]
                 )[0],
-                message="offline rule never fired before restart",
+                message="offline guard never fired before restart",
             )
             event_id = int(row["id"])
 
@@ -509,271 +512,93 @@ async def test_offline_event_is_adopted_after_service_restart(tmp_path):
         store = restarted.state.store
         session = manager.get(device_id)
         assert session is not None
-        # restore_active_events() adopts the active offline event.
-        assert session.evaluator.states, "offline rule state was not restored"
-        assert any(
-            state.get("active") and state.get("event_id") == event_id
-            for state in session.evaluator.states.values()
-        )
+        assert session.dispatcher.offline_event_id == event_id
         await manager.heartbeat_tick()
         assert (
             len(store.list_events(device_id=device_id, kind="offline", limit=10))
             == 1
         ), "restored offline event was duplicated"
 
-        dev = await TcpDevice.connect("127.0.0.1", restarted.state.gateway.port)
+        dev = await TcpDevice.connect(
+            "127.0.0.1", restarted.state.gateway.port
+        )
         await dev.hello(device_id, token, boot_id="boot-restart", tick_ms=1000)
         try:
             await wait_until(
                 lambda: store.get_event(event_id)["state"] == "off",
-                message="restored offline event did not recover on reconnect",
+                message="restored offline event did not recover",
             )
         finally:
             await dev.close()
 
 
-async def test_rule_validation_and_crud(
-    empty_client, empty_app
-):
-    client = empty_client
-    alice, created, _clock = await _prepare(
-        client, empty_app, device_id="ecg-rules-crud"
+async def test_removed_rule_endpoints_are_gone(empty_client, empty_app):
+    alice = await register_user(empty_client, "alice", "secret123", "爱丽丝")
+    created = await create_device(
+        empty_client, alice["headers"], device_id="ecg-legacy"
     )
     device_id = created["device"]["device_id"]
-
-    # Legacy condition-engine fields are rejected outright.
-    legacy = await client.post(
-        f"/api/devices/{device_id}/rules",
-        json={
-            "name": "旧规则",
-            "conditions": [{"metric": "hr", "op": ">", "value": 100}],
-            "logic": "AND",
-            "duration_s": 5,
-            "ignore_motion_artifact": True,
-        },
-        headers=alice["headers"],
-    )
-    assert legacy.status_code == 422
-
-    bad_kind = await client.post(
-        f"/api/devices/{device_id}/rules",
-        json={"name": "bad", "event_kinds": ["bogus"]},
-        headers=alice["headers"],
-    )
-    assert bad_kind.status_code == 422
-    empty_kinds = await client.post(
-        f"/api/devices/{device_id}/rules",
-        json={"name": "bad", "trigger_type": "event", "event_kinds": []},
-        headers=alice["headers"],
-    )
-    assert empty_kinds.status_code == 422
-    bad_offline = await client.post(
-        f"/api/devices/{device_id}/rules",
-        json={"name": "bad", "trigger_type": "offline", "offline_s": 0},
-        headers=alice["headers"],
-    )
-    assert bad_offline.status_code == 422
-    bad_trigger = await client.post(
-        f"/api/devices/{device_id}/rules",
-        json={"name": "bad", "trigger_type": "metric"},
-        headers=alice["headers"],
-    )
-    assert bad_trigger.status_code == 422
-
-    rule = await _create_rule(client, alice["headers"], device_id, name="待更新")
-    updated = await client.put(
-        f"/api/devices/{device_id}/rules/{rule['id']}",
-        json={
-            "name": "已更新离线规则",
-            "preset_key": "link_offline",
-            "enabled": False,
-            "severity": "critical",
-            "trigger_type": "offline",
-            "offline_s": 90,
-            "cooldown_s": 300,
-            "notify_on_recover": True,
-            "title_template": "【#BED_NAME#】离线",
-            "message_template": "#STATE# 离线 #OFFLINE_S# 秒",
-            "channel_ids": [],
-        },
-        headers=alice["headers"],
-    )
-    assert updated.status_code == 200, updated.text
-    body = updated.json()
-    assert body["trigger_type"] == "offline"
-    assert body["event_kinds"] == []
-    assert body["offline_s"] == 90
-    assert body["enabled"] is False
-    # Disabled rules are excluded from the live evaluator.
-    assert empty_app.state.manager.get(device_id).evaluator.rules == []
-
-    listing = await client.get(
-        f"/api/devices/{device_id}/rules", headers=alice["headers"]
-    )
-    assert listing.json()["rules"][0] == body
-    deleted = await client.delete(
-        f"/api/devices/{device_id}/rules/{rule['id']}", headers=alice["headers"]
-    )
-    assert deleted.status_code == 200
-    assert (
-        await client.get(f"/api/devices/{device_id}/rules", headers=alice["headers"])
-    ).json() == {"rules": []}
-
-
-def test_validate_rule_normalises_and_rejects_bad_shapes():
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="metric", event_kinds=[], offline_s=None, cooldown_s=0
+    for method, path in (
+        ("get", "/api/alarm-presets"),
+        ("get", "/api/notify-presets"),
+        ("get", f"/api/devices/{device_id}/rules"),
+        ("post", f"/api/devices/{device_id}/rules"),
+    ):
+        response = await getattr(empty_client, method)(
+            path,
+            headers=alice["headers"],
+            **({"json": {"name": "x"}} if method == "post" else {}),
         )
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="event", event_kinds=[], offline_s=None, cooldown_s=0
-        )
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="event",
-            event_kinds=["sos", "unknown"],
-            offline_s=None,
-            cooldown_s=0,
-        )
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="offline", event_kinds=[], offline_s=0, cooldown_s=0
-        )
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="offline", event_kinds=[], offline_s=-3, cooldown_s=0
-        )
-    with pytest.raises(ValueError):
-        validate_rule(
-            trigger_type="event",
-            event_kinds=["sos"],
-            offline_s=None,
-            cooldown_s=-1,
-        )
-    cleaned = validate_rule(
-        trigger_type="event",
-        event_kinds=["sos", "sos", "fall"],
-        offline_s=120,
-        cooldown_s=30,
-    )
-    assert cleaned == {
-        "trigger_type": "event",
-        "event_kinds": ["sos", "fall"],
-        "offline_s": None,
-    }
-    default_offline = validate_rule(
-        trigger_type="offline", event_kinds=[], offline_s=None, cooldown_s=30
-    )
-    assert default_offline == {
-        "trigger_type": "offline",
-        "event_kinds": [],
-        "offline_s": 60,
-    }
+        assert response.status_code == 404, (method, path, response.status_code)
 
 
-async def test_disabling_offline_rule_closes_active_event_and_recovery_reports_duration(
-    empty_client, empty_app
-):
+async def test_reboot_resets_environment_snapshot(empty_client, empty_app):
+    """A new boot must never describe the previous boot's room readings."""
     client = empty_client
-    alice, created, clock = await _prepare(
-        client, empty_app, device_id="ecg-offline-edge"
+    manager = empty_app.state.manager
+    alice, created, _clock = await _prepare(
+        client, empty_app, device_id="ecg-env-reset"
     )
     device_id = created["device"]["device_id"]
     token = created["device_token"]
 
-    server = await AsyncHttpServer().start()
+    dev = await _connect(empty_app, device_id, token, boot="boot-env-a")
     try:
-        channel_id = await _channel(client, alice["headers"], server, name="离线通知")
-        rule_payload = {
-            "name": "离线守卫",
-            "preset_key": "link_offline",
-            "enabled": True,
-            "severity": "warn",
-            "trigger_type": "offline",
-            "event_kinds": [],
-            "offline_s": 10,
-            "cooldown_s": 0,
-            "notify_on_recover": True,
-            "title_template": "【#BED_NAME#】离线",
-            "message_template": "#STATE# 已离线 #OFFLINE_S# 秒",
-            "channel_ids": [channel_id],
-        }
-        rule = await _create_rule(client, alice["headers"], device_id, **rule_payload)
-
-        dev = await TcpDevice.connect("127.0.0.1", empty_app.state.gateway.port)
-        await dev.hello(device_id, token, boot_id="boot-off-1", tick_ms=1000)
-        await dev.close()
-        await wait_until(
-            lambda: empty_app.state.manager.get(device_id).online is False,
-            message="device did not go offline",
-        )
-        clock.advance(15_000)
-        await empty_app.state.manager.heartbeat_tick()
-        ev = await wait_until(
-            lambda: (
-                empty_app.state.store.list_events(
-                    device_id=device_id, kind="offline", limit=5
-                )
-                or [None]
-            )[0],
-            message="offline event did not fire",
-        )
-        assert ev["state"] == "on"
-
-        # Disabling the rule immediately closes its active offline event (no orphan hanging).
-        res = await client.put(
-            f"/api/devices/{device_id}/rules/{rule['id']}",
-            json={**rule_payload, "enabled": False},
-            headers=alice["headers"],
-        )
-        assert res.status_code == 200, res.text
-        assert empty_app.state.store.get_event(ev["id"])["state"] == "off"
-        assert empty_app.state.manager.get(device_id).active_events == {}
-
-        # Re-enabling triggers a single fresh offline event, and reconnect reports real offline_s (>0).
-        clock.advance(1000)
-        res = await client.put(
-            f"/api/devices/{device_id}/rules/{rule['id']}",
-            json={**rule_payload, "enabled": True},
-            headers=alice["headers"],
-        )
-        assert res.status_code == 200, res.text
-        await empty_app.state.manager.heartbeat_tick()
-        ev2 = await wait_until(
-            lambda: next(
-                (
-                    row
-                    for row in empty_app.state.store.list_events(
-                        device_id=device_id, kind="offline", limit=5
-                    )
-                    if row["id"] != ev["id"]
-                ),
-                None,
-            ),
-            message="re-enabled offline rule did not fire",
+        await dev.send_json(
+            protocol.TELEMETRY,
+            {
+                "temp_c": 31.5,
+                "humi_pct": 71.0,
+                "press_hpa": 1001.2,
+                "lux": 420,
+                "env_level": "warn",
+                "light_state": "night",
+                "press_trend": "rising",
+            },
+            tick_ms=2000,
         )
         await wait_until(
-            lambda: len(server.requests) >= 2,
-            message="re-enabled offline notification did not send",
+            lambda: manager.get(device_id).env["temp_c"] == 31.5,
+            message="telemetry was not applied",
         )
-        clock.advance(10_000)
-        before_calls = len(server.requests)
-        dev2 = await TcpDevice.connect("127.0.0.1", empty_app.state.gateway.port)
-        await dev2.hello(device_id, token, boot_id="boot-off-1", tick_ms=26_000)
-        try:
-            await wait_until(
-                lambda: empty_app.state.store.get_event(ev2["id"])["state"] == "off"
-                and len(server.requests) > before_calls,
-                message="offline recovery notification did not send",
-            )
-            last_query = _queries(server)[-1]
-            rendered = " ".join(
-                value for values in last_query.values() for value in values
-            )
-            assert "恢复" in rendered
-            assert "已离线 0 秒" not in rendered
-        finally:
-            await dev2.close()
     finally:
-        await server.stop()
+        await dev.close()
+    await wait_until(
+        lambda: manager.get(device_id).online is False,
+        message="device did not disconnect",
+    )
+
+    dev2 = await TcpDevice.connect("127.0.0.1", empty_app.state.gateway.port)
+    await dev2.hello(device_id, token, boot_id="boot-env-b", tick_ms=3000)
+    try:
+        session = manager.get(device_id)
+        assert session.env["temp_c"] is None
+        assert session.env["humi_pct"] is None
+        assert session.env["press_hpa"] is None
+        assert session.env["lux"] is None
+        assert session.env["heat_index_c"] is None
+        assert session.env["env_level"] == "comfort"
+        assert session.env["light_state"] == "day"
+        assert session.env["press_trend"] == "stable"
+    finally:
+        await dev2.close()

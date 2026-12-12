@@ -11,10 +11,10 @@ server/
 │   ├── config.py     # .env + 环境变量配置
 │   ├── protocol.py   # 15B 封装头 / CRC-16-CCITT-FALSE / FrameParser / LIVE+BACKFILL 编解码
 │   ├── auth.py       # 账号密码 PBKDF2 + HMAC-SHA256 Token（7 天）+ 三级设备 RBAC
-│   ├── store.py      # SQLite / MySQL 同步持久化（账号/设备/成员/分享/规则/通知）
+│   ├── store.py      # SQLite / MySQL 同步持久化（账号/设备/成员/分享/订阅/通知）
 │   ├── session.py    # boot_id 会话、动态设备、60 s 环形缓冲、事件截波、WS 广播
-│   ├── rules.py      # 设备事件通知推送预设 + 离线守卫（云端不做指标复核）
-│   ├── notifier.py   # 哪吒探针风格通用 HTTP 通知器（7 套渠道模板）
+│   ├── rules.py      # 个人通知订阅分发器 + 内置 60 秒离线守卫（云端不做指标复核）
+│   ├── notifier.py   # 通知文案组装 + 4 大推送平台（Server酱/企微/钉钉/飞书）
 │   ├── gateway.py    # asyncio TCP :9000（实时 DB 鉴权、PING/PONG、CMD/ACK、热接管）
 │   ├── api.py        # REST + WebSocket + CORS + CSV + 1 Hz 心跳/离线判定
 │   └── main.py       # `uvicorn app.main:app`
@@ -73,11 +73,13 @@ pytest -v
 
 覆盖：CRC/粘包/断包/重同步、SQLite DAO、注册/登录/改密、三级设备 RBAC、
 动态设备创建与 TCP 即时接入、家人共享、临时只读分享链接（含公开 WS）、
-设备事件推送规则/离线守卫/冷却/恢复通知、哪吒风格 Webhook
-（URL 与 JSON 上下文转义、本地 HTTP 实测、`/test` 与通知日志）、全部 REST、
-CSV、TCP 网关 HELLO/PING/CMD/ACK、同 `boot_id` 4G 重连接续、新 `boot_id`
-复位、SDRAM 补发与事件截波、SOS 自动下行 `sos_ack`、`/ws/devices/{id}` 与
-`/ws/ward`（仅推送当前账号有权限的床位）。
+11 类事件个人订阅（owner/manager/viewer 各自独立）、按事件冷却与 SOS/跌倒免冷却、
+内置 60 秒离线守卫（从未上线不误报/重连恢复/重启接管）、通知文案（事件时刻、
+hr_trigger、无空洞占位）、4 大推送平台真实 loopback 实测（含钉钉/飞书加签、
+HTTP 200 业务码失败识别、网络重试、SSRF 拦截）、微信 scope/43101 配额/跳转页、
+全部 REST、CSV、TCP 网关 HELLO/PING/CMD/ACK、同 `boot_id` 4G 重连接续、
+新 `boot_id` 复位、SDRAM 补发与事件截波、SOS 自动下行 `sos_ack`、
+`/ws/devices/{id}` 与 `/ws/ward`（仅推送当前账号有权限的床位）。
 
 ## 模拟设备
 

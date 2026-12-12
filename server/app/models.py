@@ -13,6 +13,70 @@ SEVERITY_RANK: dict[str, int] = {
     "critical": 4,
 }
 
+#: Life-safety events that bypass per-user cooldowns entirely.
+URGENT_EVENT_KINDS: tuple[str, ...] = ("sos", "fall", "tachy", "brady", "arrhythmia")
+#: Everyday / connectivity / environmental events.
+ROUTINE_EVENT_KINDS: tuple[str, ...] = (
+    "lead_off",
+    "offline",
+    "symptom",
+    "env_temp",
+    "env_humi",
+    "env_pressure",
+)
+#: The 11 event kinds a personal notification subscription can toggle.
+NOTIFY_EVENT_KINDS: tuple[str, ...] = URGENT_EVENT_KINDS + ROUTINE_EVENT_KINDS
+#: ``sos`` / ``fall`` are never throttled.
+NO_COOLDOWN_KINDS: frozenset[str] = frozenset({"sos", "fall"})
+#: Supported third-party push providers.
+NOTIFY_PROVIDERS: tuple[str, ...] = ("serverchan", "wecom", "dingtalk", "feishu")
+#: ``urgent`` only pushes life-safety events; ``all`` pushes every event.
+NOTIFY_SCOPES: tuple[str, ...] = ("urgent", "all")
+#: Cooldown choices exposed by the API (seconds).
+ALLOWED_COOLDOWN_S: tuple[int, ...] = (60, 300, 900)
+
+SEVERITY_LABELS: dict[str, str] = {
+    "none": "无",
+    "info": "提示",
+    "warn": "预警",
+    "high": "重要",
+    "critical": "紧急",
+}
+
+LIGHT_LABELS: dict[str, str] = {
+    "day": "明亮",
+    "dim": "昏暗",
+    "night": "夜间",
+}
+
+#: Short plain-Chinese phrases for WeChat ``phrase`` template fields (≤5 chars).
+KIND_PHRASE_LABELS: dict[str, str] = {
+    "sos": "紧急呼叫",
+    "fall": "跌倒告警",
+    "tachy": "心动过速",
+    "brady": "心动过缓",
+    "arrhythmia": "心律不齐",
+    "lead_off": "导联脱落",
+    "symptom": "症状记录",
+    "env_temp": "温度异常",
+    "env_humi": "湿度异常",
+    "env_pressure": "气压异常",
+    "offline": "设备离线",
+    "test": "通知测试",
+}
+
+
+def severity_label(value: Any) -> str:
+    return SEVERITY_LABELS.get(str(value or "none"), "提示")
+
+
+def light_label(value: Any) -> str:
+    return LIGHT_LABELS.get(str(value or "day"), "明亮")
+
+
+def kind_phrase_label(kind: Any) -> str:
+    return KIND_PHRASE_LABELS.get(str(kind or ""), "异常提醒")
+
 RHYTHM_LABELS: dict[int, str] = {
     0: "未知",
     1: "窦性心律正常",
@@ -49,6 +113,7 @@ KIND_LABELS: dict[str, str] = {
     "env_humi": "环境湿度异常",
     "env_pressure": "气压骤变预警",
     "offline": "设备离线",
+    "test": "通知测试",
 }
 
 KIND_DEFAULT_SEVERITY: dict[str, str] = {
@@ -321,55 +386,59 @@ def share_to_item(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def rule_to_item(row: dict[str, Any]) -> dict[str, Any]:
-    event_kinds = _json_loads(row.get("event_kinds_json"), [])
-    if not isinstance(event_kinds, list):
-        event_kinds = []
-    channel_ids = _json_loads(row.get("channel_ids_json"), [])
-    if not isinstance(channel_ids, list):
-        channel_ids = []
-    offline_s = row.get("offline_s")
-    try:
-        offline_s = int(offline_s) if offline_s is not None else None
-    except (TypeError, ValueError):
-        offline_s = None
-    trigger_type = row.get("trigger_type") or "event"
+def _notify_kinds(row: dict[str, Any]) -> list[str]:
+    raw = row.get("event_kinds")
+    if raw is None:
+        raw = _json_loads(row.get("event_kinds_json"), [])
+    if not isinstance(raw, list):
+        raw = []
+    return [str(kind) for kind in raw if str(kind)]
+
+
+def notify_subscription_to_item(
+    row: dict[str, Any] | None,
+    *,
+    device_id: str,
+    offline_threshold_s: float = 60,
+) -> dict[str, Any]:
+    """Serialise one user's notification subscription (defaults when absent)."""
+    row = row or {}
+    has_kinds = "event_kinds" in row or "event_kinds_json" in row
+    kinds = _notify_kinds(row)
+    if not kinds and not has_kinds:
+        kinds = list(NOTIFY_EVENT_KINDS)
+    enabled = row.get("enabled")
+    if enabled is None and "event_kinds_json" in row:
+        enabled = True
     return {
-        "id": int(row.get("id") or 0),
-        "device_id": row.get("device_id"),
-        "name": row.get("name") or "",
-        "preset_key": row.get("preset_key"),
-        "enabled": bool(row.get("enabled")),
-        "severity": row.get("severity") or "warn",
-        "trigger_type": trigger_type if trigger_type in ("event", "offline") else "event",
-        "event_kinds": [str(kind) for kind in event_kinds],
-        "offline_s": offline_s,
-        "cooldown_s": int(row.get("cooldown_s") or 0),
+        "device_id": str(row.get("device_id") or device_id),
+        "enabled": True if enabled is None else bool(enabled),
+        "event_kinds": kinds,
+        "cooldown_s": int(row.get("cooldown_s") or 300),
         "notify_on_recover": bool(row.get("notify_on_recover")),
-        "title_template": row.get("title_template") or "",
-        "message_template": row.get("message_template") or "",
-        "channel_ids": [int(value) for value in channel_ids],
-        "created_at_ms": int(row.get("created_at_ms") or 0),
+        "offline_threshold_s": int(offline_threshold_s),
         "updated_at_ms": int(row.get("updated_at_ms") or 0),
     }
 
 
 def notify_channel_to_item(row: dict[str, Any]) -> dict[str, Any]:
-    headers = _json_loads(row.get("request_headers_json"), {})
-    if not isinstance(headers, dict):
-        headers = {}
+    secret = str(row.get("secret") or "")
+    provider = str(row.get("provider") or "")
+    if provider not in NOTIFY_PROVIDERS:
+        provider = NOTIFY_PROVIDERS[0]
+    scope = str(row.get("scope") or "all")
+    if scope not in NOTIFY_SCOPES:
+        scope = "all"
     return {
         "id": int(row.get("id") or 0),
         "owner_user_id": int(row.get("owner_user_id") or 0),
+        "provider": provider,
         "name": row.get("name") or "",
-        "preset_key": row.get("preset_key"),
+        "target": row.get("target") or "",
+        "secret": secret,
+        "has_secret": bool(secret),
+        "scope": scope,
         "enabled": bool(row.get("enabled")),
-        "url": row.get("url") or "",
-        "request_method": row.get("request_method") or "POST",
-        "request_type": row.get("request_type") or "json",
-        "request_headers": {str(k): str(v) for k, v in headers.items()},
-        "request_body": row.get("request_body") or "",
-        "verify_tls": bool(row.get("verify_tls")),
         "created_at_ms": int(row.get("created_at_ms") or 0),
         "updated_at_ms": int(row.get("updated_at_ms") or 0),
     }
@@ -380,9 +449,12 @@ def notify_log_to_item(row: dict[str, Any]) -> dict[str, Any]:
         "id": int(row.get("id") or 0),
         "channel_id": int(row.get("channel_id") or 0),
         "channel_name": row.get("channel_name") or "",
+        "provider": row.get("provider") or "",
         "device_id": row.get("device_id"),
-        "rule_name": row.get("rule_name") or "",
+        "event_kind": row.get("event_kind") or "",
+        "state": row.get("state") or "",
         "title": row.get("title") or "",
+        "message_preview": row.get("message_preview") or "",
         "ok": bool(row.get("ok")),
         "status_code": row.get("status_code"),
         "latency_ms": row.get("latency_ms"),

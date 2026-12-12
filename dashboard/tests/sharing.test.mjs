@@ -381,8 +381,7 @@ function createApp() {
     icon, sparkline: () => '', trendChart: () => '', accEnvelopeChart: () => '',
     renderHistory: () => '', mountHistory: () => () => {},
     renderSharingTab, mountSharingTab, shareStatusInfo,
-    describeRule: () => '',
-    createNotificationUI: () => ({ reset() {}, destroy() {}, renderChannels: () => '', mountChannels: () => () => {}, openRuleEditor() {} }),
+    createNotificationUI: () => ({ reset() {}, destroy() {}, renderNotifyCenter: () => '', mountNotifyCenter: () => () => {}, load: async () => {} }),
   });
   vm.runInContext(`${source}\nglobalThis.appTest = { state, parseRoute, openEvent, openDeviceManager, closeModal, find: __findId };`, context);
   return { app: context.appTest, document, root };

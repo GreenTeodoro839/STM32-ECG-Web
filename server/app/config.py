@@ -7,6 +7,7 @@ ones documented in ``API_CONTRACT.md``:
     ECG_TCP_HOST, ECG_TCP_PORT, ECG_HTTP_HOST, ECG_HTTP_PORT, ECG_DB_URL,
     ECG_JWT_SECRET, ECG_ALLOW_REGISTER, ECG_ADMIN_USER, ECG_ADMIN_PASS,
     ECG_DEVICES, ECG_WEBHOOK_ALLOW_PRIVATE, ECG_WEBHOOK_TIMEOUT,
+    ECG_OFFLINE_GUARD_S,
     ECG_WECHAT_APPID, ECG_WECHAT_SECRET, ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID,
     ECG_WECHAT_SUBSCRIBE_PAGE, ECG_WECHAT_MINIPROGRAM_STATE,
     ECG_WECHAT_SUBSCRIBE_DATA_JSON, ECG_WECHAT_API_BASE, ECG_WECHAT_TIMEOUT
@@ -27,11 +28,15 @@ from pathlib import Path
 SERVER_DIR = Path(__file__).resolve().parent.parent
 
 DEFAULT_DEVICES = ""
+#: Default WeChat subscribe-message slots.  Values are *semantic slot names*
+#: resolved by ``build_subscribe_data``; legacy ``#TAG#`` strings keep working.
 DEFAULT_WECHAT_SUBSCRIBE_DATA: dict[str, str] = {
-    "thing1": "#BED_NAME# #KIND#",
-    "time2": "#TIME#",
-    "thing3": "#MESSAGE#",
+    "thing1": "bed_name",
+    "thing2": "event_title",
+    "thing3": "summary",
+    "time4": "time",
 }
+DEFAULT_WECHAT_SUBSCRIBE_PAGE = "pages/index/index?device_id=#DEVICE_ID#"
 WECHAT_MINIPROGRAM_STATES = frozenset({"developer", "trial", "formal"})
 
 _TRUTHY = {"1", "true", "yes", "on", "y", "t"}
@@ -122,12 +127,14 @@ class Settings:
     # outbound notification webhooks
     webhook_allow_private: bool = True
     webhook_timeout_s: float = 8.0
+    #: Built-in device-offline guard threshold (seconds since last frame).
+    offline_guard_s: float = 60.0
 
     # WeChat Mini Program (all optional; blank disables binding / push)
     wechat_appid: str = ""
     wechat_secret: str = ""
     wechat_subscribe_template_id: str = ""
-    wechat_subscribe_page: str = ""
+    wechat_subscribe_page: str = DEFAULT_WECHAT_SUBSCRIBE_PAGE
     wechat_miniprogram_state: str = "formal"
     #: Optional JSON object mapping template field keys to ``#TAG#`` strings.
     wechat_subscribe_data_json: str = ""
@@ -233,12 +240,15 @@ class Settings:
                 get("ECG_WEBHOOK_ALLOW_PRIVATE", "true"), True
             ),
             webhook_timeout_s=get_float("ECG_WEBHOOK_TIMEOUT", 8.0),
+            offline_guard_s=get_float("ECG_OFFLINE_GUARD_S", 60.0),
             wechat_appid=get("ECG_WECHAT_APPID", "").strip(),
             wechat_secret=get("ECG_WECHAT_SECRET", "").strip(),
             wechat_subscribe_template_id=get(
                 "ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID", ""
             ).strip(),
-            wechat_subscribe_page=get("ECG_WECHAT_SUBSCRIBE_PAGE", "").strip(),
+            wechat_subscribe_page=get(
+                "ECG_WECHAT_SUBSCRIBE_PAGE", DEFAULT_WECHAT_SUBSCRIBE_PAGE
+            ).strip(),
             wechat_miniprogram_state=miniprogram_state,
             wechat_subscribe_data_json=subscribe_data_json,
             wechat_api_base=api_base,

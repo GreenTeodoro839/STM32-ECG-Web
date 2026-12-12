@@ -21,8 +21,9 @@ export function normalizeBaseUrl(value = '') {
 }
 
 const segment = value => encodeURIComponent(String(value));
-const ruleKeys = ['name', 'preset_key', 'enabled', 'severity', 'trigger_type', 'event_kinds', 'offline_s', 'cooldown_s', 'notify_on_recover', 'title_template', 'message_template', 'channel_ids'];
-const channelKeys = ['name', 'preset_key', 'enabled', 'url', 'request_method', 'request_type', 'request_headers', 'request_body', 'verify_tls'];
+const notifySettingsKeys = ['enabled', 'event_kinds', 'cooldown_s', 'notify_on_recover'];
+const notifyChannelKeys = ['provider', 'name', 'target', 'secret', 'scope', 'enabled'];
+const wechatPreferenceKeys = ['scope', 'push_enabled', 'code'];
 const configKeys = ['thr_low', 'thr_high', 'notch_50hz', 'fs', 'fall_sens', 'temp_high', 'temp_low', 'humi_high'];
 const memberKeys = ['username', 'role'];
 const shareKeys = ['label', 'ttl_hours'];
@@ -122,24 +123,30 @@ export class ApiClient {
   getCommands(id, query = {}) { return this.request(`/api/devices/${segment(id)}/cmds${queryString(query)}`); }
   command(id, op, params = {}) { return this.request(`/api/devices/${segment(id)}/cmd`, { method: 'POST', body: { op, params } }); }
   getLinks(id, query = {}) { return this.request(`/api/devices/${segment(id)}/links${queryString(query)}`); }
-  async getRules(id) { return (await this.request(`/api/devices/${segment(id)}/rules`)).rules || []; }
-  getPresets() { return this.request('/api/alarm-presets'); }
-  saveRule(id, rule) {
-    return this.request(`/api/devices/${segment(id)}/rules${rule.id != null ? `/${segment(rule.id)}` : ''}`, {
-      method: rule.id != null ? 'PUT' : 'POST', body: pick(rule, ruleKeys),
+  getNotifySettings(deviceId) { return this.request(`/api/devices/${segment(deviceId)}/notify-settings`); }
+  saveNotifySettings(deviceId, settings) {
+    return this.request(`/api/devices/${segment(deviceId)}/notify-settings`, {
+      method: 'PUT', body: pick(settings, notifySettingsKeys),
     });
   }
-  deleteRule(id, ruleId) { return this.request(`/api/devices/${segment(id)}/rules/${segment(ruleId)}`, { method: 'DELETE' }); }
-  getNotifyPresets() { return this.request('/api/notify-presets'); }
-  async getChannels() { return (await this.request('/api/notify-channels')).channels || []; }
+  async getChannels() {
+    const result = await this.request('/api/notify-channels');
+    return { ...result, channels: Array.isArray(result.channels) ? result.channels : [] };
+  }
   saveChannel(channel) {
     return this.request(`/api/notify-channels${channel.id != null ? `/${segment(channel.id)}` : ''}`, {
-      method: channel.id != null ? 'PUT' : 'POST', body: pick(channel, channelKeys),
+      method: channel.id != null ? 'PUT' : 'POST', body: pick(channel, notifyChannelKeys),
     });
   }
   deleteChannel(id) { return this.request(`/api/notify-channels/${segment(id)}`, { method: 'DELETE' }); }
   testChannel(id, { device_id } = {}) {
     return this.request(`/api/notify-channels/${segment(id)}/test`, { method: 'POST', body: device_id ? { device_id } : {}, timeout: 45000 });
+  }
+  updateWeChatPreferences(body = {}) {
+    return this.request('/api/auth/wechat/preferences', { method: 'PATCH', body: pick(body, wechatPreferenceKeys) });
+  }
+  testWeChat({ device_id } = {}) {
+    return this.request('/api/auth/wechat/test', { method: 'POST', body: device_id ? { device_id } : {}, timeout: 45000 });
   }
   async getNotifyLogs(query = {}) { return (await this.request(`/api/notify-logs${queryString(query)}`)).logs || []; }
   createDevice(body) { return this.request('/api/devices', { method: 'POST', body }); }

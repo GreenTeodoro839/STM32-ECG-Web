@@ -4,7 +4,7 @@ import { ECGChart, accEnvelopeChart, sparkline, trendChart } from './charts.js';
 import { SpectrumChart } from './spectrum.js';
 import { icon } from './icons.js';
 import { renderHistory, mountHistory } from './history.js';
-import { createNotificationUI, describeRule } from './notifications.js';
+import { createNotificationUI } from './notifications.js';
 import { renderSharingTab, mountSharingTab, shareStatusInfo } from './sharing.js';
 
 const $ = (s, root = document) => root.querySelector(s);
@@ -83,7 +83,7 @@ if (!['db','linear'].includes(prefs.spectrumScale)) prefs.spectrumScale = 'db';
 if (![512,1024].includes(prefs.spectrumSize)) prefs.spectrumSize = 512;
 const NOTCH_50HZ_FLAG = 0x04;
 const state = {
-  client:null, user:null, devices:[], device:null, events:[], history:[], recent:[], rules:[], commands:[],
+  client:null, user:null, devices:[], device:null, events:[], history:[], recent:[], commands:[],
   route:'monitor', eventsTab:'records', eventFilter:'all', severity:'', historyHours:1, historyRange:null, historyLoadedRange:null,
   eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
@@ -103,10 +103,6 @@ function setText(el, text) { if(el && el.textContent!==String(text))el.textConte
 function setHTML(el, html) { if(el && htmlCache.get(el)!==html){el.innerHTML=html;htmlCache.set(el,html);} }
 function scheduleLiveUpdate() { if(!liveUpdateTimer)liveUpdateTimer=setTimeout(()=>{liveUpdateTimer=0;updateLive();},250); }
 let clientGeneration = 0;
-let ruleRevision = 0;
-const ruleWrites = new Map();
-const ruleWriteKey = (id,deviceId=state.device?.device_id) => `${deviceId}/${id}`;
-const ruleBusy = rule => ruleWrites.get(ruleWriteKey(rule.id))?.client===state.client;
 const manage = d => ['owner','manager'].includes((d || state.device)?.my_role);
 const owner = d => (d || state.device)?.my_role === 'owner';
 const demo = () => state.client?.mode === 'demo';
@@ -115,11 +111,8 @@ const badge = (text, type = '') => `<span class="badge ${esc(type)}">${esc(text)
 const notifications = createNotificationUI({
   getClient:()=>state.client,
   getDevice:()=>state.device,
-  canManage:()=>manage(),
   showModal,closeModal,toast,
-  onRulesChanged:async()=>{++ruleRevision;if(state.route==='events'&&state.eventsTab==='rules')await loadRouteData();},
-  onGoChannels:()=>{state.eventsTab='channels';if(state.route==='events'){renderPage();loadRouteData();}else location.hash='#/events';},
-  onRender:()=>{if(state.route==='events'&&state.eventsTab==='channels')renderPage();}
+  onRender:()=>{if(state.route==='events'&&state.eventsTab==='notify')renderPage();}
 });
 
 function toast(message, error = false) {
@@ -147,7 +140,7 @@ function renderShell() {
 }
 function devicePicker() {
   if (!state.devices.length) return '';
-  return `<div class="device-picker">${icon('device',18)}<select data-action="device-select" aria-label="选择监测设备">${state.devices.map(d=>`<option value="${esc(d.device_id)}" ${state.device?.device_id===d.device_id?'selected':''}>${esc(d.bed_name||d.device_id)} · ${d.online?'在线':'离线'}</option>`).join('')}</select></div>`;
+  return `<div class="device-picker">${icon('device',18)}<select data-action="device-select" id="device-select" name="device_id" aria-label="选择监测设备">${state.devices.map(d=>`<option value="${esc(d.device_id)}" ${state.device?.device_id===d.device_id?'selected':''}>${esc(d.bed_name||d.device_id)} · ${d.online?'在线':'离线'}</option>`).join('')}</select></div>`;
 }
 function muteDetail(device) {
   const parts = [];
@@ -401,24 +394,15 @@ function filteredEvents() { return state.events.filter(e=>(state.eventFilter==='
 function eventsPage() {
   let content=heading('事件中心','关注重要变化，及时查看与确认。');
   if(!state.authenticated) return content+noDevices()+footer();
-  content+=`<div class="tabs" role="tablist" aria-label="事件中心页面">${[['records','事件记录'],['rules','推送规则'],['channels','通知渠道']].map(([key,label])=>`<button class="tab ${state.eventsTab===key?'active':''}" role="tab" aria-selected="${state.eventsTab===key}" data-action="events-tab" data-tab="${key}">${label}</button>`).join('')}</div>`;
-  if(state.eventsTab==='channels') return content+notifications.renderChannels()+footer();
+  content+=`<div class="tabs" role="tablist" aria-label="事件中心页面">${[['records','事件记录'],['notify','通知提醒']].map(([key,label])=>`<button class="tab ${state.eventsTab===key?'active':''}" role="tab" aria-selected="${state.eventsTab===key}" data-action="events-tab" data-tab="${key}">${label}</button>`).join('')}</div>`;
+  if(state.eventsTab==='notify') return content+notifications.renderNotifyCenter()+footer();
   if(!hasDevice()) return content+noDevices()+footer();
-  if(state.eventsTab==='rules') return content+rulesPage()+footer();
   const rows=filteredEvents();state.eventPage=Math.min(state.eventPage,Math.max(1,Math.ceil(rows.length/prefs.pageSize)));
   const shown=rows.slice((state.eventPage-1)*prefs.pageSize,state.eventPage*prefs.pageSize);
   content+=`<div class="toolbar"><div class="toolbar-main"><div class="segmented">${[['all','全部事件'],['pending','未确认'],['acked','已确认']].map(([key,label])=>`<button data-action="event-filter" data-filter="${key}" class="${state.eventFilter===key?'selected':''}">${label}</button>`).join('')}</div><select data-action="severity" aria-label="按事件等级筛选"><option value="">全部等级</option>${Object.entries(severityNames).map(([k,v])=>`<option value="${k}" ${state.severity===k?'selected':''}>${v}</option>`).join('')}</select></div><button class="btn" data-action="reload-page">${icon('refresh',15)}刷新记录</button></div>`;
   if(state.eventError)content+=panelError(state.eventError);
   content+=`<section class="panel">${state.pageLoading?'<div class="loading-bar"></div>':''}<div class="table-heading"><h2>最近 24 小时</h2><div class="event-summary"><span>未确认<b>${state.events.filter(e=>!e.ack_at_ms).length}</b></span><span>已载入<b>${state.events.length}</b></span></div></div>${shown.length?`<div class="table-scroll"><table class="event-table"><thead><tr><th>事件</th><th>发生时间</th><th>等级</th><th>事件状态</th><th>确认状态</th><th>操作</th></tr></thead><tbody>${shown.map(e=>`<tr><td><div class="event-title"><span class="event-symbol ${esc(e.severity)}">${icon(['sos','fall'].includes(e.kind)?'alert':e.kind==='lead_off'?'link':'pulse',16)}</span><span class="table-primary">${esc(e.title||e.label||kindNames[e.kind]||e.kind)}<small class="table-secondary">${esc(sourceName(e.source))}</small></span></div></td><td class="nowrap">${fmt(e.t_start_ms,true)}</td><td>${badge(severityNames[e.severity]||'提示',e.severity)}</td><td>${badge(e.state==='on'&&!e.t_end_ms?'持续中':'已结束',e.state==='on'&&!e.t_end_ms?'warn':'neutral')}</td><td>${e.ack_at_ms?'<span class="muted">已确认</span>':'<span style="color:var(--amber)">未确认</span>'}</td><td><button class="text-btn" data-action="event-detail" data-id="${e.id}">查看详情</button></td></tr>`).join('')}</tbody></table></div>`:empty(state.pageLoading?'正在加载事件':'没有符合条件的事件',state.pageLoading?'请稍候…':'可切换筛选条件，或等待设备上报。','','checkCircle',true)}${pagination(rows.length,state.eventPage,'events')}</section><p class="list-note">事件的结束状态与人工确认分别记录。${state.events.length>=1000?' 已载入最近 1,000 条事件，已达到本次查询上限。':''}</p>`;
   return content+footer();
-}
-function rulesPage() {
-  let content=`<div class="toolbar"><p class="muted" style="font-size:.875rem">设备上报事件或离线超时时，按以下规则推送通知。</p><button class="btn primary" data-action="rule-presets" ${manage()?'':'disabled'}>${icon('plus',16)}添加预设规则</button></div>`;
-  if(state.eventError)content+=panelError(state.eventError);
-  if(state.pageLoading) return content+`<div class="panel">${empty('正在载入规则','请稍候…','','settings')}</div>`;
-  if(!state.rules.length)return content+`<div class="panel">${empty('还没有通知推送规则','从常用预设开始，选择要转发的设备事件或离线守卫。',manage()?'<button class="btn" data-action="rule-presets">选择预设规则</button>':'','bell')}</div>`;
-  content+=`<div class="rule-grid">${state.rules.map(r=>`<section class="panel rule-card"><div class="rule-top"><h3>${esc(r.name)}</h3><label class="switch"><input type="checkbox" data-action="toggle-rule" data-id="${r.id}" ${r.enabled?'checked':''} ${manage()&&!ruleBusy(r)?'':'disabled'} aria-label="${esc(r.name)} 启用"><span class="switch-track"></span></label></div><p class="rule-description">${esc(describeRule(r))}</p><p class="rule-notification-summary">${r.channel_ids?.length?`${r.channel_ids.length} 个通知渠道`:'仅推送通知（未绑定渠道）'}${r.notify_on_recover?' · 恢复时通知':''}</p><div class="rule-footer"><div class="inline">${badge(severityNames[r.severity]||'关注',r.severity)}<small>冷却 ${val(r.cooldown_s)} 秒</small></div><button class="text-btn" data-action="edit-rule" data-id="${r.id}" ${ruleBusy(r)?'disabled':''}>${manage()?'编辑规则':'查看规则'}</button></div></section>`).join('')}</div><p class="list-note">云端仅在收到设备 EVENT 或设备离线超时时推送通知，不会复核或改写设备端的临床判定。</p>`;
-  return content;
 }
 function devicesPage() {
   let content=heading('设备管理','连接你的设备，有序管理每一次采集。',`<button class="btn primary" data-action="add-device">${icon('plus',17)}添加设备</button>`);
@@ -436,7 +420,7 @@ function settingsPage() {
   if(state.settingsTab==='connection') content+=`<h2>运行模式</h2><p class="settings-intro">演示模式用于体验页面与答辩展示。登录账户后，可查看你的设备和采集记录。</p><div class="connection-card">${icon(demo()?'grid':'server',24)}<div><h3>${demo()?'当前使用演示数据':state.authenticated?'当前使用设备数据':'等待登录账户'}</h3><p>${demo()?'模拟设备、采样与事件，不来自真实采集。':state.authenticated?'采集记录与设备状态来自当前站点。':'登录后继续查看设备和采集记录。'}</p></div>${badge(demo()?'演示模式':state.authenticated?'已登录':'未登录',demo()?'neutral':'')}</div><div class="setting-row"><div><h3>${demo()?'使用我的设备':'设备账户'}</h3><p>使用账户登录，查看设备、波形与历史记录。</p></div><button class="btn primary" data-action="${!demo()&&state.authenticated?'account':'connect'}">${!demo()&&state.authenticated?'管理账户':'登录账户'}</button></div>${!demo()?'<div class="setting-row"><div><h3>切换到演示模式</h3><p>使用独立模拟数据，便于演示页面功能。</p></div><button class="btn" data-action="demo-mode">进入演示</button></div>':''}`;
   if(state.settingsTab==='display')content+=`<h2>显示偏好</h2><p class="settings-intro">偏好保存在当前浏览器，下次打开时自动恢复。</p><div class="setting-row"><div><h3>默认波形窗口</h3><p>每屏显示的心电信号时长。</p></div><select data-action="preference-seconds" aria-label="默认波形窗口"><option value="5" ${prefs.seconds===5?'selected':''}>5 秒</option><option value="10" ${prefs.seconds===10?'selected':''}>10 秒</option></select></div><div class="setting-row"><div><h3>波形纵向缩放</h3><p>仅影响显示，原始采样值保持不变。</p></div><select data-action="preference-amplitude" aria-label="波形纵向缩放">${[.5,1,2].map(v=>`<option value="${v}" ${prefs.amplitude===v?'selected':''}>${v} ×</option>`).join('')}</select></div><div class="setting-row"><div><h3>显示刷新率</h3><p>在实时波形下显示绘制帧率，便于检查高刷新率显示效果。</p></div><select data-action="preference-fps" aria-label="显示刷新率"><option value="off" ${!prefs.showFrameRate?'selected':''}>关闭</option><option value="on" ${prefs.showFrameRate?'selected':''}>显示</option></select></div><div class="setting-row"><div><h3>列表每页条数</h3><p>应用于事件记录列表。历史数据按时段整理。</p></div><select data-action="page-size" aria-label="列表每页条数">${[8,15,30].map(n=>`<option value="${n}" ${prefs.pageSize===n?'selected':''}>${n} 条</option>`).join('')}</select></div>`;
   if(state.settingsTab==='account')content+=`<h2>账户安全</h2><p class="settings-intro">${demo()?'演示模式无需登录。登录设备账户后，可以在这里管理账户。':'登录信息仅保存在当前标签页会话中，关闭标签页后清除。'}</p><div class="connection-card">${icon('user',24)}<div><h3>${esc(demo()?'演示用户':state.user?.display_name||state.user?.username||'未登录')}</h3><p>${esc(demo()?'用于课程设计体验':state.user?.username||'请登录账户')}</p></div></div>${demo()?'<button class="btn primary" data-action="connect">登录账户</button>':'<div class="setting-row"><div><h3>登录密码</h3><p>修改当前账户的登录密码。</p></div><button class="btn" data-action="change-password">修改密码</button></div><div class="setting-row"><div><h3>退出登录</h3><p>清除当前会话并断开实时数据连接。</p></div><button class="btn" data-action="logout">退出登录</button></div>'}`;
-  if(state.settingsTab==='about')content+=`<div class="about-mark"><span class="brand-symbol">${icon('pulse',34)}</span><div><h2>心迹 · ECG Monitor</h2><p>STM32 心电监测课程设计</p></div></div><p class="about-copy">从单片机到浏览器，让每一次采集清晰可见。心迹以实时心电为核心，将历史记录、事件与设备管理组织在各自的页面中。</p><div class="about-grid">${[['pulse','实时监测','电压波形与关键指标'],['history','历史回看','时段摘要、分钟明细与 CSV 导出'],['bell','事件中心','设备事件、通知推送规则与渠道'],['device','设备管理','设备接入、阈值配置与指令记录']].map(([i,t,d])=>`<div class="about-feature">${icon(i,21)}<h3>${t}</h3><p>${d}</p></div>`).join('')}</div><p class="about-copy">版本 1.1 · 本项目用于课程设计与功能展示。波形将 12 位采样映射为 0–3.3 V 采集电压，设备状态与心律文字来自上报数据。</p>`;
+  if(state.settingsTab==='about')content+=`<div class="about-mark"><span class="brand-symbol">${icon('pulse',34)}</span><div><h2>心迹 · ECG Monitor</h2><p>STM32 心电监测课程设计</p></div></div><p class="about-copy">从单片机到浏览器，让每一次采集清晰可见。心迹以实时心电为核心，将历史记录、事件与设备管理组织在各自的页面中。</p><div class="about-grid">${[['pulse','实时监测','电压波形与关键指标'],['history','历史回看','时段摘要、分钟明细与 CSV 导出'],['bell','事件中心','设备事件与你的通知提醒'],['device','设备管理','设备接入、阈值配置与指令记录']].map(([i,t,d])=>`<div class="about-feature">${icon(i,21)}<h3>${t}</h3><p>${d}</p></div>`).join('')}</div><p class="about-copy">版本 1.1 · 本项目用于课程设计与功能展示。波形将 12 位采样映射为 0–3.3 V 采集电压，设备状态与心律文字来自上报数据。</p>`;
   return content+'</section></div>'+footer();
 }
 function renderPage() {
@@ -474,7 +458,7 @@ function renderPage() {
     onExport:exportHistory,onRefresh:loadRouteData,showModal,
     onModalCleanup:cleanup=>{state.modalCleanup=cleanup;}
   });
-  if(state.route==='events'&&state.eventsTab==='channels'&&state.authenticated)state.pageCleanup=notifications.mountChannels(container);
+  if(state.route==='events'&&state.eventsTab==='notify'&&state.authenticated)state.pageCleanup=notifications.mountNotifyCenter(container);
   mountTrends();updateLive();
 }
 function mountTrends(){
@@ -605,7 +589,7 @@ function mergeEvent(event) {
 }
 async function selectDevice(id, {render=true}={}) {
   const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.deviceRevision=0;state.chart?.setStreaming(false);state.chart?.reset();state.spectrumChart?.reset();
-  state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
+  state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
   if(!state.device){if(render)renderPage();return;}
   const deviceId=state.device.device_id;storage.write(`xinji.selected.${state.client.mode}`,deviceId);state.connection='connecting';
   state.unsubscribe=state.client.subscribe(deviceId,{onMessage:m=>onMessage(m,epoch),onState:(s)=>{if(epoch!==state.deviceEpoch)return;state.connection=s;if(s!=='connected')state.signalAt=0;updateLive();}});
@@ -638,11 +622,11 @@ async function loadRouteData() {
     finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch&&state.route==='share'){state.pageLoading=false;renderPage();}}
     return;
   }
-  if(route==='events'&&state.eventsTab==='channels'){
+  if(route==='events'&&state.eventsTab==='notify'){
     if(state.authenticated){
-      const pending=notifications.loadChannels();renderPage();
+      const pending=notifications.load();renderPage();
       await pending;
-      if(epoch===state.routeEpoch&&state.route==='events'&&state.eventsTab==='channels')renderPage();
+      if(epoch===state.routeEpoch&&state.route==='events'&&state.eventsTab==='notify')renderPage();
     }
     return;
   }
@@ -654,7 +638,6 @@ async function loadRouteData() {
   state.pageLoading=true;renderPage();
   try{
     if(route==='history'){const rows=await state.client.getVitals(id,{...state.historyLoadedRange,limit:100000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)state.history=rows;}
-    else if(state.eventsTab==='rules'){const revision=ruleRevision;const rules=await state.client.getRules(id);if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch&&revision===ruleRevision)state.rules=rules.map(rule=>{const pending=ruleWrites.get(ruleWriteKey(rule.id,id));return pending?.client===state.client?{...rule,enabled:pending.enabled}:rule;});}
     else{const eventsRev=state.eventsRevision;const events=await state.client.getEvents(id,{limit:1000});if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch)applyEventRows(events,eventsRev);}
   }catch(e){if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){if(route==='history')state.historyError=errorText(e);else state.eventError=errorText(e);}}
   finally{if(epoch===state.routeEpoch&&deviceEpoch===state.deviceEpoch){state.pageLoading=false;if(state.route===route)renderPage();}}
@@ -819,25 +802,6 @@ async function resendSosAck(button) {
     toast(failed?`SOS 响应重新下发失败：${commandStates[cmd.status]||'指令未下发'}。`:'SOS 响应已重新下发，等待设备应答。',failed);
   }catch(e){toast(errorText(e),true);}
   finally{if(button.isConnected){button.disabled=false;button.innerHTML=label;button.removeAttribute('aria-busy');}}
-}
-async function openRulePresets() {
-  showModal('选择通知推送预设',`<p class="modal-description">预设只决定“收到哪些设备事件、离线多久时对外推送”，不会修改设备端判定阈值。规则仅对当前设备生效。</p><div id="preset-list">${empty('正在加载预设','请稍候…','','settings',true)}</div>`,'wide');
-  const target=$('#preset-list');try{const result=await state.client.getPresets();if(!target.isConnected)return;state.presets=result.presets||[];target.innerHTML=`<div class="preset-grid">${state.presets.map((p,i)=>`<div class="preset-option"><div><h3>${esc(p.name)}</h3><p>${esc(p.description||describeRule(p))}</p></div><button class="btn small" data-action="use-preset" data-index="${i}">使用预设</button></div>`).join('')}</div>`;}catch(e){if(target.isConnected)target.innerHTML=empty('预设加载失败',errorText(e),'','alert',true);}
-}
-function openRuleEditor(rule) { return notifications.openRuleEditor(rule); }
-async function toggleRule(id, checkbox) {
-  const rule=state.rules.find(r=>r.id===Number(id));if(!rule||!manage()||ruleBusy(rule))return;
-  const next=checkbox.checked,client=state.client,idAtStart=state.device.device_id,key=ruleWriteKey(rule.id,idAtStart);
-  const write={client,enabled:next};ruleWrites.set(key,write);++ruleRevision;
-  const current=()=>state.client===client&&state.device?.device_id===idAtStart;
-  state.rules=state.rules.map(r=>r.id===rule.id?{...r,enabled:next}:r);checkbox.disabled=true;
-  if(state.route==='events'&&state.eventsTab==='rules')renderPage();
-  try{const result=await client.saveRule(idAtStart,{...rule,enabled:next});if(!current())return;++ruleRevision;state.rules=state.rules.map(r=>r.id===rule.id?result:r);toast(next?'规则已启用。':'规则已暂停。');}
-  catch(e){if(!current()||e.code==='CANCELLED')return;++ruleRevision;state.rules=state.rules.map(r=>r.id===rule.id?rule:r);toast(errorText(e),true);}
-  finally{
-    if(ruleWrites.get(key)===write)ruleWrites.delete(key);
-    if(current()&&state.route==='events'&&state.eventsTab==='rules')await loadRouteData();
-  }
 }
 function confirmAction(title, description, label, handler) {showModal(title,`<p class="modal-description">${esc(description)}</p><form class="form" id="confirm-form">${errorSlot}<div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn danger">${esc(label)}</button></div></form>`,'',()=>bindForm('#confirm-form',handler));}
 function pairCodeField() {
@@ -1034,7 +998,7 @@ function changePassword() {
 async function handleAction(event) {
   const target=event.target.closest('[data-action]');if(!target||target.disabled)return;
   const {action}=target.dataset;
-  const changeOnly=['device-select','severity','page-size','toggle-rule','preference-seconds','preference-amplitude','preference-fps'];
+  const changeOnly=['device-select','severity','page-size','preference-seconds','preference-amplitude','preference-fps'];
   if(changeOnly.includes(action)&&event.type!=='change')return;
   if(!changeOnly.includes(action)&&event.type==='change')return;
   if(action==='device-search')return;
@@ -1059,11 +1023,6 @@ async function handleAction(event) {
     else if(action==='severity'){state.severity=target.value;state.eventPage=1;renderPage();}
     else if(action==='event-detail')await openEvent(target.dataset.id);
     else if(action==='resend-sos-ack')await resendSosAck(target);
-    else if(action==='rule-presets')await openRulePresets();
-    else if(action==='use-preset')openRuleEditor(state.presets[Number(target.dataset.index)]);
-    else if(action==='edit-rule'){const r=state.rules.find(r=>r.id===Number(target.dataset.id));if(r&&!ruleBusy(r))openRuleEditor(r);}
-    else if(action==='toggle-rule')await toggleRule(target.dataset.id,target);
-    else if(action==='delete-rule'){const id=Number(target.dataset.id);confirmAction('删除通知推送规则','删除后，这条规则将不再推送通知。','删除规则',async()=>{const formElement=$('#confirm-form');await state.client.deleteRule(state.device.device_id,id);if(!formElement?.isConnected)return;closeModal();await loadRouteData();toast('规则已删除。');});}
     else if(action==='device-filter'){state.deviceFilter=target.dataset.filter;renderPage();}
     else if(action==='add-device')openAddDevice();
     else if(action==='view-device'){await selectDevice(target.dataset.id);location.hash='#/monitor';}

@@ -120,27 +120,21 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
         )
     ).status_code == 403
     assert (
-        await client.get(f"/api/devices/{device_id}/rules", headers=dave["headers"])
+        await client.get(
+            f"/api/devices/{device_id}/notify-settings", headers=dave["headers"]
+        )
     ).status_code == 403
     assert (await client.get("/api/devices", headers=dave["headers"])).json() == {
         "devices": []
     }
     assert (await client.get("/api/events", headers=dave["headers"])).json() == []
 
-    # viewer: read-only.
+    # viewer: read-only device operations (personal notification settings are
+    # deliberately writable by every member, so they are not in this list).
     for method, path, body in (
         ("patch", f"/api/devices/{device_id}", {"bed_name": "x"}),
         ("put", f"/api/devices/{device_id}/config", {"thr_high": 140}),
         ("post", f"/api/devices/{device_id}/cmd", {"op": "beep", "params": {}}),
-        (
-            "post",
-            f"/api/devices/{device_id}/rules",
-            {
-                "name": "viewer rule",
-                "trigger_type": "event",
-                "event_kinds": ["tachy"],
-            },
-        ),
         (
             "post",
             f"/api/devices/{device_id}/shares",
@@ -169,12 +163,12 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
         f"/api/devices/{device_id}/config",
         f"/api/devices/{device_id}/cmds",
         f"/api/devices/{device_id}/links",
-        f"/api/devices/{device_id}/rules",
+        f"/api/devices/{device_id}/notify-settings",
         f"/api/devices/{device_id}/export.csv",
     ):
         assert (await client.get(path, headers=bob["headers"])).status_code == 200, path
 
-    # manager: can operate the device, rules and shares, but not members/deletion.
+    # manager: can operate the device and shares, but not members/deletion.
     assert (
         await client.patch(
             f"/api/devices/{device_id}",
@@ -196,16 +190,18 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
             headers=carol["headers"],
         )
     ).status_code == 200
-    manager_rule = await client.post(
-        f"/api/devices/{device_id}/rules",
+    manager_settings = await client.put(
+        f"/api/devices/{device_id}/notify-settings",
         json={
-            "name": "manager rule",
-            "trigger_type": "event",
-            "event_kinds": ["tachy"],
+            "enabled": True,
+            "event_kinds": ["tachy", "sos"],
+            "cooldown_s": 60,
+            "notify_on_recover": True,
         },
         headers=carol["headers"],
     )
-    assert manager_rule.status_code == 201, manager_rule.text
+    assert manager_settings.status_code == 200, manager_settings.text
+    assert manager_settings.json()["event_kinds"] == ["tachy", "sos"]
     manager_share = await client.post(
         f"/api/devices/{device_id}/shares",
         json={"label": "经理生成", "ttl_hours": 24},
@@ -378,7 +374,7 @@ async def test_global_events_are_scoped_to_permitted_devices(empty_client, empty
     ).status_code == 403
 
 
-async def test_devices_members_rules_and_shares_survive_restart(tmp_path):
+async def test_devices_members_notify_settings_and_shares_survive_restart(tmp_path):
     settings = build_settings(tmp_path, devices={})
     app = create_app(settings)
     async with app.router.lifespan_context(app):
@@ -399,16 +395,17 @@ async def test_devices_members_rules_and_shares_survive_restart(tmp_path):
                 )
             ).status_code == 201
             assert (
-                await http.post(
-                    f"/api/devices/{device_id}/rules",
+                await http.put(
+                    f"/api/devices/{device_id}/notify-settings",
                     json={
-                        "name": "持久化规则",
-                        "trigger_type": "event",
-                        "event_kinds": ["tachy"],
+                        "enabled": True,
+                        "event_kinds": ["tachy", "offline"],
+                        "cooldown_s": 300,
+                        "notify_on_recover": True,
                     },
                     headers=alice["headers"],
                 )
-            ).status_code == 201
+            ).status_code == 200
             share = await http.post(
                 f"/api/devices/{device_id}/shares",
                 json={"label": "持久化分享", "ttl_hours": 24},
@@ -428,12 +425,11 @@ async def test_devices_members_rules_and_shares_survive_restart(tmp_path):
             assert bob_detail.status_code == 200, bob_detail.text
             assert bob_detail.json()["my_role"] == "viewer"
             assert bob_detail.json()["owner_username"] == "alice"
-            alice_rules = await http.get(
-                f"/api/devices/{device_id}/rules", headers=alice["headers"]
+            alice_settings = await http.get(
+                f"/api/devices/{device_id}/notify-settings", headers=alice["headers"]
             )
-            assert [item["name"] for item in alice_rules.json()["rules"]] == [
-                "持久化规则"
-            ]
+            assert alice_settings.json()["event_kinds"] == ["tachy", "offline"]
+            assert alice_settings.json()["notify_on_recover"] is True
             public = await http.get(f"/api/share/{share_token}")
             assert public.status_code == 200
             assert public.json()["share"]["label"] == "持久化分享"

@@ -98,15 +98,22 @@ test('API adapters preserve authorization and unwrap only documented collections
   const requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, options });
-    return new Response(JSON.stringify(url.includes('/rules') ? { rules: [{ id: 1 }] } : { devices: [{ device_id: 'ecg-01' }] }), { headers: { 'Content-Type': 'application/json' } });
+    const body = url.includes('/notify-settings')
+      ? { device_id: 'device/space', enabled: true, event_kinds: ['sos'], cooldown_s: 300, notify_on_recover: false, offline_threshold_s: 60, updated_at_ms: 0 }
+      : url.includes('/api/notify-logs')
+        ? { logs: [{ id: 3 }] }
+        : { devices: [{ device_id: 'ecg-01' }] };
+    return new Response(JSON.stringify(body), { headers: { 'Content-Type': 'application/json' } });
   };
   try {
     const api = new ApiClient({ baseUrl: 'https://example.com/api/', token: 'opaque-token' });
     assert.equal(normalizeBaseUrl('https://example.com/api/'), 'https://example.com');
     assert.equal((await api.getDevices())[0].device_id, 'ecg-01');
-    assert.equal((await api.getRules('device/space'))[0].id, 1);
+    assert.equal((await api.getNotifySettings('device/space')).device_id, 'device/space');
+    assert.equal((await api.getNotifyLogs({ channel_id: 0, limit: 50 }))[0].id, 3);
     assert.equal(requests[0].options.headers.Authorization, 'Bearer opaque-token');
-    assert.equal(requests[1].url, 'https://example.com/api/devices/device%2Fspace/rules');
+    assert.equal(requests[1].url, 'https://example.com/api/devices/device%2Fspace/notify-settings');
+    assert.equal(requests[2].url, 'https://example.com/api/notify-logs?channel_id=0&limit=50', 'zero is a valid channel id, not an empty value');
     assert.equal(requests[0].options.credentials, 'omit');
     api.logout(); assert.equal(api.token, '');
   } finally { globalThis.fetch = originalFetch; }

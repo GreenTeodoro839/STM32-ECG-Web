@@ -151,19 +151,41 @@
 
 命令响应结构为 `{cmd_id,device_id,op,params,operator,status,rtt_ms,sent_at_ms,acked_at_ms,message,cfg_ver?,saved_eeprom?}`。status 可能 `pending` / `acked` / `failed` / `timeout` / `offline`。HTTP 200 不等于硬件已执行，须显示真实命令状态；默认 8 秒超时。离线普通指令只记录 `offline`，不会等重连执行。`GET /api/devices/{id}/cmds?limit=50` 返回倒序数组。
 
-## 通知推送规则与通知
+## 个人通知订阅、微信订阅消息与推送渠道
 
-- `GET /api/alarm-presets` → `{presets:[...]}`（4 套：`sos_fall` / `hr_rhythm` / `lead_env` / `link_offline`）。
-- `GET /api/devices/{id}/rules` → `{rules:[...]}`。
-- POST 新建、PUT `/rules/{rule_id}` 更新、DELETE 删除。PUT 是整对象替换，**启停时须回传规则原有触发方式等全部字段**，至少保留 `name` 与 `trigger_type` / `event_kinds` 或 `offline_s`，否则默认值可能覆盖原有配置。
-- 规则字段：`name,preset_key,enabled,severity,trigger_type,event_kinds,offline_s,cooldown_s,notify_on_recover,title_template,message_template,channel_ids`。严重级别 `info/warn/high/critical`；`trigger_type` 为 `event`（订阅设备上报事件，`event_kinds` 非空）或 `offline`（设备离线守卫，`offline_s` 正整数）。旧的 `logic/conditions/duration_s/ignore_motion_artifact` 已移除，携带会被拒绝为 422。
-- 临床与环境告警以设备端 `EVENT` 为准，规则只发送外部推送、不新建 `source="rule"` 事件；离线守卫会产生 `kind="offline"`, `source="offline"` 的连接性事件。
-- 通知 `/api/notify-presets`、`/api/notify-channels`、`/api/notify-logs` 分别返回 `{presets,placeholders,tokens}`、`{channels}`、`{logs}`。渠道归属当前账号，规则只能绑定本人渠道。
-- 渠道 POST/PUT 字段：`name,preset_key,enabled,url,request_method,request_type,request_headers,request_body,verify_tls`；HTTP 方法支持 GET/POST/PUT，类型支持 json/form/text。PUT 保留全部字段。
-- `POST /api/notify-channels/{id}/test` 可接收 `{device_id}`，会真实发送通知；前端只由显式点击发起。自动测试使用禁用渠道和模拟响应，不调用外部发送。
-- `GET /api/notify-logs?channel_id=&device_id=&limit=50` 支持渠道/设备筛选，limit 1–500。
-- 规则页覆盖恢复通知、标题/正文模板、渠道选择；设备事件以中文多选呈现，离线守卫填写超时秒数。
-- 后端规则模板支持的变量与 notify-presets 的 tokens 一致（含 `#LUX#/#ENV_LEVEL#/#LIGHT_STATE#/#RHYTHM_CODE#/#OFFLINE_S#`）。模板预览是本地快照代入；最终通知由后端在事件触发时渲染。
+> 旧的每设备告警规则（`alarm_rules`）、`/api/alarm-presets`、`/api/devices/{id}/rules*` 与 `/api/notify-presets` 已删除，访问返回 `404`；前端不再保留对应代码。临床与环境告警仍以设备端 `EVENT` 为唯一事实来源。
+
+### 个人订阅（每成员、每设备）
+
+- `GET /api/devices/{id}/notify-settings` 返回当前账号在该设备的 `NotifySubscription`；没有保存过时返回默认对象（`updated_at_ms=0`）。
+- `PUT /api/devices/{id}/notify-settings` 只接受四个字段：`enabled`、`event_kinds`、`cooldown_s`、`notify_on_recover`。前端不会发送 `device_id`、`offline_threshold_s` 或界面内部字段。
+- `event_kinds` 只能包含 4.1 表中的 11 项，允许空数组（配合 `enabled=false`）；`cooldown_s` 只能是 `60` / `300` / `900`（否则 `422`）。冷却按 `(user, kind)` 独立计时，`sos` / `fall` 永不冷却。
+- `offline_threshold_s` 来自 `ECG_OFFLINE_GUARD_S`，只读展示；离线事件卡与说明应动态读取该值。
+- 每个成员（`owner` / `manager` / `viewer`）都有自己独立的一行订阅。`viewer` 也能读写自己的设置，前端不应按管理权限禁用。
+- 默认值：11 类全部开启、`enabled=true`、`cooldown_s=300`、`notify_on_recover=false`。
+
+### 微信小程序订阅消息
+
+- 微信状态由 `GET /api/notify-channels` 的 `wechat` 字段或 `GET /api/auth/wechat/status` 返回，字段包括 `configured`、`push_configured`、`bound`、`openid_masked`、`push_enabled`、`scope`、`quota_exhausted`、`last_push_*`。
+- `quota_exhausted=true` 表示微信返回 `43101`（未授权或一次性订阅次数耗尽），后端不再尝试发送；需要用户在小程序重新授权。
+- `PATCH /api/auth/wechat/preferences` 接受 `{scope: "urgent"|"all"}` 或 `{push_enabled: false}`；开启推送还需要新的 `code`（否则 `422`），未绑定返回 `404`。Web 界面只做级别切换与暂停。
+- `POST /api/auth/wechat/test` 可选 `{device_id}`，要求服务端已配置订阅消息（否则 `503`）、账号已绑定（否则 `404`）且有设备查看权限（否则 `403`）。返回 `{ok, errcode, errmsg, status_code, latency_ms, message_preview, error}`；前端以弹窗展示消息内容。
+- 微信永远不发送恢复通知；恢复只走用户启用的第三方通道。
+
+### 推送渠道
+
+- `GET /api/notify-channels` 返回**完整对象** `{wechat, channels}`，不再只返回数组。`channels` 仅包含当前账号自己的通道，调用方必须按 `{wechat, channels}` 消费。
+- `POST` / `PUT /api/notify-channels[/{id}]` 只接受 `provider`、`name`、`target`、`secret`、`scope`、`enabled`。`provider` 固定为 `serverchan` / `wecom` / `dingtalk` / `feishu`；`scope` 为 `urgent` 或 `all`。
+- `target`：`serverchan` 可用 SendKey（`SCT...` / `sctp...`）或完整 `http(s)` 地址；其余平台必须是 `http(s)` Webhook URL。`secret` 可空，只用于钉钉 / 飞书加签，**永不写入通知日志**。响应包含 `secret` 与 `has_secret`。
+- `POST /api/notify-channels/{id}/test` 可选 `{device_id}`，会真实发送并写入 `notify_logs`；前端只在显式点击时调用，自动化测试不会调用真实发送。
+- `GET /api/notify-logs?channel_id=&device_id=&limit=50` 中 **`channel_id=0` 是微信订阅消息的合法筛选值**，前端查询串必须保留零，不能按空值过滤。日志字段：`channel_id`、`channel_name`、`provider`、`device_id`、`event_kind`、`state`、`title`、`message_preview`、`ok`、`status_code`、`latency_ms`、`response_preview`、`error`、`created_at_ms`。
+- **HTTP 200 也可能是业务失败**：平台业务码非 0 时 `ok=false`，`error` 保留平台返回码与消息。前端状态只能显示「已送达 / 模拟成功 / 发送失败」，不能写「HTTP 成功」。
+
+### 前端行为
+
+- 设备设置任何开关或下拉变动后即时 `PUT`，带写入序号防止迟到的 GET 覆盖新值；失败回滚并 toast。
+- 切换设备或进入「通知提醒」Tab 时，重新读取该设备的订阅、账号级 `{wechat, channels}` 和最近日志；没有设备时也照常展示接收方式与推送记录。
+- 渠道列表按账号级加载；刷新时迟到的旧快照不得覆盖已完成的启停写入。
 
 ## 已发现的实现注意点
 

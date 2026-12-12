@@ -5,8 +5,9 @@ Implements ``API_CONTRACT.md`` v2:
 * account registration / login / stateless bearer tokens (7 days)
 * dynamic device creation & claiming, per-device RBAC (viewer/manager/owner)
 * family sharing and public read-only share links
-* notification push rules (device-reported events / offline guard) + presets
-* generic Nezha-style HTTP notification channels
+* per-member notification subscriptions (11 event kinds) + built-in 60 s
+  device-offline guard
+* four built-in push providers (Server酱 / WeCom / DingTalk / Feishu)
 * ward / single-bed / share WebSocket streams with permission filtering
 """
 
@@ -51,6 +52,8 @@ from .auth import (
 from .config import Settings, default_bed_name
 from .gateway import GatewayServer
 from .models import (
+    ALLOWED_COOLDOWN_S,
+    NOTIFY_EVENT_KINDS,
     cmd_to_item,
     default_config,
     event_to_item,
@@ -59,13 +62,12 @@ from .models import (
     member_to_item,
     notify_channel_to_item,
     notify_log_to_item,
-    rule_to_item,
+    notify_subscription_to_item,
     share_to_item,
     user_to_item,
     vitals_to_item,
 )
-from .notifier import NOTIFY_PRESETS, NOTIFY_TOKENS, Notifier, build_test_context
-from .rules import ALARM_PRESETS, validate_rule
+from .notifier import Notifier, compose_notification
 from .session import DeviceSession, PairingError, SessionManager
 from .store import DuplicateError, Store, iotda_configured
 from .wechat import WeChatClient, WeChatError, binding_to_status
@@ -143,33 +145,26 @@ class ShareCreateBody(BaseModel):
     ttl_hours: Literal[1, 24, 168, 720] | None = None
 
 
-class AlarmRuleBody(BaseModel):
+class NotifySettingsBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    name: str = Field(min_length=1, max_length=128)
-    preset_key: str | None = Field(default=None, max_length=64)
     enabled: bool = True
-    severity: Literal["info", "warn", "high", "critical"] = "warn"
-    trigger_type: Literal["event", "offline"] = "event"
-    event_kinds: list[str] = Field(default_factory=list)
-    offline_s: int | None = Field(default=None, ge=1, le=2_592_000)
-    cooldown_s: int = Field(default=60, ge=0, le=604800)
+    event_kinds: list[str] = Field(
+        default_factory=lambda: list(NOTIFY_EVENT_KINDS)
+    )
+    cooldown_s: int = 300
     notify_on_recover: bool = False
-    title_template: str = Field(default="", max_length=255)
-    message_template: str = Field(default="", max_length=4000)
-    channel_ids: list[int] = Field(default_factory=list)
 
 
 class NotifyChannelBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["serverchan", "wecom", "dingtalk", "feishu"]
     name: str = Field(min_length=1, max_length=128)
-    preset_key: str | None = Field(default=None, max_length=64)
+    target: str = Field(min_length=1, max_length=1024)
+    secret: str = Field(default="", max_length=255)
+    scope: Literal["urgent", "all"] = "all"
     enabled: bool = True
-    url: str = Field(min_length=1, max_length=1024)
-    request_method: Literal["GET", "POST", "PUT"] = "POST"
-    request_type: Literal["json", "form", "text"] = "json"
-    request_headers: dict[str, str] = Field(default_factory=dict)
-    request_body: str = Field(default="", max_length=20000)
-    verify_tls: bool = True
 
 
 class ChannelTestBody(BaseModel):
@@ -201,12 +196,20 @@ class CmdBody(BaseModel):
 
 class WeChatBindBody(BaseModel):
     code: str = Field(min_length=1, max_length=128)
-    push_enabled: bool = True
+    #: Binding alone no longer enables pushes: the user must explicitly grant
+    #: (and re-grant) subscribe-message authorisation.
+    push_enabled: bool = False
     force: bool = False
 
 
 class WeChatPushToggleBody(BaseModel):
     push_enabled: bool
+    code: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class WeChatPreferencesBody(BaseModel):
+    scope: Literal["urgent", "all"] | None = None
+    push_enabled: bool | None = None
     code: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -285,36 +288,68 @@ def _validate_username(username: str) -> str:
     return username
 
 
-def _notification_test_context(
+def _compose_test_message(
     manager: SessionManager,
     store: Store,
     user: dict[str, Any],
     device_id: str | None,
-) -> dict[str, str]:
-    """Build the ``#TAG#`` test context, optionally from a real device."""
-    context = build_test_context()
-    if not device_id:
-        return context
-    ensure_device_role(store, user, device_id, "viewer")
-    session = manager.get(device_id)
-    device = store.get_device(device_id) or {}
-    context = build_test_context(
-        device_id=device_id,
-        bed_name=str(device.get("bed_name") or device_id),
+) -> dict[str, Any]:
+    """Build the composed test notification (optionally from a real device)."""
+    device: dict[str, Any] = {}
+    session: DeviceSession | None = None
+    if device_id:
+        ensure_device_role(store, user, device_id, "viewer")
+        device = store.get_device(device_id) or {}
+        session = manager.get(device_id)
+    return compose_notification(
+        device_id=device_id or "",
+        bed_name=str(device.get("bed_name") or device_id or "测试床位"),
         patient_note=str(device.get("patient_note") or ""),
+        kind="test",
+        severity="info",
+        state="test",
+        vitals=dict(session.vitals) if session is not None else {},
+        imu=dict(session.imu) if session is not None else {},
+        env=dict(session.env) if session is not None else {},
         now_ms=manager.now_ms(),
     )
-    if session is not None:
-        snapshot = manager.build_snapshot(session, user)
-        context["#HR#"] = str(snapshot["vitals"].get("hr") or 0)
-        context["#RR#"] = str(snapshot["vitals"].get("rr_ms") or 0)
-        context["#SQI#"] = str(snapshot["vitals"].get("sqi") or 0)
-        context["#POSTURE#"] = snapshot["imu"].get("posture_label") or ""
-        context["#MOTION#"] = str(snapshot["imu"].get("motion_score") or 0)
-        context["#TEMP#"] = str(snapshot["env"].get("temp_c") or "")
-        context["#HUMI#"] = str(snapshot["env"].get("humi_pct") or "")
-        context["#PRESSURE#"] = str(snapshot["env"].get("press_hpa") or "")
-    return context
+
+
+def _validate_channel_target(provider: str, target: str) -> str:
+    target = str(target or "").strip()
+    if provider == "serverchan":
+        if target.startswith(("http://", "https://")):
+            _validate_url(target)
+        elif not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", target):
+            raise HTTPException(
+                status_code=422, detail="Server酱 SendKey 格式不正确"
+            )
+        return target
+    _validate_url(target)
+    return target
+
+
+def _notify_settings_fields(body: NotifySettingsBody) -> dict[str, Any]:
+    kinds: list[str] = []
+    for raw in body.event_kinds:
+        kind = str(raw or "").strip()
+        if kind not in NOTIFY_EVENT_KINDS:
+            raise HTTPException(
+                status_code=422, detail=f"不支持的事件类型: {kind or '(空)'}"
+            )
+        if kind not in kinds:
+            kinds.append(kind)
+    if body.cooldown_s not in ALLOWED_COOLDOWN_S:
+        raise HTTPException(
+            status_code=422,
+            detail=f"cooldown_s 必须是 {', '.join(str(v) for v in ALLOWED_COOLDOWN_S)} 之一",
+        )
+    return {
+        "enabled": bool(body.enabled),
+        "event_kinds": kinds,
+        "cooldown_s": int(body.cooldown_s),
+        "notify_on_recover": bool(body.notify_on_recover),
+    }
 
 
 def _validate_url(url: str) -> str:
@@ -614,6 +649,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = Store(settings.db_url, base_dir=settings.base_dir)
         manager: SessionManager | None = None
         gateway: GatewayServer | None = None
+        notifier: Notifier | None = None
+        wechat: WeChatClient | None = None
         heartbeat: asyncio.Task | None = None
         try:
             store.init_schema()
@@ -631,6 +668,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
             notifier = Notifier(settings, store)
             wechat = WeChatClient(settings, store)
+            await notifier.start()
+            await wechat.start()
             manager = SessionManager(settings, store, notifier, wechat)
             await manager.initialize()
             gateway = GatewayServer(settings, manager)
@@ -651,12 +690,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await gateway.stop()
             if manager is not None:
                 await manager.shutdown()
+            if notifier is not None:
+                await notifier.close()
+            if wechat is not None:
+                await wechat.close()
             store.close()
 
     app = FastAPI(
         title="ECG-IoT Backend",
         version="2.0.0",
-        description="STM32F429 ECG telemetry gateway, account RBAC, alarm rules and notifications",
+        description="STM32F429 ECG telemetry gateway, account RBAC, notification subscriptions and providers",
         lifespan=lifespan,
     )
     app.state.settings = settings
@@ -776,19 +819,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         store = _store(request)
         uid = int(user["id"])
-        if body.push_enabled and request.method == "PUT":
+        binding = store.get_wechat_binding_by_user(uid)
+        if binding is None:
+            raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+        if body.push_enabled:
+            # Enabling (or re-authorising) always needs proof of the WeChat
+            # identity.  Disabling is always allowed without a code.
             if not body.code:
-                raise HTTPException(status_code=422, detail="请提供微信登录凭证")
+                raise HTTPException(
+                    status_code=422, detail="请提供微信登录凭证"
+                )
             try:
                 identity = await request.app.state.wechat.jscode2session(body.code)
             except WeChatError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-            binding = store.get_wechat_binding_by_user(uid)
-            if not binding:
-                raise HTTPException(status_code=404, detail="尚未绑定微信账号")
             if binding["openid"] != identity["openid"]:
                 raise HTTPException(status_code=409, detail="当前微信与已绑定的微信不一致")
-        row = store.update_wechat_push_enabled(uid, body.push_enabled)
+        row = store.update_wechat_preferences(uid, push_enabled=body.push_enabled)
+        if row is None:
+            raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+        return binding_to_status(request.app.state.settings, row)
+
+    @app.patch("/api/auth/wechat/preferences")
+    async def wechat_preferences(
+        body: WeChatPreferencesBody,
+        request: Request,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """Update the WeChat push scope / pause pushes.
+
+        Enabling ``push_enabled`` here needs a fresh ``code`` (the Mini Program
+        normally uses ``PUT /api/auth/wechat/push`` after the user grants the
+        one-time subscription); plain PATCH may only pause or change scope.
+        """
+        if body.scope is None and body.push_enabled is None:
+            raise HTTPException(status_code=422, detail="至少需要修改一个字段")
+        store = _store(request)
+        uid = int(user["id"])
+        binding = store.get_wechat_binding_by_user(uid)
+        if binding is None:
+            raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+        if body.push_enabled:
+            if not body.code:
+                raise HTTPException(
+                    status_code=422,
+                    detail="开启微信推送需要提供 wx.login 凭证 code",
+                )
+            try:
+                identity = await request.app.state.wechat.jscode2session(body.code)
+            except WeChatError as exc:
+                raise HTTPException(
+                    status_code=exc.status_code, detail=exc.detail
+                ) from exc
+            if binding["openid"] != identity["openid"]:
+                raise HTTPException(
+                    status_code=409, detail="当前微信与已绑定的微信不一致"
+                )
+        row = store.update_wechat_preferences(
+            uid, scope=body.scope, push_enabled=body.push_enabled
+        )
         if row is None:
             raise HTTPException(status_code=404, detail="尚未绑定微信账号")
         return binding_to_status(request.app.state.settings, row)
@@ -839,16 +928,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row is None:
             raise HTTPException(status_code=404, detail="尚未绑定微信账号")
         device_id = body.device_id if body is not None else None
-        context = _notification_test_context(manager, store, user, device_id)
-        context["#TITLE#"] = f"【{context.get('#BED_NAME#') or ''}】模拟异常测试"
-        context["#KIND#"] = "模拟告警测试"
-        context["#RULE_NAME#"] = "微信模拟测试"
+        message = _compose_test_message(manager, store, user, device_id)
         return await wechat.send_subscribe_message(
             openid=str(row["openid"]),
             user_id=int(user["id"]),
-            context=context,
+            context=message["context"],
             device_id=device_id,
-            rule_name="微信模拟测试",
+            event_kind="test",
+            state="test",
+            event_id=None,
         )
 
     # -- health / overview --------------------------------------------- #
@@ -1305,84 +1393,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await manager.ensure_event_wave_by_id(str(row["device_id"]), int(event_id))
         row = await asyncio.to_thread(store.get_event, int(event_id)) or row
         return _replay_payload(store, manager, row)
-
-    # -- alarm presets / rules ----------------------------------------- #
-    @app.get("/api/alarm-presets")
-    async def alarm_presets(
-        user: dict[str, Any] = Depends(get_current_user),
-    ) -> dict[str, Any]:
-        return {"presets": ALARM_PRESETS}
-
-    @app.get("/api/devices/{device_id}/rules")
-    async def list_rules(
+    # -- personal notification settings -------------------------------- #
+    @app.get("/api/devices/{device_id}/notify-settings")
+    async def get_notify_settings(
         device_id: str,
         request: Request,
         ctx: dict[str, Any] = Depends(require_device_role("viewer")),
     ) -> dict[str, Any]:
-        rows = _store(request).list_rules(device_id)
-        return {"rules": [rule_to_item(row) for row in rows]}
+        store = _store(request)
+        row = store.get_notify_subscription(
+            int(ctx["user"]["id"]), device_id
+        )
+        return notify_subscription_to_item(
+            row,
+            device_id=device_id,
+            offline_threshold_s=request.app.state.settings.offline_guard_s,
+        )
 
-    @app.post("/api/devices/{device_id}/rules", status_code=201)
-    async def create_rule(
+    @app.put("/api/devices/{device_id}/notify-settings")
+    async def put_notify_settings(
         device_id: str,
-        body: AlarmRuleBody,
+        body: NotifySettingsBody,
         request: Request,
-        ctx: dict[str, Any] = Depends(require_device_role("manager")),
+        ctx: dict[str, Any] = Depends(require_device_role("viewer")),
     ) -> dict[str, Any]:
         store = _store(request)
-        fields = _rule_fields(store, ctx["user"], body)
-        row = store.create_rule(device_id, fields)
-        await _manager(request).reload_rules(device_id)
-        return rule_to_item(row)
-
-    @app.put("/api/devices/{device_id}/rules/{rule_id}")
-    async def update_rule(
-        device_id: str,
-        rule_id: int,
-        body: AlarmRuleBody,
-        request: Request,
-        ctx: dict[str, Any] = Depends(require_device_role("manager")),
-    ) -> dict[str, Any]:
-        store = _store(request)
-        existing = store.get_rule_for_device(device_id, int(rule_id))
-        if existing is None:
-            raise HTTPException(status_code=404, detail="规则不存在")
-        fields = _rule_fields(store, ctx["user"], body)
-        row = store.update_rule(int(rule_id), fields)
-        await _manager(request).reload_rules(device_id)
-        return rule_to_item(row)
-
-    @app.delete("/api/devices/{device_id}/rules/{rule_id}")
-    async def delete_rule(
-        device_id: str,
-        rule_id: int,
-        request: Request,
-        ctx: dict[str, Any] = Depends(require_device_role("manager")),
-    ) -> dict[str, Any]:
-        store = _store(request)
-        if not store.delete_rule(device_id, int(rule_id)):
-            raise HTTPException(status_code=404, detail="规则不存在")
-        await _manager(request).reload_rules(device_id)
-        return {"ok": True}
+        fields = _notify_settings_fields(body)
+        row = store.upsert_notify_subscription(
+            int(ctx["user"]["id"]), device_id, fields
+        )
+        return notify_subscription_to_item(
+            row,
+            device_id=device_id,
+            offline_threshold_s=request.app.state.settings.offline_guard_s,
+        )
 
     # -- notification channels ----------------------------------------- #
-    @app.get("/api/notify-presets")
-    async def notify_presets(
-        user: dict[str, Any] = Depends(get_current_user),
-    ) -> dict[str, Any]:
-        return {
-            "presets": NOTIFY_PRESETS,
-            "placeholders": NOTIFY_TOKENS,
-            "tokens": NOTIFY_TOKENS,
-        }
-
     @app.get("/api/notify-channels")
     async def list_channels(
         request: Request,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        rows = _store(request).list_channels(int(user["id"]))
-        return {"channels": [notify_channel_to_item(row) for row in rows]}
+        store = _store(request)
+        rows = store.list_channels(int(user["id"]))
+        binding = store.get_wechat_binding_by_user(int(user["id"]))
+        return {
+            "wechat": binding_to_status(request.app.state.settings, binding),
+            "channels": [notify_channel_to_item(row) for row in rows],
+        }
 
     @app.post("/api/notify-channels", status_code=201)
     async def create_channel(
@@ -1391,7 +1449,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
         fields = body.model_dump()
-        _validate_url(fields["url"])
+        fields["target"] = _validate_channel_target(
+            fields["provider"], fields["target"]
+        )
         row = _store(request).create_channel(int(user["id"]), fields)
         return notify_channel_to_item(row)
 
@@ -1405,7 +1465,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _store(request)
         _owned_channel(store, int(channel_id), int(user["id"]))
         fields = body.model_dump()
-        _validate_url(fields["url"])
+        fields["target"] = _validate_channel_target(
+            fields["provider"], fields["target"]
+        )
         row = store.update_channel(int(channel_id), fields)
         return notify_channel_to_item(row)
 
@@ -1431,10 +1493,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = _manager(request)
         channel = _owned_channel(store, int(channel_id), int(user["id"]))
         device_id = body.device_id if body is not None else None
-        context = _notification_test_context(manager, store, user, device_id)
-        return await request.app.state.notifier.test_channel(
-            channel, context, device_id=device_id
+        message = _compose_test_message(manager, store, user, device_id)
+        result = await request.app.state.notifier.test_channel(
+            channel, message, device_id=device_id
         )
+        return {
+            "ok": result["ok"],
+            "status_code": result["status_code"],
+            "latency_ms": result["latency_ms"],
+            "response_preview": result["response_preview"],
+            "message_preview": result["message_preview"],
+            "error": result["error"],
+        }
+
 
     @app.get("/api/notify-logs")
     async def notify_logs(
@@ -1909,34 +1980,3 @@ def _owned_channel(
     if int(channel.get("owner_user_id") or 0) != int(owner_user_id):
         raise HTTPException(status_code=403, detail="只有通道拥有者可以操作")
     return channel
-
-
-def _rule_fields(
-    store: Store, user: dict[str, Any], body: AlarmRuleBody
-) -> dict[str, Any]:
-    try:
-        trigger = validate_rule(
-            trigger_type=body.trigger_type,
-            event_kinds=body.event_kinds,
-            offline_s=body.offline_s,
-            cooldown_s=body.cooldown_s,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    channel_ids = [int(value) for value in body.channel_ids]
-    if channel_ids:
-        channels = store.get_channels_by_ids(channel_ids)
-        owned = {
-            int(channel["id"])
-            for channel in channels
-            if int(channel.get("owner_user_id") or 0) == int(user["id"])
-        }
-        missing = [value for value in channel_ids if value not in owned]
-        if missing:
-            raise HTTPException(
-                status_code=422, detail=f"通知通道不存在或无权使用: {missing}"
-            )
-    fields = body.model_dump()
-    fields.update(trigger)
-    fields["channel_ids"] = channel_ids
-    return fields

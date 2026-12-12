@@ -144,7 +144,7 @@ function monitor(initial = device()) {
     ApiClient: class {}, DemoClient: class {}, ECGChart: Chart, SpectrumChart,
     icon: () => '', sparkline: () => '', trendChart: () => '', accEnvelopeChart: (samples, opts = {}) => `<svg data-acc="${samples.length}" data-fs="${opts.fs || 8}"></svg>`, renderHistory: () => '', mountHistory: () => null,
     renderSharingTab: () => '', mountSharingTab: () => () => {}, shareStatusInfo: () => ({ key: 'active', label: '有效', badgeType: '' }),
-    createNotificationUI: () => ({ reset() {}, destroy() {} }),
+    createNotificationUI: () => ({ reset() {}, destroy() {}, renderNotifyCenter: () => '', mountNotifyCenter: () => () => {}, load: async () => {} }),
   });
   vm.runInContext(`${source}\nglobalThis.appTest = { state, onMessage, updateLive, setDeviceSnapshot, selectDevice, loadRouteData, refreshBackground, renderPage, expandWave, closeModal, openEvent, resendSosAck };`, context);
   const app = context.appTest;

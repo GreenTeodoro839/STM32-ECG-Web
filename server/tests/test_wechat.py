@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import re
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlsplit
 
@@ -11,12 +12,15 @@ from httpx import ASGITransport, AsyncClient
 
 from app import protocol
 from app.api import create_app
+from app.models import NOTIFY_EVENT_KINDS
 from app.wechat import (
     WECHAT_CHANNEL_ID,
     WECHAT_CHANNEL_NAME,
+    build_subscribe_page,
     sanitize_subscribe_value,
 )
 from tests.support import (
+    AsyncHttpServer,
     FakeClock,
     TcpDevice,
     build_settings,
@@ -87,6 +91,13 @@ class MockWeChatServer:
 
     def sends(self) -> list[dict[str, Any]]:
         return self.requests_for(SUBSCRIBE_SEND_PATH)
+
+    def sends_to(self, openid: str) -> list[dict[str, Any]]:
+        return [
+            request
+            for request in self.sends()
+            if request["body"].get("touser") == openid
+        ]
 
     async def _handle(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -202,6 +213,8 @@ async def test_unconfigured_deployment_disables_binding_login_and_push(tmp_path)
         assert body["bound"] is False
         assert body["openid_masked"] is None
         assert body["push_enabled"] is False
+        assert body["scope"] == "urgent"
+        assert body["quota_exhausted"] is False
         assert body["template_id"] == ""
 
         bind = await _bind(client, alice["headers"], "any-code")
@@ -217,9 +230,9 @@ async def test_unconfigured_deployment_disables_binding_login_and_push(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# 2. bind / status / toggle / unbind lifecycle
+# 2. bind / status / preferences / unbind lifecycle
 # ---------------------------------------------------------------------------
-async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
+async def test_bind_status_preferences_and_unbind(tmp_path):
     openids = {
         "alice-code": "oAliceOpenId0001234",
         "bob-code": "oBobOpenId00012345",
@@ -250,16 +263,18 @@ async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
             "openid": openids[query["js_code"][0]],
             "unionid": "union-abc",
         }
+        # Binding alone keeps pushes off until the user grants subscription.
         response = await _bind(client, alice["headers"], "alice-code")
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["configured"] is True
         assert body["push_configured"] is True
         assert body["bound"] is True
-        assert body["push_enabled"] is True
+        assert body["push_enabled"] is False
+        assert body["scope"] == "urgent"
+        assert body["quota_exhausted"] is False
         assert body["openid_masked"] == "oAli***1234"
         assert body["template_id"] == "tpl-subscribe"
-        # Neither the AppSecret nor the raw OpenID may leak in any response.
         assert "wx-test-secret" not in response.text
         assert openids["alice-code"] not in response.text
 
@@ -273,12 +288,15 @@ async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
         assert binding is not None
         assert binding["openid"] == openids["alice-code"]
         assert binding["unionid"] == "union-abc"
+        assert binding["scope"] == "urgent"
         created_at = int(binding["created_at_ms"])
 
-        # Re-binding the same account is idempotent and keeps created_at.
-        again = await _bind(client, alice["headers"], "alice-code")
-        assert again.status_code == 200
-        assert again.json()["bound"] is True
+        # Explicit push_enabled=True still works (compatibility path).
+        enabled = await _bind(
+            client, alice["headers"], "alice-code", push_enabled=True
+        )
+        assert enabled.status_code == 200
+        assert enabled.json()["push_enabled"] is True
         binding = store.get_wechat_binding_by_user(int(alice["user"]["id"]))
         assert int(binding["created_at_ms"]) == created_at
 
@@ -296,7 +314,8 @@ async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
         assert store.get_wechat_binding_by_user(int(bob["user"]["id"])) is not None
 
         assert (await client.get("/api/auth/config")).json()["wechat_configured"] is True
-        # Both the mini program PUT and the original PATCH toggle the same binding.
+
+        # PUT (Mini Program) may pause without a code; enabling needs proof.
         mobile = await client.put(
             "/api/auth/wechat/push",
             json={"push_enabled": False},
@@ -304,37 +323,76 @@ async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
         )
         assert mobile.status_code == 200
         assert mobile.json()["push_enabled"] is False
-        assert (await client.get(
-            "/api/auth/wechat/status", headers=bob["headers"]
-        )).json()["push_enabled"] is False
         for code, expected in [(None, 422), ("bob-code", 409), ("alice-code", 200)]:
-            enabled = await client.put(
+            toggled = await client.put(
                 "/api/auth/wechat/push",
                 json={"push_enabled": True, "code": code},
                 headers=bob["headers"],
             )
-            assert enabled.status_code == expected
-            assert bool(store.get_wechat_binding_by_user(int(bob["user"]["id"]))["push_enabled"]) == (expected == 200)
-        toggle = await client.patch(
+            assert toggled.status_code == expected
+            assert bool(
+                store.get_wechat_binding_by_user(int(bob["user"]["id"]))[
+                    "push_enabled"
+                ]
+            ) == (expected == 200)
+
+        # PATCH /bind: pausing is free, enabling needs a code.
+        paused = await client.patch(
             "/api/auth/wechat/bind",
             json={"push_enabled": False},
             headers=bob["headers"],
         )
-        assert toggle.status_code == 200
-        assert toggle.json()["push_enabled"] is False
-        toggle = await client.patch(
+        assert paused.status_code == 200
+        assert paused.json()["push_enabled"] is False
+        assert (
+            await client.patch(
+                "/api/auth/wechat/bind",
+                json={"push_enabled": True},
+                headers=bob["headers"],
+            )
+        ).status_code == 422
+        resumed = await client.patch(
             "/api/auth/wechat/bind",
-            json={"push_enabled": True},
+            json={"push_enabled": True, "code": "alice-code"},
             headers=bob["headers"],
         )
-        assert toggle.status_code == 200
-        assert toggle.json()["push_enabled"] is True
-        unbound_toggle = await client.patch(
-            "/api/auth/wechat/bind",
-            json={"push_enabled": True},
+        assert resumed.status_code == 200
+        assert resumed.json()["push_enabled"] is True
+
+        # PATCH /preferences changes scope and can pause; enabling needs code.
+        scoped = await client.patch(
+            "/api/auth/wechat/preferences",
+            json={"scope": "all"},
+            headers=bob["headers"],
+        )
+        assert scoped.status_code == 200
+        assert scoped.json()["scope"] == "all"
+        assert (
+            await client.patch(
+                "/api/auth/wechat/preferences",
+                json={"push_enabled": True},
+                headers=bob["headers"],
+            )
+        ).status_code == 422
+        assert (
+            await client.patch(
+                "/api/auth/wechat/preferences",
+                json={"push_enabled": True, "code": "alice-code"},
+                headers=bob["headers"],
+            )
+        ).status_code == 200
+        unbound_pref = await client.patch(
+            "/api/auth/wechat/preferences",
+            json={"scope": "all"},
             headers=carol["headers"],
         )
-        assert unbound_toggle.status_code == 404
+        assert unbound_pref.status_code == 404
+        bad_scope = await client.patch(
+            "/api/auth/wechat/preferences",
+            json={"scope": "everything"},
+            headers=bob["headers"],
+        )
+        assert bad_scope.status_code == 422
 
         # DELETE is clean and idempotent.
         deleted = await client.delete(
@@ -380,6 +438,8 @@ async def test_wechat_quick_login_issues_working_token(tmp_path):
         body = login.json()
         assert body["user"]["id"] == alice["user"]["id"]
         assert body["wechat"]["bound"] is True
+        assert body["wechat"]["scope"] == "urgent"
+        assert body["wechat"]["quota_exhausted"] is False
         assert body["wechat"]["openid_masked"] == "oAli***d777"
         assert "wx-test-secret" not in login.text
         assert "oAliceLoginOpenId777" not in login.text
@@ -438,19 +498,17 @@ async def test_invalid_token_triggers_refresh_and_single_retry(tmp_path):
         result = response.json()
         assert result["ok"] is True
         assert result["errcode"] == 0
-        # One failed send with token-1, one successful retry with token-2.
         assert server.count(SUBSCRIBE_SEND_PATH) == 2
         sends = server.sends()
         assert sends[0]["query"]["access_token"] == ["token-1"]
         assert sends[1]["query"]["access_token"] == ["token-2"]
-        # Initial token + one refresh.
         assert server.count(STABLE_TOKEN_PATH) == 2
 
 
 # ---------------------------------------------------------------------------
-# 5. /api/auth/wechat/test payload sanitisation, permissions and logging
+# 5. /api/auth/wechat/test payload, page, permissions and logging
 # ---------------------------------------------------------------------------
-async def test_wechat_test_sanitizes_payload_and_records_result(tmp_path):
+async def test_wechat_test_sanitizes_payload_records_result_and_pages(tmp_path):
     long_bed = "一二三四五六七八九十一二三四五六七八九十甲乙"
     async with wechat_env(
         tmp_path,
@@ -485,21 +543,33 @@ async def test_wechat_test_sanitizes_payload_and_records_result(tmp_path):
         assert result["errcode"] == 0
         assert result["status_code"] == 200
         assert result["error"] is None
+        assert result["message_preview"] == "推送通道连接正常"
 
         payload = server.sends()[-1]["body"]
         assert payload["template_id"] == "tpl-subscribe"
         assert payload["miniprogram_state"] == "formal"
         assert payload["touser"] == "oOpenIdalicecode"
-        assert payload["page"] == "pages/device/index?device=ecg-wx-test"
+        assert payload["page"] == "pages/index/index?device_id=ecg-wx-test"
         data = payload["data"]
-        assert set(data) == {"thing1", "time2", "thing3"}
+        assert set(data) == {"thing1", "thing2", "thing3", "time4"}
         thing1 = data["thing1"]["value"]
         assert len(thing1) <= 20
         assert thing1.endswith("…")
+        assert data["thing2"]["value"] == "通知测试"
+        assert data["thing3"]["value"] == "推送通道连接正常"
         assert re.fullmatch(
-            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", data["time2"]["value"]
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", data["time4"]["value"]
         )
-        assert data["thing3"]["value"]
+
+        # A test without a device must never leak ``test-device``.
+        bare = await client.post(
+            "/api/auth/wechat/test", json={}, headers=alice["headers"]
+        )
+        assert bare.status_code == 200
+        assert server.sends()[-1]["body"]["page"] == "pages/index/index"
+        assert "test-device" not in json.dumps(
+            server.sends()[-1]["body"], ensure_ascii=False
+        )
 
         # Another account without access to the device is rejected.
         forbidden = await client.post(
@@ -510,13 +580,16 @@ async def test_wechat_test_sanitizes_payload_and_records_result(tmp_path):
         assert forbidden.status_code == 403
 
         store = app.state.store
-        logs = store.list_notify_logs(int(alice["user"]["id"]), limit=10)
-        assert len(logs) == 1
+        logs = store.list_notify_logs(int(alice["user"]["id"]), channel_id=0, limit=10)
+        assert len(logs) == 2
         assert logs[0]["channel_id"] == WECHAT_CHANNEL_ID == 0
         assert logs[0]["channel_name"] == WECHAT_CHANNEL_NAME == "微信订阅消息"
-        assert logs[0]["device_id"] == "ecg-wx-test"
-        assert logs[0]["rule_name"] == "微信模拟测试"
-        assert logs[0]["title"] == f"【{long_bed}】模拟异常测试"
+        assert logs[0]["provider"] == "wechat"
+        assert logs[0]["event_kind"] == "test"
+        assert logs[0]["state"] == "test"
+        assert logs[0]["message_preview"] == "推送通道连接正常"
+        assert logs[0]["device_id"] is None
+        assert logs[1]["device_id"] == "ecg-wx-test"
         assert bool(logs[0]["ok"]) is True
 
         status = (
@@ -527,7 +600,7 @@ async def test_wechat_test_sanitizes_payload_and_records_result(tmp_path):
         assert status["last_push_errcode"] == 0
         assert status["last_push_error"] is None
 
-        # 43101: the user never subscribed / quota exhausted.
+        # 43101: the one-time quota is exhausted; the binding is flagged.
         server.send_handler = lambda query, body: {
             "errcode": 43101,
             "errmsg": "user refuse to accept the msg",
@@ -543,16 +616,23 @@ async def test_wechat_test_sanitizes_payload_and_records_result(tmp_path):
         assert failed_body["errcode"] == 43101
         assert "43101" in (failed_body["error"] or "")
 
-        logs = store.list_notify_logs(int(alice["user"]["id"]), limit=10)
-        assert bool(logs[0]["ok"]) is False
-        assert logs[0]["channel_id"] == WECHAT_CHANNEL_ID
-        assert "43101" in (logs[0]["error"] or "")
         status = (
             await client.get("/api/auth/wechat/status", headers=alice["headers"])
         ).json()
         assert status["last_push_ok"] is False
         assert status["last_push_errcode"] == 43101
+        assert status["quota_exhausted"] is True
         assert "43101" in (status["last_push_error"] or "")
+
+        # Re-authorising in the Mini Program clears the exhausted marker.
+        server.send_handler = lambda query, body: {"errcode": 0, "errmsg": "ok"}
+        resumed = await client.put(
+            "/api/auth/wechat/push",
+            json={"push_enabled": True, "code": "alice-code"},
+            headers=alice["headers"],
+        )
+        assert resumed.status_code == 200
+        assert resumed.json()["quota_exhausted"] is False
 
 
 def test_subscribe_value_sanitizers_cover_every_field_prefix():
@@ -579,10 +659,38 @@ def test_subscribe_value_sanitizers_cover_every_field_prefix():
     assert len(sanitize_subscribe_value("other1", "x" * 100)) == 64
 
 
+def test_subscribe_page_builder_handles_real_event_and_test_messages():
+    settings = build_settings(Path("."), wechat_subscribe_page="")
+    assert (
+        build_subscribe_page(settings, device_id="ecg-01", event_id=42)
+        == "pages/index/index?device_id=ecg-01&event_id=42"
+    )
+    assert (
+        build_subscribe_page(settings, device_id="ecg-01")
+        == "pages/index/index?device_id=ecg-01"
+    )
+    assert build_subscribe_page(settings) == "pages/index/index"
+
+
 # ---------------------------------------------------------------------------
-# 6. end-to-end: alarm rule -> WeChat fan-out with RBAC / cooldown / recovery
+# 6. end-to-end: edge event -> personal subscriptions -> WeChat + channels
 # ---------------------------------------------------------------------------
-async def test_rule_wechat_push_respects_cooldown_recovery_and_device_rbac(tmp_path):
+async def _put_settings(client, headers, device_id: str, **fields):
+    payload = {
+        "enabled": True,
+        "event_kinds": list(NOTIFY_EVENT_KINDS),
+        "cooldown_s": 60,
+        "notify_on_recover": False,
+    }
+    payload.update(fields)
+    return await client.put(
+        f"/api/devices/{device_id}/notify-settings",
+        json=payload,
+        headers=headers,
+    )
+
+
+async def test_wechat_push_scope_quota_cooldown_and_recovery(tmp_path):
     async with wechat_env(tmp_path) as (client, app, server):
         server.jscode_handler = lambda query: {
             "openid": f"oOpenId{query['js_code'][0].replace('-', '')}",
@@ -590,9 +698,7 @@ async def test_rule_wechat_push_respects_cooldown_recovery_and_device_rbac(tmp_p
         }
         users = {}
         for name in ("alice", "bob", "charlie", "dave"):
-            users[name] = await register_user(
-                client, name, "secret123", name
-            )
+            users[name] = await register_user(client, name, "secret123", name)
 
         created = await create_device(
             client,
@@ -614,134 +720,235 @@ async def test_rule_wechat_push_respects_cooldown_recovery_and_device_rbac(tmp_p
         openids: dict[str, str] = {}
         for name, user in users.items():
             response = await _bind(
-                client, user["headers"], f"{name}-code"
+                client,
+                user["headers"],
+                f"{name}-code",
+                push_enabled=True,
             )
             assert response.status_code == 200, response.text
             openids[name] = f"oOpenId{name}code"
 
-        rule = await client.post(
-            f"/api/devices/{device_id}/rules",
-            json={
-                "name": "微信推送规则",
-                "severity": "high",
-                "trigger_type": "event",
-                "event_kinds": ["tachy"],
-                "cooldown_s": 60,
-                "notify_on_recover": True,
-                "title_template": "【#BED_NAME#】#RULE_NAME#",
-                "message_template": "#STATE# #KIND#",
-                "channel_ids": [],
-            },
-            headers=users["alice"]["headers"],
-        )
-        assert rule.status_code == 201, rule.text
-        assert rule.json()["channel_ids"] == []
+        # Every member tunes their own subscription; dave is not a member.
+        for name in ("alice", "bob", "charlie"):
+            response = await _put_settings(
+                client,
+                users[name]["headers"],
+                device_id,
+                notify_on_recover=(name == "alice"),
+            )
+            assert response.status_code == 200, response.text
 
-        clock = FakeClock()
-        app.state.manager.set_clock(clock)
-        dev = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)
-        await dev.hello(device_id, device_token, boot_id="boot-wx", tick_ms=1000)
+        channel_server = await AsyncHttpServer().start()
         try:
-            def event(uid: str, state: str, tick: int) -> dict[str, Any]:
+            channel = await client.post(
+                "/api/notify-channels",
+                json={
+                    "provider": "wecom",
+                    "name": "alice recovery",
+                    "target": f"{channel_server.url}/alice",
+                    "scope": "all",
+                },
+                headers=users["alice"]["headers"],
+            )
+            assert channel.status_code == 201, channel.text
+
+            clock = FakeClock()
+            app.state.manager.set_clock(clock)
+            dev = await TcpDevice.connect("127.0.0.1", app.state.gateway.port)
+            await dev.hello(
+                device_id, device_token, boot_id="boot-wx", tick_ms=1000
+            )
+
+            def event(
+                uid: str, state: str, tick: int, kind: str = "tachy", hr: int = 150
+            ) -> dict[str, Any]:
                 return {
                     "event_uid": uid,
-                    "kind": "tachy",
+                    "kind": kind,
                     "state": state,
                     "orig_tick_ms": tick,
                     "severity": "high",
-                    "title": "tachy",
-                    "hr": 150,
+                    "title": kind,
+                    "hr": hr,
                 }
 
-            await dev.send_json(protocol.EVENT, event("wx-evt-1", "on", 2000))
-            await wait_until(
-                lambda: len(server.sends()) >= 3,
-                timeout=5.0,
-                message="rule trigger did not reach the WeChat recipients",
-            )
-            await asyncio.sleep(0.1)
-            sends = server.sends()
-            assert len(sends) == 3
-            assert {item["body"]["touser"] for item in sends} == {
-                openids["alice"],
-                openids["bob"],
-                openids["charlie"],
-            }
-            assert openids["dave"] not in {
-                item["body"]["touser"] for item in sends
-            }
+            try:
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-1", "on", 2000)
+                )
+                await wait_until(
+                    lambda: len(server.sends()) >= 3,
+                    timeout=5.0,
+                    message="trigger did not reach WeChat recipients",
+                )
+                await asyncio.sleep(0.1)
+                sends = server.sends()
+                assert len(sends) == 3
+                assert {item["body"]["touser"] for item in sends} == {
+                    openids["alice"],
+                    openids["bob"],
+                    openids["charlie"],
+                }
+                assert openids["dave"] not in {
+                    item["body"]["touser"] for item in sends
+                }
+                first_page = sends[0]["body"]["page"]
+                assert "device_id=ecg-wx-rules" in first_page
+                assert "event_id=" in first_page
+                trigger_data = sends[0]["body"]["data"]
+                assert trigger_data["thing3"]["value"] == "心率150bpm"
+                assert re.search(
+                    r"(?<!\d)0 bpm",
+                    json.dumps(trigger_data, ensure_ascii=False),
+                ) is None
 
-            # Inside cooldown: a second trigger pushes nothing.
-            clock.advance(10_000)
-            await dev.send_json(protocol.EVENT, event("wx-evt-1b", "on", 2100))
-            await asyncio.sleep(0.3)
-            assert len(server.sends()) == 3
+                # Cooldown suppresses an immediate second trigger.
+                clock.advance(10_000)
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-1b", "on", 2100)
+                )
+                await asyncio.sleep(0.3)
+                assert len(server.sends()) == 3
 
-            # Recovery notification goes to every authorized recipient.
-            clock.advance(1_000)
-            await dev.send_json(protocol.EVENT, event("wx-evt-1", "off", 2200))
-            await wait_until(
-                lambda: len(server.sends()) >= 6,
-                timeout=5.0,
-                message="rule recovery did not reach the WeChat recipients",
-            )
-            await asyncio.sleep(0.1)
-            sends = server.sends()
-            assert len(sends) == 6
-            recovery = sends[3:]
-            assert {item["body"]["touser"] for item in recovery} == {
-                openids["alice"],
-                openids["bob"],
-                openids["charlie"],
-            }
-            assert "恢复" in recovery[0]["body"]["data"]["thing3"]["value"]
+                # Recovery: alice opted in -> HTTP channel only, no WeChat.
+                channel_before = len(channel_server.requests)
+                clock.advance(1_000)
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-1", "off", 2200)
+                )
+                await wait_until(
+                    lambda: len(channel_server.requests) == channel_before + 1,
+                    timeout=5.0,
+                    message="recovery did not reach the non-WeChat channel",
+                )
+                await asyncio.sleep(0.2)
+                assert len(server.sends()) == 3
+                recovery_request = channel_server.requests[-1]
+                payload = json.loads(
+                    recovery_request["body"].decode("utf-8")
+                )
+                content = payload["markdown"]["content"]
+                assert "已恢复" in content
+                assert "恢复" not in json.dumps(
+                    server.sends(), ensure_ascii=False
+                )
 
-            # bob opts out and charlie loses device access.
-            toggled = await client.patch(
-                "/api/auth/wechat/bind",
-                json={"push_enabled": False},
-                headers=users["bob"]["headers"],
-            )
-            assert toggled.status_code == 200
-            removed = await client.delete(
-                f"/api/devices/{device_id}/members/"
-                f"{users['charlie']['user']['id']}",
-                headers=users["alice"]["headers"],
-            )
-            assert removed.status_code == 200
+                # Routine events respect the WeChat binding scope:
+                # bob switches to "all" while charlie stays "urgent".
+                scoped = await client.patch(
+                    "/api/auth/wechat/preferences",
+                    json={"scope": "all"},
+                    headers=users["bob"]["headers"],
+                )
+                assert scoped.status_code == 200
+                clock.advance(61_000)
+                before = len(server.sends())
+                await dev.send_json(
+                    protocol.EVENT,
+                    event("wx-env-1", "on", 2300, kind="env_temp", hr=0),
+                )
+                await wait_until(
+                    lambda: len(server.sends()) >= before + 1,
+                    timeout=5.0,
+                    message="scope=all binding did not receive env_temp",
+                )
+                await asyncio.sleep(0.2)
+                new_sends = server.sends()[before:]
+                assert {item["body"]["touser"] for item in new_sends} == {
+                    openids["bob"]
+                }
 
-            clock.advance(61_000)
-            before = len(server.sends())
-            await dev.send_json(protocol.EVENT, event("wx-evt-2", "on", 2300))
-            await wait_until(
-                lambda: len(server.sends()) >= before + 1,
-                timeout=5.0,
-                message="post-cooldown trigger did not reach alice",
-            )
-            await asyncio.sleep(0.2)
-            sends = server.sends()
-            assert len(sends) == before + 1
-            assert sends[-1]["body"]["touser"] == openids["alice"]
+                # 43101 marks bob as exhausted and stops further attempts.
+                # Other recipients succeed, so only bob's quota is consumed.
+                server.send_handler = lambda query, body: (
+                    {"errcode": 43101, "errmsg": "user refuse to accept the msg"}
+                    if body.get("touser") == openids["bob"]
+                    else {"errcode": 0, "errmsg": "ok"}
+                )
+                clock.advance(61_000)
+                bob_before_43101 = len(server.sends_to(openids["bob"]))
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-2", "on", 2400)
+                )
+                await wait_until(
+                    lambda: app.state.store.get_wechat_binding_by_user(
+                        int(users["bob"]["user"]["id"])
+                    )["quota_exhausted"]
+                    == 1,
+                    timeout=5.0,
+                    message="43101 did not mark quota_exhausted",
+                )
+                await asyncio.sleep(0.2)
+                assert (
+                    len(server.sends_to(openids["bob"]))
+                    == bob_before_43101 + 1
+                )
 
-            # bob is a manager: config push and event acknowledgement work.
-            config = await client.put(
-                f"/api/devices/{device_id}/config",
-                json={"thr_high": 130},
-                headers=users["bob"]["headers"],
-            )
-            assert config.status_code == 200, config.text
-            assert config.json()["config_shadow"]["desired"]["thr_high"] == 130
+                # Another urgent event no longer calls WeChat for bob.
+                server.send_handler = (
+                    lambda query, body: {"errcode": 0, "errmsg": "ok"}
+                )
+                clock.advance(61_000)
+                bob_before = len(server.sends_to(openids["bob"]))
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-3", "on", 2500)
+                )
+                await wait_until(
+                    lambda: len(server.sends_to(openids["alice"])) >= 3,
+                    timeout=5.0,
+                    message="alice did not receive the post-quota trigger",
+                )
+                await asyncio.sleep(0.2)
+                assert len(server.sends_to(openids["bob"])) == bob_before
 
-            events = app.state.store.list_events(device_id=device_id, limit=20)
-            tachy = next(
-                row for row in events if row["event_uid"] == "wx-evt-1"
-            )
-            ack = await client.post(
-                f"/api/events/{tachy['id']}/ack",
-                json={"note": "已处理"},
-                headers=users["bob"]["headers"],
-            )
-            assert ack.status_code == 200, ack.text
-            assert ack.json()["event"]["ack_note"] == "已处理"
+                # Re-authorising resets quota_exhausted and resumes pushes.
+                resumed = await client.put(
+                    "/api/auth/wechat/push",
+                    json={"push_enabled": True, "code": "bob-code"},
+                    headers=users["bob"]["headers"],
+                )
+                assert resumed.status_code == 200
+                assert resumed.json()["quota_exhausted"] is False
+                clock.advance(61_000)
+                bob_before = len(server.sends_to(openids["bob"]))
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-4", "on", 2600)
+                )
+                await wait_until(
+                    lambda: len(server.sends_to(openids["bob"])) == bob_before + 1,
+                    timeout=5.0,
+                    message="re-authorised binding did not resume pushing",
+                )
+
+                # Removing charlie stops his pushes.
+                removed = await client.delete(
+                    f"/api/devices/{device_id}/members/"
+                    f"{users['charlie']['user']['id']}",
+                    headers=users["alice"]["headers"],
+                )
+                assert removed.status_code == 200
+                clock.advance(61_000)
+                charlie_before = len(server.sends_to(openids["charlie"]))
+                await dev.send_json(
+                    protocol.EVENT, event("wx-evt-5", "on", 2700)
+                )
+                await wait_until(
+                    lambda: len(server.sends_to(openids["alice"])) >= 5,
+                    timeout=5.0,
+                    message="post-removal trigger did not reach alice",
+                )
+                await asyncio.sleep(0.2)
+                assert len(server.sends_to(openids["charlie"])) == charlie_before
+
+                logs = app.state.store.list_notify_logs(
+                    int(users["alice"]["user"]["id"]),
+                    channel_id=WECHAT_CHANNEL_ID,
+                    limit=50,
+                )
+                assert logs
+                assert all(row["provider"] == "wechat" for row in logs)
+                assert all(row["state"] in ("trigger", "test") for row in logs)
+            finally:
+                await dev.close()
         finally:
-            await dev.close()
+            await channel_server.stop()

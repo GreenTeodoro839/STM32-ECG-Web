@@ -229,7 +229,8 @@ async def run(args):
                           and after_timeout["backlog"] == new_backlog["backlog"],
                           "timeout retains the current boot's static backlog for a new page")
                     channels = await http.get("/api/notify-channels", headers=headers)
-                    check(channels.status_code == 200 and channels.json()["channels"] == [],
+                    check(channels.status_code == 200 and "wechat" in channels.json()
+                          and channels.json()["channels"] == [],
                           "test account has no notification channels configured")
         finally:
             for device in devices:

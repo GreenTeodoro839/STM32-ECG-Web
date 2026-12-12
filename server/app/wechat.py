@@ -1,6 +1,7 @@
 """WeChat Mini Program binding, quick login and subscribe-message push.
 
-The cloud talks to three WeChat endpoints through :class:`httpx.AsyncClient`:
+The cloud talks to three WeChat endpoints through one long-lived
+:class:`httpx.AsyncClient`:
 
 * ``/sns/jscode2session`` — exchange ``wx.login()`` code -> ``openid``
 * ``/cgi-bin/stable_token`` — fetch (and cache) the ``access_token``
@@ -9,8 +10,7 @@ The cloud talks to three WeChat endpoints through :class:`httpx.AsyncClient`:
 Credentials never leave the process: ``appsecret`` is only sent to WeChat,
 never returned by the API, and OpenIDs are masked in every response.  Each
 real push is recorded in ``notify_logs`` with the synthetic channel id
-:data:`WECHAT_CHANNEL_ID` so the Web UI can show WeChat alongside the generic
-HTTP channels.
+:data:`WECHAT_CHANNEL_ID` (``provider="wechat"``).
 """
 
 from __future__ import annotations
@@ -20,11 +20,12 @@ import logging
 import re
 import time
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
 from . import notifier
-from .config import Settings
+from .config import DEFAULT_WECHAT_SUBSCRIBE_PAGE, Settings
 from .store import Store
 
 logger = logging.getLogger(__name__)
@@ -33,11 +34,40 @@ logger = logging.getLogger(__name__)
 WECHAT_CHANNEL_ID = 0
 WECHAT_CHANNEL_NAME = "微信订阅消息"
 
+#: Default landing page when no device context exists (e.g. channel tests).
+DEFAULT_SUBSCRIBE_PAGE = "pages/index/index"
+
 #: ``access_token`` is invalid / expired: refresh once and retry the send.
 TOKEN_RETRY_ERRCODES = frozenset({40001, 40014, 42001})
 
 #: 43101 means the user never subscribed (or used up the one-time quota).
 SUBSCRIBE_NOT_GRANTED_ERRCODE = 43101
+
+#: Semantic slot names accepted in ``ECG_WECHAT_SUBSCRIBE_DATA_JSON``.
+SEMANTIC_SLOTS = frozenset(
+    {
+        "bed_name",
+        "event_title",
+        "event_phrase",
+        "summary",
+        "time",
+        "severity",
+        "state",
+        "device_id",
+        "kind",
+        "title",
+        "message",
+        "hr",
+        "posture",
+        "sqi",
+        "temp",
+        "humi",
+        "pressure",
+        "env_level",
+        "light_state",
+        "offline_s",
+    }
+)
 
 
 class WeChatError(RuntimeError):
@@ -108,27 +138,88 @@ def sanitize_subscribe_value(field_key: str, raw_value: Any) -> str:
 
 
 def build_subscribe_data(
-    template_map: dict[str, str], context: dict[str, Any]
+    template_map: dict[str, str], payload: dict[str, Any]
 ) -> dict[str, dict[str, str]]:
-    """Render ``field_key -> #TAG# template`` into WeChat's data structure."""
+    """Resolve ``field_key -> semantic slot / #TAG# template`` for WeChat.
+
+    Both layouts are supported so an existing production
+    ``ECG_WECHAT_SUBSCRIBE_DATA_JSON`` full of ``#TAG#`` strings keeps working
+    while a fresh deployment uses the cleaner semantic slot names.
+    """
     data: dict[str, dict[str, str]] = {}
     for key, template in template_map.items():
-        rendered = notifier.render_template(str(template), context)
         field = str(key)
+        raw_template = str(template or "")
+        if raw_template in SEMANTIC_SLOTS:
+            rendered = payload.get(raw_template)
+            if rendered is None and raw_template == "summary":
+                rendered = payload.get("message_preview")
+            rendered = "" if rendered is None else rendered
+        else:
+            rendered = notifier.render_template(raw_template, payload)
         data[field] = {"value": sanitize_subscribe_value(field, rendered)}
     return data
+
+
+def _set_query_param(page: str, key: str, value: str) -> str:
+    parts = urlsplit(page)
+    pairs = [
+        (name, item)
+        for name, item in parse_qsl(parts.query, keep_blank_values=True)
+        if name != key
+    ]
+    pairs.append((key, value))
+    return urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, urlencode(pairs), parts.fragment)
+    )
+
+
+def build_subscribe_page(
+    settings: Settings,
+    *,
+    device_id: str | None = None,
+    event_id: int | None = None,
+) -> str:
+    """Compose the Mini Program landing page for one push.
+
+    * Real event: the configured page (default
+      ``pages/index/index?device_id=#DEVICE_ID#``) plus ``event_id=...``.
+    * Test with a real device: the configured page for that device.
+    * Test without a device: plain ``pages/index/index`` — never a fake
+      ``test-device`` id that the Mini Program would report as removed.
+    """
+    base = str(getattr(settings, "wechat_subscribe_page", "") or "").strip()
+    if event_id is not None:
+        template = base or DEFAULT_WECHAT_SUBSCRIBE_PAGE
+        page = notifier.render_template(
+            template, {"#DEVICE_ID#": device_id or ""}
+        )
+        if device_id:
+            page = _set_query_param(page, "device_id", str(device_id))
+        page = _set_query_param(page, "event_id", str(int(event_id)))
+        return page or DEFAULT_SUBSCRIBE_PAGE
+    # Test / channel-check pushes always use the stable home page: a custom
+    # event page may expect an ``event_id`` that does not exist here.
+    if device_id:
+        return _set_query_param(DEFAULT_SUBSCRIBE_PAGE, "device_id", str(device_id))
+    return DEFAULT_SUBSCRIBE_PAGE
 
 
 def binding_to_status(
     settings: Settings, row: dict[str, Any] | None
 ) -> dict[str, Any]:
     """Public ``WeChatStatus`` payload — never contains the AppSecret/OpenID."""
+    scope = str(row.get("scope") or "urgent") if row else "urgent"
+    if scope not in ("urgent", "all"):
+        scope = "urgent"
     return {
         "configured": settings.wechat_bind_configured,
         "push_configured": settings.wechat_push_configured,
         "bound": row is not None,
         "openid_masked": mask_openid(row.get("openid")) if row else None,
         "push_enabled": bool(row.get("push_enabled")) if row else False,
+        "scope": scope,
+        "quota_exhausted": bool(row.get("quota_exhausted")) if row else False,
         "template_id": settings.wechat_subscribe_template_id or "",
         "miniprogram_state": settings.wechat_miniprogram_state,
         "last_push_at_ms": (
@@ -169,6 +260,7 @@ class WeChatClient:
         self._access_token: str | None = None
         self._token_expires_mono: float = 0.0
         self._token_lock = asyncio.Lock()
+        self._http: httpx.AsyncClient | None = None
 
     # ------------------------------------------------------------------ #
     @property
@@ -179,6 +271,21 @@ class WeChatClient:
     def push_configured(self) -> bool:
         return self.settings.wechat_push_configured
 
+    def _client(self) -> httpx.AsyncClient:
+        if self._http is None or self._http.is_closed:
+            self._http = httpx.AsyncClient(timeout=self.settings.wechat_timeout_s)
+        return self._http
+
+    async def start(self) -> None:
+        self._client()
+
+    async def close(self) -> None:
+        if self._http is not None:
+            try:
+                await self._http.aclose()
+            finally:
+                self._http = None
+
     # ------------------------------------------------------------------ #
     async def _request_json(
         self,
@@ -188,12 +295,9 @@ class WeChatClient:
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any], str]:
-        async with httpx.AsyncClient(
-            timeout=self.settings.wechat_timeout_s
-        ) as client:
-            response = await client.request(
-                method, url, params=params, json=json_body
-            )
+        response = await self._client().request(
+            method, url, params=params, json=json_body
+        )
         status_code = int(response.status_code)
         preview = (response.text or "")[:500]
         try:
@@ -339,8 +443,11 @@ class WeChatClient:
         user_id: int,
         context: dict[str, Any],
         device_id: str | None,
-        rule_name: str,
+        event_kind: str = "",
+        state: str = "trigger",
+        event_id: int | None = None,
         page: str | None = None,
+        rule_name: str | None = None,
     ) -> dict[str, Any]:
         """Send one subscribe message and persist the outcome."""
         started = time.perf_counter()
@@ -351,7 +458,12 @@ class WeChatClient:
         error: str | None = None
         ok = False
 
-        raw_page = page if page is not None else self.settings.wechat_subscribe_page
+        if page is None:
+            page = build_subscribe_page(
+                self.settings,
+                device_id=device_id,
+                event_id=event_id if state != "test" else None,
+            )
         payload: dict[str, Any] = {
             "touser": openid,
             "template_id": self.settings.wechat_subscribe_template_id,
@@ -361,8 +473,8 @@ class WeChatClient:
                 self.settings.wechat_subscribe_data_map(), context
             ),
         }
-        if raw_page:
-            payload["page"] = notifier.render_template(str(raw_page), context)
+        if page:
+            payload["page"] = page
 
         try:
             token = await self.get_access_token()
@@ -423,7 +535,15 @@ class WeChatClient:
                 error = f"WeChat errcode={errcode}: {errmsg}"
         latency_ms = max(0, int((time.perf_counter() - started) * 1000))
 
-        title = str(context.get("#TITLE#") or "")
+        title = str(context.get("title") or context.get("#TITLE#") or "")
+        message_preview = str(
+            context.get("summary")
+            or context.get("#SUMMARY#")
+            or context.get("#MESSAGE#")
+            or ""
+        )[:500]
+        log_kind = event_kind or str(context.get("kind") or "") or None
+        log_state = state or None
         try:
             await asyncio.to_thread(
                 self.store.insert_notify_log,
@@ -431,13 +551,17 @@ class WeChatClient:
                 channel_name=WECHAT_CHANNEL_NAME,
                 owner_user_id=int(user_id),
                 device_id=device_id,
-                rule_name=rule_name,
+                rule_name=str(rule_name or log_kind or ""),
                 title=title,
                 ok=ok,
                 status_code=status_code,
                 latency_ms=latency_ms,
                 response_preview=preview,
                 error=error,
+                provider="wechat",
+                event_kind=log_kind,
+                state=log_state,
+                message_preview=message_preview,
             )
         except Exception:  # pragma: no cover - logging must not break pushes
             logger.exception("failed to persist WeChat notify log")
@@ -458,49 +582,14 @@ class WeChatClient:
             "errmsg": errmsg,
             "status_code": status_code,
             "latency_ms": latency_ms,
+            "message_preview": message_preview,
             "error": error,
         }
 
-    # ------------------------------------------------------------------ #
-    async def send_rule_to_device_members(
-        self,
-        *,
-        device_id: str,
-        context: dict[str, Any],
-        rule_name: str,
-    ) -> list[dict[str, Any]]:
-        """Fan a rule notification out to every bound device member."""
-        if not self.push_configured:
-            return []
-        recipients = await asyncio.to_thread(
-            self.store.list_device_wechat_recipients, device_id
-        )
-        if not recipients:
-            return []
-        results = await asyncio.gather(
-            *(
-                self.send_subscribe_message(
-                    openid=str(row.get("openid") or ""),
-                    user_id=int(row["user_id"]),
-                    context=dict(context),
-                    device_id=device_id,
-                    rule_name=rule_name,
-                )
-                for row in recipients
-                if row.get("openid")
-            ),
-            return_exceptions=True,
-        )
-        output: list[dict[str, Any]] = []
-        for result in results:
-            if isinstance(result, Exception):  # pragma: no cover - defensive
-                logger.exception("WeChat push dispatch failed", exc_info=result)
-            else:
-                output.append(result)
-        return output
-
 
 __all__ = [
+    "DEFAULT_SUBSCRIBE_PAGE",
+    "SEMANTIC_SLOTS",
     "SUBSCRIBE_NOT_GRANTED_ERRCODE",
     "TOKEN_RETRY_ERRCODES",
     "WECHAT_CHANNEL_ID",
@@ -509,6 +598,7 @@ __all__ = [
     "WeChatError",
     "binding_to_status",
     "build_subscribe_data",
+    "build_subscribe_page",
     "mask_openid",
     "sanitize_subscribe_value",
 ]

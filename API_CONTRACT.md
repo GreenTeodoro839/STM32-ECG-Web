@@ -20,7 +20,7 @@
   - `/#/ward`：多床位中央监护站（仅显示当前账号有权限的设备）
   - `/#/history/:id`：历史三轨曲线与临床打印报告
   - `/#/devices`：设备添加（6 位配对码下发配置）、家人权限共享与临时分享链接管理
-  - `/#/alerts`：通知推送规则（设备事件转发 + 离线守卫）与通用 HTTP 通知通道配置
+  - `/#/alerts`：个人通知订阅（11 类事件 / 冷却 / 恢复通知）与 4 大推送通道配置（Server酱 / 企微 / 钉钉 / 飞书）
   - `/#/m/:id`：手机端值班视图（手机访问或扫码自动进入；**桌面端导航栏不放“手机端预览”入口**）
   - `/#/share/:shareToken`：临时只读分享访问页（**免登**，PC/手机自适应，仅可只读查看对应单床实时与历史/事件）
 
@@ -42,9 +42,12 @@ ECG_ADMIN_PASS=admin123
 # 可选：允许未认领的静态设备白名单（留空即可；所有设备均统一通过 Web 添加或绑定）
 ECG_DEVICES=
 
-# 通知 Webhook 安全开关（开发/内网联调可设为 true）
+# 通知 Webhook 安全开关（开发/内网联调可设为 true；生产建议 false）
 ECG_WEBHOOK_ALLOW_PRIVATE=true
 ECG_WEBHOOK_TIMEOUT=8.0
+
+# 内置设备离线守卫：最后一次设备帧之后多少秒判定离线（默认 60）
+ECG_OFFLINE_GUARD_S=60
 
 # 配对配置下发等待设备 PAIR_ACK 的超时（秒）
 ECG_PAIR_TIMEOUT_S=10.0
@@ -54,12 +57,13 @@ ECG_PAIR_TIMEOUT_S=10.0
 ECG_WECHAT_APPID=
 ECG_WECHAT_SECRET=
 ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID=
-# 点击订阅消息后跳转的小程序页面，可包含 #DEVICE_ID# 等占位符
+# 真实事件消息点击后跳转的小程序页面（#DEVICE_ID# 会被替换，event_id 自动附加）
 ECG_WECHAT_SUBSCRIBE_PAGE=pages/index/index?device_id=#DEVICE_ID#
 # developer / trial / formal
 ECG_WECHAT_MINIPROGRAM_STATE=formal
-# 可选：模板字段 -> #TAG# 模板字符串的 JSON 映射
-# 默认 {"thing1":"#BED_NAME# #KIND#","time2":"#TIME#","thing3":"#MESSAGE#"}
+# 可选：模板字段 -> 语义槽位名（bed_name/event_title/event_phrase/summary/time/severity/state）
+# 或旧版 #TAG# 模板字符串的 JSON 映射
+# 默认 {"thing1":"bed_name","thing2":"event_title","thing3":"summary","time4":"time"}
 # ECG_WECHAT_SUBSCRIBE_DATA_JSON=
 # ECG_WECHAT_API_BASE=https://api.weixin.qq.com
 # ECG_WECHAT_TIMEOUT=8.0
@@ -98,11 +102,11 @@ ECG_WECHAT_MINIPROGRAM_STATE=formal
 ### 2.3 三级设备权限（Per-Device RBAC）
 **系统不默认预置/自动绑定任何设备，所有设备统一通过 6 位配对码添加流程创建。**
 
-| 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 管理通知推送规则 & 绑定通知通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
+| 角色 `role` | 实时/历史/回放/CSV | 确认报警 & SOS 安抚 | 改床位备注 / 配置下发 / 远程控制 | 配置自己的通知订阅 & 推送通道 | 管理家人共享成员 & 生成/吊销临时链接 | 删除设备 / 重置设备密钥 |
 |---|:---:|:---:|:---:|:---:|:---:|:---:|
-| `viewer`（只读查看） | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `manager`（完全管理） | ✅ | ✅ | ✅ | ✅ | 仅查看成员 + 生成/吊销临时链接 | ❌ |
-| `owner`（设备拥有者） | ✅ | ✅ | ✅ | ✅ | ✅（增删改成员角色） | ✅ |
+| `viewer`（只读查看） | ✅ | ❌ | ❌ | ✅（仅自己的订阅/通道） | ❌ | ❌ |
+| `manager`（完全管理） | ✅ | ✅ | ✅ | ✅（仅自己的订阅/通道） | 仅查看成员 + 生成/吊销临时链接 | ❌ |
+| `owner`（设备拥有者） | ✅ | ✅ | ✅ | ✅（仅自己的订阅/通道） | ✅（增删改成员角色） | ✅ |
 
 ### 2.4 微信小程序账号绑定、快捷登录与订阅消息推送
 
@@ -116,6 +120,8 @@ ECG_WECHAT_MINIPROGRAM_STATE=formal
   "bound": true,
   "openid_masked": "oABC***WXYZ",
   "push_enabled": true,
+  "scope": "urgent",
+  "quota_exhausted": false,
   "template_id": "TEMPLATE_ID",
   "miniprogram_state": "formal",
   "last_push_at_ms": 1796372400000,
@@ -129,26 +135,30 @@ ECG_WECHAT_MINIPROGRAM_STATE=formal
 - `configured`：AppID + AppSecret 已配置（可绑定 / 快捷登录）。
 - `push_configured`：在上者基础上再配置了 `ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID`（可推送订阅消息）。
 - `openid_masked`：`oABC***WXYZ` 形式；未绑定或未配置为 `null`。
+- `scope`：微信订阅消息范围。`urgent`（默认）只推 5 类紧急事件（`sos` / `fall` / `tachy` / `brady` / `arrhythmia`）；`all` 推全部 11 类。
+- `quota_exhausted`：微信返回 `43101`（用户未授权 / 一次性订阅次数耗尽）后置 `true`，重新授权或推送成功后清除；为 `true` 时后端不再尝试发送。
 - `last_push_*`：最近一次订阅消息推送结果（`last_push_ok` / `last_push_errcode` / `last_push_error` 未推送过为 `null`）。
 
 | 方法 | 路径 | 鉴权 | 请求 / 响应 |
 |---|---|---|---|
-| `GET` | `/api/auth/wechat/status` | 需登录 | 当前账号的 `WeChatStatus`（未绑定时 `bound=false`） |
-| `POST` | `/api/auth/wechat/bind` | 需登录 | Req: `{"code": "wx.login code", "push_enabled": true, "force": false}` → `200`: `WeChatStatus`。`code` 无效返回 `400`；该 `openid` 已绑定其他账号返回 `409`（`force=true` 时把绑定转移到当前账号）；微信上游失败返回 `502`；服务端未配置返回 `503` |
-| `PATCH` | `/api/auth/wechat/bind` | 需登录 | Req: `{"push_enabled": false}` → `200`: `WeChatStatus`；未绑定返回 `404` |
-| `PUT` | `/api/auth/wechat/push` | 需登录 | 小程序在用户授权后发送 `{"push_enabled": true, "code": "wx.login code"}`，只接受与绑定微信一致的身份（不符返回 `409`）。暂停只需 `{"push_enabled": false}`。返回 `WeChatStatus`，不代表剩余订阅次数。 |
+| `GET` | `/api/auth/wechat/status` | 需登录 | 当前账号的 `WeChatStatus`（未绑定时 `bound=false`，`scope="urgent"`、`quota_exhausted=false`） |
+| `POST` | `/api/auth/wechat/bind` | 需登录 | Req: `{"code": "wx.login code", "push_enabled": false, "force": false}` → `200`: `WeChatStatus`。**仅绑定不再默认开启推送**（`push_enabled` 默认 `false`，显式传 `true` 可同时开启）。`code` 无效返回 `400`；该 `openid` 已绑定其他账号返回 `409`（`force=true` 时把绑定转移到当前账号）；微信上游失败返回 `502`；服务端未配置返回 `503` |
+| `PATCH` | `/api/auth/wechat/bind` | 需登录 | Req: `{"push_enabled": false}` 可免 `code` 暂停推送；传 `{"push_enabled": true}` 必须同时提供 `code`（否则 `422`，微信身份不符返回 `409`）→ `200`: `WeChatStatus`；未绑定返回 `404` |
+| `PUT` | `/api/auth/wechat/push` | 需登录 | 小程序在用户授权后发送 `{"push_enabled": true, "code": "wx.login code"}`，只接受与绑定微信一致的身份（不符返回 `409`；开启时缺少 `code` 返回 `422`）。暂停只需 `{"push_enabled": false}`。返回 `WeChatStatus`，不代表剩余订阅次数。 |
+| `PATCH` | `/api/auth/wechat/preferences` | 需登录 | Req: `{"scope"?: "urgent"\|"all", "push_enabled"?: bool, "code"?: "wx.login code"}`。可直接修改 `scope` 或暂停推送（`push_enabled=false`）；**开启推送**同样需要 `code`（否则 `422`）。至少提供一个字段，未绑定返回 `404` |
 | `DELETE` | `/api/auth/wechat/bind` | 需登录 | 解绑微信（幂等）→ `{"ok": true, "bound": false}` |
 | `POST` | `/api/auth/wechat/login` | **公开** | Req: `{"code": "wx.login code"}` → `200`: `{"token", "user", "expires_at_ms", "wechat": WeChatStatus}`；`openid` 未绑定账号返回 `404`；`code` 无效返回 `400`；上游失败 `502`；未配置 `503` |
-| `POST` | `/api/auth/wechat/test` | 需登录 | Req: `{"device_id": "ecg-01"}`（可选，省略则用模拟数据）→ `200`: `{"ok", "errcode", "errmsg", "status_code", "latency_ms", "error"}`。要求已启用推送（否则 `503`）、当前账号已绑定（否则 `404`）、对 `device_id` 至少为 `viewer`（否则 `403`） |
+| `POST` | `/api/auth/wechat/test` | 需登录 | Req: `{"device_id": "ecg-01"}`（可选）→ `200`: `{"ok", "errcode", "errmsg", "status_code", "latency_ms", "message_preview", "error"}`。要求服务端已配置订阅消息（否则 `503`）、当前账号已绑定（否则 `404`）、对 `device_id` 至少为 `viewer`（否则 `403`）。**测试消息固定跳转 `pages/index/index`；传入真实设备时附加 `device_id`，绝不使用 `test-device`。** |
 
-**与告警规则（`alarm_rules`）的联动**：
-- 规则触发 / 恢复时，除了按 `channel_ids` 推送通用 HTTP 通道外，还会独立向**设备拥有者及全部共享成员中已绑定微信且 `push_enabled=true`** 的账号发送订阅消息；**即使 `channel_ids=[]` 也会推送**。
-- 同样受规则的 `cooldown_s` 冷却与 `notify_on_recover` 恢复通知约束；设备 RBAC（`owner_user_id` + `device_members`）决定收件人，无权限账号不会收到。
-- 每次真实推送写入 `notify_logs`：`channel_id=0`、`channel_name="微信订阅消息"`，可通过 `GET /api/notify-logs` 查询；同时更新 `wechat_bindings.last_push_*`（见 `WeChatStatus`）。
-- 订阅消息是**一次性订阅**：用户每授权一次只能接收一条。若用户未订阅或次数已用完，微信返回 `errcode=43101`，推送记录为失败（`ok=false`，`error` 中保留 `43101`），需要用户在小程序内重新点击订阅授权。
+**与个人通知订阅的联动**：
+- 设备事件（以及内置 60 秒离线守卫）触发时，按该设备**每位成员自己的 `notify_subscriptions`** 决定收件人：`enabled=true` 且 `kind ∈ event_kinds`。
+- 微信绑定还必须满足 `push_enabled=true`、`quota_exhausted=false`，并按绑定自身的 `scope` 过滤（`urgent` 仅 5 类紧急事件）。
+- 微信**永远不发送恢复通知**；恢复通知只走该用户已启用的 Server酱/企微/钉钉/飞书通道，且仅发给“曾收到触发通知且 `notify_on_recover=true`”的成员。
+- 每次真实推送写入 `notify_logs`：微信记录 `channel_id=0`、`channel_name="微信订阅消息"`、`provider="wechat"`、`event_kind`、`state`、`message_preview`，可用 `GET /api/notify-logs?channel_id=0` 查询；同时更新 `wechat_bindings.last_push_*` 与 `quota_exhausted`。
+- 订阅消息是**一次性订阅**：用户每授权一次只能接收一条。微信返回 `errcode=43101` 时自动标记 `quota_exhausted=true` 并停止后续尝试，需要用户在小程序内重新点击订阅授权（`PUT /api/auth/wechat/push` 成功后清除标记）。
 
 **小程序接入说明**：
-- 账号角色：绑定到 `manager` 角色即可调用 `PUT /api/devices/{id}/config`、`POST /api/events/{id}/ack`、`POST /api/devices/{id}/cmd` 以及规则管理（`POST/PUT/DELETE /api/devices/{id}/rules`）；`viewer` 仅可只读查看（实时 / 历史 / 回放 / CSV）。
+- 账号角色：绑定到 `manager` 角色即可调用 `PUT /api/devices/{id}/config`、`POST /api/events/{id}/ack`、`POST /api/devices/{id}/cmd`；`viewer` 仅可只读查看（实时 / 历史 / 回放 / CSV），但**每个成员（含 viewer）都可以读写自己的通知订阅**（`GET/PUT /api/devices/{id}/notify-settings`）与自己的推送通道。
 - WebSocket：`wss://<domain>/ws/devices/{device_id}?token=<jwt>`，需解析 `snapshot`、`ecg`、`telemetry`、`event` 消息（另可能收到 `backfill_progress`、`cmd_update`、`config_shadow`）。
 
 ---
@@ -167,7 +177,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 | `POST` | `/api/devices/{device_id}/pair` | `owner` | 对**已有设备**重新配对 / 更新下发配置（换板、改华为云凭据、可选轮换 token）。Req: `{"pair_code": "482915", "iotda_host"?: "...", "iotda_port"?: 1883, "iotda_device_id"?: "...", "iotda_secret"?: "...", "rotate_token"?: false}` → `200`: `{"device": DeviceSnapshot, "pairing": {"ok": true, "code": "482915", "message": "saved"}}`。未传的华为云字段沿用数据库当前值；传空字符串显式关闭华为云。`rotate_token=true` 时生成新 `device_token` 并随 `PAIR_CFG` 下发，旧 token 立即失效。 |
 | `GET` | `/api/devices/{device_id}` | `viewer+` | 单床完整 `DeviceSnapshot`（含 `active_events`、`my_role`、`iotda_configured`；**不含** `device_token` / `iotda_secret`） |
 | `PATCH` | `/api/devices/{device_id}` | `manager+`（华为云字段仅 `owner`） | 修改 `bed_name`、`patient_note` → 返回 `DeviceSnapshot`。`owner` 还可保存 `iotda_host`、`iotda_port`、`iotda_device_id`、`iotda_secret`；PATCH 只更新云端存储，**需设备进入配对模式重新下发才会在板端生效**。 |
-| `DELETE` | `/api/devices/{device_id}` | `owner` | 删除/解绑设备（断开其 TCP 连接并清理成员与分享链接）→ `{"ok": true}` |
+| `DELETE` | `/api/devices/{device_id}` | `owner` | 删除/解绑设备（断开其 TCP 连接并清理成员、通知订阅与分享链接）→ `{"ok": true}` |
 | `GET` | `/api/devices/{device_id}/credentials` | `owner` | 查看设备接入凭证 `{"device_id", "device_token", "tcp_port": 9000, "iotda_host", "iotda_port", "iotda_device_id", "iotda_secret", "iotda_configured"}`。`device_token` 与 `iotda_secret` **绝不出现在 DeviceSnapshot、WebSocket 快照或分享链接中**。 |
 | `POST` | `/api/devices/{device_id}/rotate-token` | `owner` | 重置设备 TCP 密钥 → `{"device_id", "device_token"}`（仅改云端记录；板端 `'P4'` 记录需通过 `/pair` 重新下发） |
 
@@ -209,107 +219,126 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 ---
 
-## 4. 通知推送规则（设备事件直接转发 + 离线守卫）
+## 4. 个人通知订阅（11 类事件 + 内置 60 秒离线守卫）
 
-> **临床与环境告警全部由 STM32 端侧本地判定。** 云端不复核心率、心律、导联或温湿度指标；即使设备持续上报 `hr=155`、`hr=40` 或 `rhythm=5/sqi=5` 的 `ECG_LIVE` 帧，只要设备没有上报对应 `EVENT`，云端就**不会**生成 `tachy` / `brady` / `lead_off` 事件。心率 / 温湿度 / 跌倒阈值请在「设备管理 → 采集配置」中修改并下发，由设备端生效；本规则只配置“收到设备事件或设备离线时如何对外推送”。
+> **临床与环境告警全部由 STM32 端侧本地判定。** 云端不复核心率、心律、导联或温湿度指标；即使设备持续上报 `hr=155`、`hr=40` 或 `rhythm=5/sqi=5` 的 `ECG_LIVE` 帧，只要设备没有上报对应 `EVENT`，云端就**不会**生成 `tachy` / `brady` / `lead_off` 事件。阈值请通过 `PUT /api/devices/{id}/config` 下发到设备端生效。旧的“每设备告警规则（`alarm_rules`）”、`/api/alarm-presets`、`/api/devices/{id}/rules*` 与 `/api/notify-presets` 已**彻底删除**（访问返回 `404`）。
 
-### 4.1 规则数据结构（`AlarmRule`）
+### 4.1 事件类型与中文标签
+
+| `kind` | 中文标签 | 微信 `phrase` | 分类 |
+|---|---|---|---|
+| `sos` | SOS 紧急呼叫 | 紧急呼叫 | 紧急（免冷却） |
+| `fall` | 跌倒告警 | 跌倒告警 | 紧急（免冷却） |
+| `tachy` | 心动过速 | 心动过速 | 紧急 |
+| `brady` | 心动过缓 | 心动过缓 | 紧急 |
+| `arrhythmia` | 心律不齐 | 心律不齐 | 紧急 |
+| `lead_off` | 导联脱落 | 导联脱落 | 日常 |
+| `offline` | 设备离线 | 设备离线 | 日常 |
+| `symptom` | 患者症状打标 | 症状记录 | 日常 |
+| `env_temp` | 环境温度异常 | 温度异常 | 日常 |
+| `env_humi` | 环境湿度异常 | 湿度异常 | 日常 |
+| `env_pressure` | 气压骤变预警 | 气压异常 | 日常 |
+
+`URGENT_EVENT_KINDS = ("sos","fall","tachy","brady","arrhythmia")`；`NO_COOLDOWN_KINDS = {"sos","fall"}`。
+
+### 4.2 订阅数据结构（`NotifySubscription`）
 ```json
 {
-  "id": 10,
   "device_id": "ecg-01",
-  "name": "心率与心律异常推送",
-  "preset_key": "hr_rhythm",
   "enabled": true,
-  "severity": "high",
-  "trigger_type": "event",
-  "event_kinds": ["tachy", "brady", "arrhythmia"],
-  "offline_s": null,
-  "cooldown_s": 120,
-  "notify_on_recover": true,
-  "title_template": "【#BED_NAME#】#RULE_NAME#",
-  "message_template": "#TIME# 设备上报 #KIND#（#STATE#），心率 #HR# bpm，姿态 #POSTURE#。",
-  "channel_ids": [1, 2],
-  "created_at_ms": 1796372400000,
+  "event_kinds": ["sos", "fall", "tachy", "brady", "arrhythmia", "lead_off", "offline", "symptom", "env_temp", "env_humi", "env_pressure"],
+  "cooldown_s": 300,
+  "notify_on_recover": false,
+  "offline_threshold_s": 60,
   "updated_at_ms": 1796372400000
 }
 ```
+- **每位成员独立配置**：`owner`、`manager`、`viewer` 各自一行（`UNIQUE(user_id, device_id)`），互不覆盖，也不会因为角色不同而 422。
+- 默认值：11 类全部开启、`enabled=true`、`cooldown_s=300`、`notify_on_recover=false`、`offline_threshold_s=60`（来自 `ECG_OFFLINE_GUARD_S`，只读展示）。
+- `event_kinds` 只能包含上表 11 项；`cooldown_s` 只能是 `60` / `300` / `900`（否则 `422`）。允许空数组（配合 `enabled=false` 表示整体暂停）。
+- 冷却按 `(user, kind)` 独立计时；`sos` / `fall` **永不冷却**。
+- 成员被移除或设备被删除时，对应的订阅记录同步清理。
 
-- `trigger_type`：
-  - `"event"`：监听设备上报事件。`event_kinds` 为非空数组，每项属于 `sos`, `fall`, `tachy`, `brady`, `arrhythmia`, `lead_off`, `symptom`, `env_temp`, `env_humi`, `env_pressure`。`offline_s` 为 `null`。
-  - `"offline"`：设备离线守卫。`offline_s` 为正整数秒（默认 `60`），`event_kinds` 为空数组。
-- **触发机制**：
-  - **设备上报事件**：仅在收到 `EVENT`（`state="on"`，瞬时事件如 `symptom` 同样）时，匹配 `enabled=true` 且 `kind ∈ event_kinds` 的规则；距上次触发超过 `cooldown_s` 时渲染模板并推送到 `channel_ids`。**规则绝不写入第二条 `source="rule"` 事件** —— 设备上报的 `source="edge"` 事件是唯一事实来源。
-  - **事件恢复**：收到同 `event_uid` 的 `EVENT(state="off")` 时，若规则 `notify_on_recover=true` 且此前已为该事件推送过触发通知，则推送 `#STATE#=恢复`。
-  - **离线守卫**：仅在 1 Hz 心跳上评估。设备离线且 `offline_s_actual >= offline_s` 时触发一次：写入一条 `kind="offline"`、`source="offline"` 的连接性事件并推送通知（受 `cooldown_s` 约束）；设备重新上线（`HELLO` 或心跳发现恢复）时自动关闭该事件，`notify_on_recover=true` 时推送恢复通知。服务重启后由 `restore_active_events()` 接管仍处于激活中的离线事件。
-- **模板变量**（规则 `title_template` / `message_template` 与通道模板通用）：`#BED_NAME#` `#DEVICE_ID#` `#PATIENT_NOTE#` `#RULE_NAME#` `#SEVERITY#` `#KIND#` `#STATE#` `#TIME#` `#TIMESTAMP#` `#HR#` `#RR#` `#SQI#` `#POSTURE#` `#MOTION#` `#TEMP#` `#HUMI#` `#PRESSURE#` `#LUX#` `#ENV_LEVEL#` `#LIGHT_STATE#` `#RHYTHM_CODE#` `#OFFLINE_S#` `#TITLE#` `#MESSAGE#`。这些值直接读取当前设备快照，触发时渲染。
-
-### 4.2 规则预设与 CRUD 接口
+### 4.3 订阅接口
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| `GET` | `/api/alarm-presets` | 登录 | 返回内置 4 套推送预设模板：`sos_fall`（SOS / 跌倒急救推送）、`hr_rhythm`（心率与心律异常推送）、`lead_env`（导联脱落与环境预警推送）、`link_offline`（设备离线守卫），前端可一键导入 |
-| `GET` | `/api/devices/{device_id}/rules` | `viewer+` | 获取该设备的全部推送规则 `{"rules": [AlarmRule, ...]}` |
-| `POST` | `/api/devices/{device_id}/rules` | `manager+` | 新建推送规则（可直接传入预设修改后的完整对象）→ `201`: `AlarmRule` |
-| `PUT` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 更新推送规则（含启停开关、事件订阅 / 离线秒数、文案、绑定通道）→ `200`: `AlarmRule` |
-| `DELETE` | `/api/devices/{device_id}/rules/{rule_id}` | `manager+` | 删除规则 → `{"ok": true}` |
+| `GET` | `/api/devices/{device_id}/notify-settings` | `viewer+` | 返回**当前账号**在该设备的订阅；没有保存过时返回默认对象（`updated_at_ms=0`） |
+| `PUT` | `/api/devices/{device_id}/notify-settings` | `viewer+` | 整体更新当前账号的订阅：`{"enabled", "event_kinds", "cooldown_s", "notify_on_recover"}` → `200`: `NotifySubscription` |
 
-> 旧的 `logic` / `conditions` / `duration_s` / `ignore_motion_artifact` 字段已彻底移除；请求体携带这些字段会返回 `422`。
+### 4.4 触发、恢复与内置离线守卫
+- **端侧事件**：设备上报 `EVENT(state="on")` 后，事件落库为唯一事实来源；后端遍历该设备的 owner + 全部成员，按各自订阅过滤 `enabled` / `event_kinds`，再校验 `(user, kind)` 冷却（`sos`/`fall` 跳过），最后路由到该用户已启用的第三方通道与微信绑定。
+- **恢复通知**：收到同一 `event_uid` 的 `EVENT(state="off")` 时，只向“曾收到该事件触发通知”且订阅 `notify_on_recover=true` 的成员发送，并且**只走非微信通道**（Server酱 / 企微 / 钉钉 / 飞书）。
+- **内置离线守卫**（不再需要配置规则）：
+  - 1 Hz 心跳评估：设备**曾经上线过**（`last_frame_ms > 0`）且当前离线、离线时长 ≥ `ECG_OFFLINE_GUARD_S`（默认 60 秒）时，写入一条 `kind="offline"`、`source="offline"`、`severity="warn"` 的连接性事件，广播 WS 并按个人订阅分发通知。
+  - **从未上线的新设备绝不触发离线告警。**
+  - 重连时立即关闭该事件，并按 `notify_on_recover` 分发恢复通知（携带真实离线时长；微信不参与）。
+  - 服务重启后自动接管未关闭的 `source="offline"` 事件，不会重复写入。
+
+### 4.5 消息文案规范
+- 时间始终使用**事件发生时刻**（触发用 `t_start_ms`，恢复用 `t_end_ms`），格式 `YYYY-MM-DD HH:mm:ss`；离线类正文使用 `HH:mm:ss`。
+- 心率优先取事件的 `hr_trigger`（`>0`），其次取快照中有效 `hr`（`>0`）；无有效心率时直接省略，绝不输出 `0 bpm` 或空洞占位。
+- 患者备注为空时省略；温湿度/气压/SQI 为 `None`（或 SQI=0）时省略；环境评级输出中文（舒适 / 预警 / 异常），严重级别、光照状态也只输出中文标签。
+- 按事件类型定制干净文案（触发与恢复完全独立），包括：
+  - SOS：`患者触发紧急求助，请立即确认安全`；
+  - 跌倒：含 `冲击强度 x g` 与 `请立即确认患者安全`；
+  - 心动过速/过缓/心律不齐：触发心率 + 上限/下限 + 姿态 + 信号质量；
+  - 导联脱落：`电极接触中断，当前无有效心电信号，请检查贴片`；
+  - 症状：`患者记录：...`；
+  - 环境：仅列有值的环境读数与中文评级；
+  - 离线：`设备已离线超过 X，请检查供电与 4G 信号`；恢复：`已重新上线（本次离线约 X）`（绝不再提示检查供电）。
+- 微信 `summary` 动态裁剪到 **≤20 字**，四类第三方格式（`text` / `markdown` / `wecom_markdown` / `feishu_card`）由同一份消息生成：
+  - 飞书卡片：红色 = 紧急、橙色 = 日常、绿色 = 恢复/测试；
+  - 企微 Markdown：`<font color="warning|info|comment">` 高亮紧急/日常/恢复。
 
 ---
 
-## 5. 通用 HTTP 通知通道（参考哪吒探针推送模式）
+## 5. 第三方通知通道（4 大内置平台）
 
-通知通道归属于**当前账号**（用户配置一次自己的 Bark / 飞书 / 钉钉 / 企业微信 / Telegram / Webhook，即可被自己有 `manager+` 权限的多台设备规则复用）。
+通知通道归属于**当前账号**，可在自己所有有权限的设备上复用。平台固定为 `serverchan` / `wecom` / `dingtalk` / `feishu`。
 
 ### 5.1 通道数据结构（`NotifyChannel`）
 ```json
 {
   "id": 1,
   "owner_user_id": 1,
-  "name": "家人 Bark 紧急推送",
-  "preset_key": "bark",
+  "provider": "dingtalk",
+  "name": "家人钉钉紧急推送",
+  "target": "https://oapi.dingtalk.com/robot/send?access_token=YOUR_TOKEN",
+  "secret": "SEC...",
+  "has_secret": true,
+  "scope": "urgent",
   "enabled": true,
-  "url": "https://api.day.app/YOUR_KEY/#TITLE#/#MESSAGE#?group=ECG监护",
-  "request_method": "GET",
-  "request_type": "json",
-  "request_headers": {},
-  "request_body": "",
-  "verify_tls": true,
   "created_at_ms": 1796372400000,
   "updated_at_ms": 1796372400000
 }
 ```
-- `request_method`: `"GET" | "POST" | "PUT"`
-- `request_type`: `"json" | "form" | "text"`（`POST`/`PUT` 时决定 `Content-Type`）
+- `provider`：`"serverchan" | "wecom" | "dingtalk" | "feishu"`。
+- `scope`：`"urgent"` 只接收 5 类紧急事件；`"all"`（默认）接收全部 11 类。
+- `target`：
+  - `serverchan`：可直接填 SendKey（`SCT...` → `https://sctapi.ftqq.com/{key}.send`；`sctp{uid}t...` → `https://{uid}.push.ft07.com/send/{key}.send`），也可填完整 `http(s)://` URL（自建/测试）。
+  - `wecom` / `dingtalk` / `feishu`：必须是 `http(s)://` 群机器人 Webhook URL。
+- `secret`：钉钉/飞书加签密钥，可空；**永不写入通知日志**。
+- 发送使用进程内长生命周期 `httpx.AsyncClient`；网络异常或 HTTP 5xx 自动重试 1 次（0.3 s 退避）；每次发送都做 URL/SSRF 校验（受 `ECG_WEBHOOK_ALLOW_PRIVATE` 约束）。
 
-### 5.2 保留字占位符规范（`#TAG#`）
-后端渲染时自动按位置做安全转义：**URL 中自动 `urllib.parse.quote`；JSON Body 中自动 JSON 字符串转义（不含外层引号）；Form/Text 直接替换**。
+### 5.2 各平台请求格式
+| `provider` | 请求 | 成功判定 |
+|---|---|---|
+| `serverchan` | `POST JSON {"title", "desp"}`（`desp` 为 Markdown） | HTTP 2xx 且响应 `code`/`errno` 为 0 或不存在 |
+| `wecom` | `POST JSON {"msgtype":"markdown","markdown":{"content"}}` | HTTP 2xx 且 `errcode == 0` |
+| `dingtalk` | `POST JSON {"msgtype":"markdown","markdown":{"title":"心迹监护 · ...","text"}}`；`secret` 非空时按官方算法附加 `timestamp`（毫秒）+ `sign`（HMAC-SHA256/base64） | HTTP 2xx 且 `errcode == 0` |
+| `feishu` | `POST JSON {"msg_type":"interactive","card":...}`；`secret` 非空时附加 `timestamp`（秒字符串）+ `sign`（`HMAC-SHA256(f"{timestamp}\n{secret}", b"")` 后 base64） | HTTP 2xx 且 `code`/`StatusCode` 为 0 或不存在 |
 
-| 保留字 | 说明 | 保留字 | 说明 |
-|---|---|---|---|
-| `#TITLE#` | 规则渲染后的标题 | `#HR#` | 当前心率 bpm |
-| `#MESSAGE#` | 规则渲染后的正文 | `#RR#` | R-R 间期 ms |
-| `#BED_NAME#` | 床位名称 | `#SQI#` | 信号质量 0~100 |
-| `#DEVICE_ID#` | 设备 ID | `#POSTURE#` | 当前体位中文标签 |
-| `#PATIENT_NOTE#` | 患者备注 | `#MOTION#` | 体动强度 0~100 |
-| `#RULE_NAME#` | 规则名称 | `#TEMP#` | 环境温度 °C |
-| `#SEVERITY#` | 严重级别 | `#HUMI#` | 环境湿度 % |
-| `#KIND#` | 事件类型（中文标签） | `#PRESSURE#` | 气压 hPa |
-| `#STATE#` | `触发` 或 `恢复` | `#LUX#` | 光照强度 lx |
-| `#TIME#` | 本地时间 `YYYY-MM-DD HH:mm:ss` | `#ENV_LEVEL#` | 端侧环境评级 |
-| `#TIMESTAMP#` | Unix 毫秒时间戳 | `#LIGHT_STATE#` | 端侧光照状态 |
-| `#RHYTHM_CODE#` | 心律代码 0~5 | `#OFFLINE_S#` | 设备离线秒数 |
+> **HTTP 200 也可能是业务失败**：上述业务码非 0 时 `ok=false`，`error` 中保留平台返回码与消息。
 
 ### 5.3 通知通道接口
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| `GET` | `/api/notify-presets` | 登录 | 返回常用渠道快捷模板（`bark`, `wecom`, `feishu`, `dingtalk`, `telegram`, `pushplus`, `webhook`）以及完整保留字说明列表 |
-| `GET` | `/api/notify-channels` | 登录 | 获取当前用户自己的通知通道列表 `{"channels": [NotifyChannel, ...]}` |
-| `POST` | `/api/notify-channels` | 登录 | 创建通道 → `201`: `NotifyChannel` |
-| `PUT` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 更新通道 → `200`: `NotifyChannel` |
-| `DELETE` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 删除通道（同步从规则 `channel_ids` 中移除）→ `{"ok": true}` |
-| `POST` | `/api/notify-channels/{channel_id}/test` | 通道拥有者 | 使用模拟测试数据（可传可选 `{"device_id": "..."}` 取真实设备名）立即发送一条测试 HTTP 请求，返回并记入日志：`{"ok": true, "status_code": 200, "latency_ms": 142, "response_preview": "...", "error": null}` |
-| `GET` | `/api/notify-logs` | 登录 | 查询当前用户通道的最近推送记录（`?channel_id=&device_id=&limit=50`）：`{"logs": [{"id", "channel_id", "channel_name", "device_id", "rule_name", "title", "ok", "status_code", "latency_ms", "response_preview", "error", "created_at_ms"}]}` |
+| `GET` | `/api/notify-channels` | 登录 | `{"wechat": WeChatStatus, "channels": [NotifyChannel, ...]}`（只返回当前账号自己的通道） |
+| `POST` | `/api/notify-channels` | 登录 | Req: `{"provider", "name", "target", "secret", "scope", "enabled"}` → `201`: `NotifyChannel`；`target` 按平台校验（失败 `422`） |
+| `PUT` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 同上 → `200`: `NotifyChannel`；非拥有者 `403` |
+| `DELETE` | `/api/notify-channels/{channel_id}` | 通道拥有者 | 删除通道 → `{"ok": true}` |
+| `POST` | `/api/notify-channels/{channel_id}/test` | 通道拥有者 | Req 可选 `{"device_id": "..."}`（取真实床位名，需 `viewer+`）→ `200`: `{"ok", "status_code", "latency_ms", "response_preview", "message_preview", "error"}`，并写入 `notify_logs` |
+| `GET` | `/api/notify-logs` | 登录 | 查询当前账号的最近推送记录（`?channel_id=&device_id=&limit=50`；`channel_id=0` 只看微信）：`{"logs": [{"id", "channel_id", "channel_name", "provider", "device_id", "event_kind", "state", "title", "message_preview", "ok", "status_code", "latency_ms", "response_preview", "error", "created_at_ms"}]}` |
 
 ---
 

@@ -40,7 +40,7 @@ from .models import (
     posture_label,
     rhythm_label,
 )
-from .rules import RuleEvaluator
+from .rules import NotificationDispatcher
 from .store import Store, iotda_configured
 
 logger = logging.getLogger(__name__)
@@ -446,8 +446,9 @@ class DeviceSession:
         # Huawei IoTDA credentials live in the devices table; snapshots only
         # expose this safe boolean summary.
         self.iotda_configured = False
-        # custom alarm rule engine
-        self.evaluator = RuleEvaluator(self)
+        # per-device notification dispatcher (60 s offline guard + personal
+        # subscriptions; the retired rule engine is gone)
+        self.dispatcher = NotificationDispatcher(self)
 
         # transport / identity
         self.conn: Any = None
@@ -562,7 +563,7 @@ class DeviceSession:
         self.pending_live_blocks.clear()
         self.last_live_flush_ms = 0
         self.active_events.clear()
-        self.evaluator.reset()
+        self.dispatcher.reset()
         self.sos_active = False
         self.mute_active = False
         self.mute_since_ms = None
@@ -579,6 +580,18 @@ class DeviceSession:
         }
         self.imu.update(
             posture="unknown", tilt_deg=None, motion_score=0, motion_artifact=False
+        )
+        # Never let a notification after reboot describe the previous boot's
+        # room temperature / humidity / pressure / light.
+        self.env.update(
+            temp_c=None,
+            humi_pct=None,
+            press_hpa=None,
+            lux=None,
+            heat_index_c=None,
+            env_level="comfort",
+            light_state="day",
+            press_trend="stable",
         )
         self.sdram.update(pending_blocks=0, syncing=False, sync_pct=100.0)
         self.last_block_seq = None
@@ -1393,9 +1406,7 @@ class SessionManager:
         session.recompute_alarms()
         self.sessions[device_id] = session
         await self.refresh_members(device_id)
-        rules = await asyncio.to_thread(self.store.list_enabled_rules, device_id)
-        session.evaluator.set_rules(rules)
-        session.evaluator.restore_active_events(active)
+        session.dispatcher.restore_active_events(active)
         token = row.get("device_token")
         if token:
             self.device_tokens[device_id] = str(token)
@@ -1408,14 +1419,6 @@ class SessionManager:
                     active_row, int(active_row.get("t_start_ms") or 0)
                 )
         return session
-
-    async def reload_rules(self, device_id: str) -> None:
-        session = self.sessions.get(device_id)
-        if session is None:
-            return
-        rows = await asyncio.to_thread(self.store.list_enabled_rules, device_id)
-        session.evaluator.set_rules(rows)
-        await session.evaluator.close_orphan_offline_events(self.now_ms())
 
     async def register_device(
         self, device_id: str, device_token: str | None = None
@@ -1442,7 +1445,6 @@ class SessionManager:
                 owner = await asyncio.to_thread(self.store.get_user, int(owner_id))
                 session.owner_username = owner.get("username") if owner else None
             await self.refresh_members(device_id)
-            await self.reload_rules(device_id)
         self.broadcaster.publish_ward(
             {"type": "ward_telemetry", "devices": self.snapshots()}
         )
@@ -1946,7 +1948,7 @@ class SessionManager:
         # The device is reachable again: close any active offline-guard events
         # (and push the optional recovery notification) before a possible boot
         # reset wipes the in-memory state.
-        await session.evaluator.on_online(now)
+        await session.dispatcher.on_online(now)
 
         if boot_changed:
             await session.finalize_ready_captures(force=True)
@@ -2471,9 +2473,9 @@ class SessionManager:
         self._broadcast_event(session, "on", row)
         if kind in WAVE_KINDS:
             await session.start_capture(row, t_start)
-        # Forward the device-reported event to notification rules.  Rules only
-        # push notifications; they never create a second events row.
-        await session.evaluator.on_event(now, kind=kind)
+        # Forward the device-reported event (already persisted as the single
+        # source-of-truth row) to the personal notification dispatcher.
+        await session.dispatcher.on_event(row, now)
         self._broadcast_telemetry(session)
 
     def _handle_mute_state(
@@ -2579,9 +2581,9 @@ class SessionManager:
             )
         self._broadcast_event(session, "off", row)
         self._broadcast_telemetry(session)
-        # A matching recovery push is sent only when the rule opted in and the
-        # corresponding "on" notification was actually delivered.
-        await session.evaluator.on_event_off(now, kind=kind)
+        # A matching recovery push is sent only to members who received the
+        # trigger push and opted into ``notify_on_recover`` (never WeChat).
+        await session.dispatcher.on_event_off(row, now)
 
     # ------------------------------------------------------------------ #
     # SDRAM backfill
@@ -3176,7 +3178,7 @@ class SessionManager:
                         await conn.close(reason="heartbeat timeout")
                 self._broadcast_telemetry(session)
             with contextlib.suppress(Exception):
-                await session.evaluator.evaluate_offline(now)
+                await session.dispatcher.evaluate_offline(now)
             if session.online:
                 if now - session.last_telemetry_broadcast_ms >= int(
                     self.settings.heartbeat_interval_s * 1000
@@ -3229,10 +3231,17 @@ class SessionManager:
         for task in list(self._cmd_tasks.values()):
             task.cancel()
         self._cmd_tasks.clear()
-        for task in list(self._background):
-            task.cancel()
-        if self._background:
-            await asyncio.gather(*self._background, return_exceptions=True)
+        # Let in-flight notification sends finish first (they are short HTTP
+        # calls); only cancel what is still running after the grace period.
+        pending_tasks = list(self._background)
+        if pending_tasks:
+            _finished, still_running = await asyncio.wait(
+                pending_tasks, timeout=3.0
+            )
+            for task in still_running:
+                task.cancel()
+            if still_running:
+                await asyncio.gather(*still_running, return_exceptions=True)
         self._background.clear()
         for session in list(self.sessions.values()):
             with contextlib.suppress(Exception):
