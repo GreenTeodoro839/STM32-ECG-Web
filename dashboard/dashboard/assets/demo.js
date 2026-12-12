@@ -256,18 +256,28 @@ const NOTIFY_TOKENS = [
   }
 ];
 
-/** Synthetic P–QRS–T waveform; units are raw 12-bit ADC counts, not millivolts. */
-export function ecgSample(time, bpm = 72) {
+/**
+ * Synthetic P–QRS–T waveform; units are raw 12-bit ADC counts, not millivolts.
+ * `notch` mirrors the board's notch_50hz setting: enabled leaves only a small
+ * residual, disabled makes 50 Hz and high-frequency interference visible in
+ * both the trace and the browser-side FFT.
+ */
+export function ecgSample(time, bpm = 72, { notch = true } = {}) {
   const phase = ((time * bpm / 60) % 1 + 1) % 1;
   const gaussian = (center, width, amplitude) => amplitude * Math.exp(-0.5 * ((phase - center) / width) ** 2);
+  const mains = notch ? 2.4 * Math.sin(2 * Math.PI * 50 * time) : 30 * Math.sin(2 * Math.PI * 50 * time);
+  const highFrequency = notch
+    ? 8 * Math.sin(2 * Math.PI * 117.4 * time) + 3 * Math.sin(2 * Math.PI * 93 * time)
+    : 18 * Math.sin(2 * Math.PI * 117.4 * time) + 8 * Math.sin(2 * Math.PI * 93 * time) + 5 * Math.sin(2 * Math.PI * 73 * time);
   const value = 2048 + gaussian(0.17, 0.035, 72) + gaussian(0.32, 0.012, -105)
     + gaussian(0.35, 0.010, 930) + gaussian(0.385, 0.015, -230) + gaussian(0.62, 0.065, 175)
-    + 9 * Math.sin(time * 1.1) + 2 * Math.sin(time * 41);
+    + 9 * Math.sin(time * 1.1) + 2 * Math.sin(time * 41) + mains + highFrequency;
   return Math.max(0, Math.min(4095, Math.round(value)));
 }
-export function generateWave(fs = 250, seconds = 10, start = 0, bpm = 72) {
-  return Array.from({ length: Math.round(fs * seconds) }, (_, index) => ecgSample(start + index / fs, bpm));
+export function generateWave(fs = 250, seconds = 10, start = 0, bpm = 72, options = {}) {
+  return Array.from({ length: Math.round(fs * seconds) }, (_, index) => ecgSample(start + index / fs, bpm, options));
 }
+const notchEnabled = config => config?.notch_50hz !== false;
 
 function seedDevice(id, name, online, index) {
   const config = clone(DEFAULT_CONFIG);
@@ -419,6 +429,9 @@ export class DemoClient {
       device.uptime_s += Math.floor(phase);
       device.env.temp_c = Math.round((24.6 + 0.1 * Math.sin(phase / 50)) * 10) / 10;
     }
+    const notch = notchEnabled(device.config_shadow?.desired);
+    const flags = Number(device.vitals?.ecg_flags) || 0;
+    device.vitals.ecg_flags = notch ? (flags | 0x04) : (flags & ~0x04);
     return device;
   }
   _emit(id, message) { for (const fn of this._listeners.get(id) || []) fn(clone(message)); }
@@ -602,7 +615,8 @@ export class DemoClient {
   async getReplay(id) {
     const event = this._data.events.find(item => item.id === Number(id));
     if (!event) throw new ApiError('事件不存在。', 404);
-    return { id: event.id, device_id: event.device_id, kind: event.kind, label: event.label, t_start_ms: event.t_start_ms, fs: 250, samples: event.has_wave ? generateWave(250, 10, 0, event.kind === 'tachy' ? 126 : event.kind === 'brady' ? 48 : 72) : [], acc_fs: null, acc_mag_g: [], meta: clone(event.meta) };
+    const notch = notchEnabled(this._device(event.device_id).config_shadow?.desired);
+    return { id: event.id, device_id: event.device_id, kind: event.kind, label: event.label, t_start_ms: event.t_start_ms, fs: 250, samples: event.has_wave ? generateWave(250, 10, 0, event.kind === 'tachy' ? 126 : event.kind === 'brady' ? 48 : 72, { notch }) : [], acc_fs: null, acc_mag_g: [], meta: clone(event.meta) };
   }
   async getConfig(id) { return clone(this._device(id).config_shadow); }
   async updateConfig(id, patch) {
@@ -826,14 +840,16 @@ export class DemoClient {
       onState('connected');
       const device = this._snapshot(id); const bpm = id === 'ecg-02' ? 78 : 72;
       const fs = device.fs || 250;
-      deliver({ type: 'snapshot', device, active_events: clone(this._data.events.filter(event => event.device_id === id && event.state === 'on')), backlog: device.online ? [{ t0: 0, fs, samples: generateWave(fs, 10, 0, bpm) }] : [] });
+      const notch = notchEnabled(device.config_shadow?.desired);
+      deliver({ type: 'snapshot', device, active_events: clone(this._data.events.filter(event => event.device_id === id && event.state === 'on')), backlog: device.online ? [{ t0: 0, fs, samples: generateWave(fs, 10, 0, bpm, { notch }) }] : [] });
       timer = setInterval(() => {
         if (stopped) return;
         if (!this._data.devices.some(item => item.device_id === id)) { stop(); onState('forbidden', '设备已移除。'); return; }
         const current = this._snapshot(id); cycles++;
         if (current.online) {
           const sampleRate = current.fs || 250; const size = Math.round(sampleRate * 0.2); const t0 = streamTime;
-          const samples = Array.from({ length: size }, (_, i) => ecgSample(t0 + i / sampleRate, bpm));
+          const notch = notchEnabled(current.config_shadow?.desired);
+          const samples = Array.from({ length: size }, (_, i) => ecgSample(t0 + i / sampleRate, bpm, { notch }));
           deliver({ type: 'ecg', device_id: id, block_seq: blockSequence++, t0: Math.round(t0 * 1000) / 1000, fs: sampleRate, ...current.vitals, net: '4g', samples });
           streamTime += size / sampleRate;
         }

@@ -1,6 +1,7 @@
 import { ApiClient } from './api.js';
 import { DemoClient } from './demo.js';
 import { ECGChart, accEnvelopeChart, sparkline, trendChart } from './charts.js';
+import { SpectrumChart } from './spectrum.js';
 import { icon } from './icons.js';
 import { renderHistory, mountHistory } from './history.js';
 import { createNotificationUI, describeRule } from './notifications.js';
@@ -75,15 +76,19 @@ function parseRoute(hash) {
   }
   return {route:routes[name]?name:'monitor',shareToken:'',shareTab:'monitor'};
 }
-const prefs = {...{seconds:5,amplitude:1,pageSize:8,showFrameRate:false}, ...(storage.read('xinji.preferences') || {})};
+const prefs = {...{seconds:5,amplitude:1,pageSize:8,showFrameRate:false,spectrumScale:'db',spectrumSize:512}, ...(storage.read('xinji.preferences') || {})};
 if (![5,10].includes(prefs.seconds)) prefs.seconds = 5;
 if (![8,15,30].includes(prefs.pageSize)) prefs.pageSize = 8;
+if (!['db','linear'].includes(prefs.spectrumScale)) prefs.spectrumScale = 'db';
+if (![512,1024].includes(prefs.spectrumSize)) prefs.spectrumSize = 512;
+const NOTCH_50HZ_FLAG = 0x04;
 const state = {
   client:null, user:null, devices:[], device:null, events:[], history:[], recent:[], rules:[], commands:[],
   route:'monitor', eventsTab:'records', eventFilter:'all', severity:'', historyHours:1, historyRange:null, historyLoadedRange:null,
   eventPage:1, deviceFilter:'all', deviceQuery:'', settingsTab:'connection',
   connection:'connecting', loading:true, pageLoading:false, error:'', eventError:'', historyError:'',
   paused:false, signalAt:0, chart:null, modalChart:null, pageCleanup:null, modalCleanup:null, modalInvoker:null,
+  spectrumChart:null, notchBusy:false,
   unsubscribe:null, deviceEpoch:0, deviceRevision:0, eventsRevision:0, routeEpoch:0, blocks:[], authenticated:true, authOpening:false,
   commandsLoaded:false, config:null,
   shareToken:'', shareInfo:null, shareTab:'monitor', shareError:'', shareErrorCode:0, shareClient:null,
@@ -191,6 +196,93 @@ function restoreChart(chart) {
   chart.setSnapshot(state.blocks,{streaming:streamIsActive()});
   chart.setPaused(state.paused);
 }
+// Device-reported ecg_flags win over the config shadow once live frames arrive:
+// before the first ECG frame (or offline), the server initializes ecg_flags to 0,
+// so fall back to the reported/desired config shadow instead of reporting "off".
+function deviceNotchState(device=state.device) {
+  const flags=device?.vitals?.ecg_flags;
+  const hasLiveFrame=Boolean(device?.online)&&(Number(device?.link?.last_frame_ms)>0||(device===state.device&&state.signalAt>0));
+  if(hasLiveFrame&&flags!==null&&flags!==undefined&&flags!==''&&Number.isFinite(Number(flags)))return {on:(Number(flags)&NOTCH_50HZ_FLAG)!==0,known:true,source:'设备心电包实时上报'};
+  const reported=device?.config_shadow?.reported?.notch_50hz;
+  if(typeof reported==='boolean')return {on:reported,known:true,source:'设备已确认的配置'};
+  const desired=device?.config_shadow?.desired?.notch_50hz;
+  if(typeof desired==='boolean')return {on:desired,known:true,source:'云端期望配置'};
+  return {on:false,known:false,source:'设备尚未上报滤波状态'};
+}
+function notchStatusMarkup() {
+  const info=deviceNotchState(),type=info.known?(info.on?'':'warn'):'neutral';
+  return `<span class="badge spectrum-notch-badge ${type}" id="spectrum-notch-status" title="${esc(info.source)}">${info.known?`设备端 50 Hz 滤波：${info.on?'开':'关'}`:'设备端滤波状态未知'}</span>`;
+}
+function notchToggleLabel(info=deviceNotchState()) { return info.known?`板端 50 Hz 滤波：${info.on?'开':'关'}`:'板端 50 Hz 滤波：未知'; }
+function spectrumCard({interactive=true}={}) {
+  const fs=Number(state.device?.fs)>0?Number(state.device.fs):250,size=prefs.spectrumSize;
+  const scaleButtons=[['db','dB 对数'],['linear','线性']].map(([value,label])=>`<button data-action="spectrum-scale" data-value="${value}" class="${prefs.spectrumScale===value?'selected':''}" aria-pressed="${prefs.spectrumScale===value}">${label}</button>`).join('');
+  const sizeButtons=[512,1024].map(value=>`<button data-action="spectrum-size" data-value="${value}" class="${size===value?'selected':''}" aria-pressed="${size===value}">${value} 点</button>`).join('');
+  return `<section class="panel spectrum-panel">
+    <div class="panel-heading spectrum-heading"><div class="spectrum-heading-copy"><div class="panel-title"><h2>实时频谱分析（FFT）</h2>${notchStatusMarkup()}</div><p class="panel-subtitle">Hann 窗 · <span data-spectrum="fft-size">${size}</span> 点 · 频率分辨率 <span data-spectrum="bin">${(fs/size).toFixed(3)}</span> Hz · <span data-spectrum="window">${(size/fs).toFixed(2)}</span> 秒窗</p></div>
+      <div class="panel-tools spectrum-tools"><div class="segmented" aria-label="频谱纵轴">${scaleButtons}</div><div class="segmented" aria-label="FFT 窗长">${sizeButtons}</div>${interactive&&manage()?`<button type="button" class="btn small spectrum-notch-toggle" id="notch-toggle" data-action="toggle-notch">${notchToggleLabel()}</button>`:''}</div>
+    </div>
+    <div class="spectrum-wrap"><canvas id="spectrum-canvas" role="img" aria-label="实时心电频谱，横轴 0 至 ${fs/2} 赫兹；纵轴为${prefs.spectrumScale==='db'?'相对心电主峰的 dB 幅值':'ADC 码值幅值'}"></canvas></div>
+    <div class="spectrum-metrics">
+      <div class="spectrum-metric"><span>主频</span><p><b data-spectrum="dominant">—</b><small>Hz · 0.5–40 Hz</small></p></div>
+      <div class="spectrum-metric"><span>50 Hz 工频</span><p><b data-spectrum="notch-db">—</b><small data-spectrum="notch-amp">峰值 —</small></p></div>
+      <div class="spectrum-metric"><span>高频噪声</span><p><b data-spectrum="hf-rms">—</b><small>RMS 码值 · &gt;52 Hz</small></p></div>
+    </div>
+    <div class="spectrum-foot"><span>${icon('info',12)}频谱由浏览器本地计算 · 0 dB = 0.5–40 Hz 峰值</span><span data-spectrum="progress">等待采样…</span></div>
+  </section>`;
+}
+function mountSpectrumChart() {
+  if(!$('#spectrum-canvas')){state.spectrumChart=null;return;}
+  const chart=new SpectrumChart($('#spectrum-canvas'),{fftSize:prefs.spectrumSize,scale:prefs.spectrumScale,onSpectrum:renderSpectrumResult});
+  state.spectrumChart=chart;
+  chart.setPaused(state.paused);
+  chart.setSnapshot(state.blocks);
+  syncSpectrumUi();
+}
+function renderSpectrumResult(result) {
+  const ready=Boolean(result?.ready);
+  setText($('[data-spectrum="dominant"]'),ready&&result.dominantAmp>0?val(result.dominantHz,1):'—');
+  setText($('[data-spectrum="notch-db"]'),ready&&result.notch50Amp>0?`${val(result.notch50Db,1)} dB`:'—');
+  setText($('[data-spectrum="notch-amp"]'),ready&&result.notch50Amp>0?`峰值 ${val(result.notch50Amp,1)} 码值`:'峰值 —');
+  setText($('[data-spectrum="hf-rms"]'),ready?val(result.highFreqRms,1):'—');
+  setText($('[data-spectrum="progress"]'),ready?`${result.fftSize} 点窗已就绪`:`已收集 ${result?.collected??0} / ${result?.fftSize??prefs.spectrumSize} 点`);
+}
+function syncSpectrumUi() {
+  const info=deviceNotchState(),status=$('#spectrum-notch-status');
+  if(status){status.className=`badge spectrum-notch-badge ${info.known?(info.on?'':'warn'):'neutral'}`;status.title=info.source;setHTML(status,info.known?`设备端 50 Hz 滤波：${info.on?'开':'关'}`:'设备端滤波状态未知');}
+  const toggle=$('#notch-toggle');
+  if(toggle){toggle.disabled=state.notchBusy;if(!state.notchBusy){toggle.classList.toggle('is-on',info.known&&info.on);setHTML(toggle,notchToggleLabel(info));toggle.title=info.known?`${info.source}。点击${info.on?'关闭':'开启'}板端 50 Hz 陷波。`:'点击开启板端 50 Hz 陷波。';}}
+  const fs=Number(state.device?.fs)>0?Number(state.device.fs):250;
+  setText($('[data-spectrum="fft-size"]'),prefs.spectrumSize);
+  setText($('[data-spectrum="bin"]'),(fs/prefs.spectrumSize).toFixed(3));
+  setText($('[data-spectrum="window"]'),(prefs.spectrumSize/fs).toFixed(2));
+  $$('[data-action="spectrum-scale"]').forEach(button=>{const active=button.dataset.value===prefs.spectrumScale;button.classList.toggle('selected',active);button.setAttribute('aria-pressed',String(active));});
+  $$('[data-action="spectrum-size"]').forEach(button=>{const active=Number(button.dataset.value)===prefs.spectrumSize;button.classList.toggle('selected',active);button.setAttribute('aria-pressed',String(active));});
+  const canvas=$('#spectrum-canvas');
+  if(canvas)canvas.setAttribute('aria-label',`实时心电频谱，横轴 0 至 ${fs/2} 赫兹；纵轴为${prefs.spectrumScale==='db'?'相对心电主峰的 dB 幅值':'ADC 码值幅值'}`);
+}
+async function toggleNotch(button) {
+  const device=state.device;
+  if(!device||state.route==='share'||!manage(device)||state.notchBusy)return;
+  const next=!deviceNotchState(device).on,client=state.client;
+  state.notchBusy=true;button.disabled=true;button.setAttribute('aria-busy','true');
+  const label=button.innerHTML;button.textContent=next?'正在开启板端滤波…':'正在关闭板端滤波…';
+  try{
+    const result=await client.updateConfig(device.device_id,{notch_50hz:next});
+    if(state.client!==client||state.device?.device_id!==device.device_id)return;
+    const shadow=result?.config_shadow;
+    if(shadow){state.device={...state.device,config_shadow:shadow};state.devices=state.devices.map(item=>item.device_id===device.device_id?{...item,config_shadow:shadow}:item);}
+    const sync=shadow?.sync_state;
+    const flags=Number(state.device.vitals?.ecg_flags);
+    if(sync==='synced'&&state.device.vitals&&Number.isFinite(flags))state.device.vitals={...state.device.vitals,ecg_flags:next?(flags|NOTCH_50HZ_FLAG):(flags&~NOTCH_50HZ_FLAG)};
+    toast(sync==='synced'?`板端 50 Hz 滤波已${next?'开启':'关闭'}。`:`配置已保存，${sync==='offline'?'设备重连后自动同步':'等待设备确认'}。`);
+  }catch(e){toast(errorText(e),true);}
+  finally{
+    state.notchBusy=false;
+    if(button.isConnected){button.disabled=false;button.removeAttribute('aria-busy');button.innerHTML=label;}
+    syncSpectrumUi();updateLive();
+  }
+}
 function heading(title, description, actions = devicePicker()) { return `<div class="page-heading"><div><h1>${title}</h1><p>${description}</p></div><div class="heading-actions">${actions}</div></div>`; }
 function footer() { return `<footer class="page-footer"><span>${icon('shield',12)}${demo()?'当前为模拟数据，仅用于课程设计演示':'数据来自已连接设备 · 状态仅反映设备上报结果'}</span><span>心迹 ECG Monitor <span style="color:#bac3bc;margin:0 5px">/</span> 用心记录，每一次心跳</span></footer>`; }
 function empty(title, text, button = '', symbol='pulse', small=false) { return `<div class="empty ${small?'small':''}">${icon(symbol,34)}<h3>${esc(title)}</h3><p>${esc(text)}</p>${button}</div>`; }
@@ -216,7 +308,7 @@ function monitorPage() {
   <section class="panel wave-panel"><div class="panel-heading wave-heading"><div><div class="panel-title"><h2>实时心电图</h2><span class="live-label" id="wave-live-label"><span class="dot"></span>实时</span></div><p class="panel-subtitle">单导联 · <span data-live="fs">${val(d.fs)}</span> Hz 采样</p></div><div class="panel-tools"><div class="segmented" aria-label="波形时间窗口"><button data-action="wave-seconds" data-value="5" class="${prefs.seconds===5?'selected':''}" aria-pressed="${prefs.seconds===5}">5 秒</button><button data-action="wave-seconds" data-value="10" class="${prefs.seconds===10?'selected':''}" aria-pressed="${prefs.seconds===10}">10 秒</button></div><button class="btn small" data-action="pause" id="pause-btn">${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}</button><button class="icon-button" data-action="expand-wave" aria-label="展开波形">${icon('expand',17)}</button></div></div>
     <div class="wave-wrap"><canvas id="live-canvas" role="img" aria-label="实时心电波形，纵轴为采集电压，单位伏，范围 0 至 3.3 伏；横轴为秒"></canvas><span class="wave-stamp">${demo()?'DEMO SIGNAL':'ECG SIGNAL'}</span><div id="wave-overlay" class="wave-status hidden"></div></div>
     <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'采集电压'}</b></span><span>电压 <b>0–3.3 V</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary">${prefs.showFrameRate?'<span>绘制 <b data-live="render-fps">—</b> fps</span>':''}<span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
-  </section>
+  </section>${spectrumCard()}
   <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><a class="text-btn" href="#/history">查看历史</a></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
     <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span id="env-level-slot">${envBadgeHtml(env)}</span></div><dl class="details-grid">
       <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd><b data-live="posture" class="${d.imu?.posture==='fallen'?'detail-alert':''}">${esc(d.imu?.posture_label||postureNames[d.imu?.posture]||'未知')}</b><span class="detail-sub" data-live="tilt">${esc(tiltSub(d.imu))}</span></dd></div></div>
@@ -262,7 +354,7 @@ function shareMonitorTab(d,v,env,imu,link) {
   <section class="panel wave-panel"><div class="panel-heading wave-heading"><div><div class="panel-title"><h2>实时心电图</h2><span class="live-label" id="wave-live-label"><span class="dot"></span>实时</span></div><p class="panel-subtitle">单导联 · <span data-live="fs">${val(d.fs)}</span> Hz 采样</p></div><div class="panel-tools"><div class="segmented" aria-label="波形时间窗口"><button data-action="wave-seconds" data-value="5" class="${prefs.seconds===5?'selected':''}" aria-pressed="${prefs.seconds===5}">5 秒</button><button data-action="wave-seconds" data-value="10" class="${prefs.seconds===10?'selected':''}" aria-pressed="${prefs.seconds===10}">10 秒</button></div><button class="btn small" data-action="pause" id="pause-btn">${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}</button><button class="icon-button" data-action="expand-wave" aria-label="展开波形">${icon('expand',17)}</button></div></div>
     <div class="wave-wrap"><canvas id="live-canvas" role="img" aria-label="实时心电波形，纵轴为采集电压，单位伏，范围 0 至 3.3 伏；横轴为秒"></canvas><span class="wave-stamp">${demo()?'DEMO SIGNAL':'READ-ONLY SIGNAL'}</span><div id="wave-overlay" class="wave-status hidden"></div></div>
     <div class="wave-footer"><div class="wave-footer-group"><span><i class="dot"></i><b>${demo()?'模拟信号':'采集电压'}</b></span><span>电压 <b>0–3.3 V</b></span><span>时间窗 <b id="window-label">${prefs.seconds} s</b></span></div><div class="wave-footer-group secondary"><span>最近更新 <b data-live="updated">${relative(link.last_frame_ms)}</b></span>${icon('shield',13)}</div></div>
-  </section>
+  </section>${spectrumCard({interactive:false})}
   <div class="under-grid"><section class="panel"><div class="panel-heading"><div class="panel-title"><h2>近 1 小时心率</h2></div><button class="text-btn" data-action="share-tab" data-tab="history">查看历史</button></div><div class="mini-trend" id="monitor-trend">${state.recent.length?trendChart(state.recent,{width:650,height:155}):empty('暂无历史数据','收到采样后将在这里显示趋势。','','history',true)}</div></section>
     <section class="panel"><div class="panel-heading"><div class="panel-title"><h2>监测详情</h2></div><span id="env-level-slot">${envBadgeHtml(env)}</span></div><dl class="details-grid">
       <div class="detail"><span class="detail-icon">${icon('posture',18)}</span><div><dt>当前体位</dt><dd><b data-live="posture" class="${imu?.posture==='fallen'?'detail-alert':''}">${esc(imu?.posture_label||postureNames[imu?.posture]||'未知')}</b><span class="detail-sub" data-live="tilt">${esc(tiltSub(imu))}</span></dd></div></div>
@@ -351,12 +443,14 @@ function renderPage() {
   state.pageCleanup?.();state.pageCleanup=null;
   trendObserver?.disconnect();cancelAnimationFrame(trendRaf);
   state.chart?.destroy();state.chart=null;
+  state.spectrumChart?.destroy();state.spectrumChart=null;
   if(state.route==='share'){
     if(!$('#page-content'))return;
     $('#page-content').innerHTML=sharePage();
     document.title='临时只读分享 · 心迹 ECG';
     const container=$('#page-content');
     if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.chart);}
+    mountSpectrumChart();
     if(state.shareTab==='history'&&state.device)state.pageCleanup=mountHistory(container,{
       ...historyOptions(),allowExport:false,
       onRangeChange:(range,hours)=>{state.historyRange=range;state.historyHours=hours||state.historyHours;return loadRouteData();},
@@ -372,6 +466,7 @@ function renderPage() {
   $$('.nav-link').forEach(a=>{const active=a.hash===`#/${state.route}`;a.classList.toggle('active',active);if(active)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
   document.title=`${routes[state.route].title} · 心迹 ECG`;
   if($('#live-canvas')){state.chart=new ECGChart($('#live-canvas'),{seconds:prefs.seconds,streaming:false});restoreChart(state.chart);}
+  mountSpectrumChart();
   const container=$('#page-content');
   if(state.route==='history'&&hasDevice())state.pageCleanup=mountHistory(container,{
     ...historyOptions(),
@@ -394,7 +489,7 @@ function updateLive() {
   const nb=$('#nav-event-count');if(nb){setText(nb,pending);nb.classList.toggle('hidden',!pending);}
   const liveView=state.route==='monitor'||(state.route==='share'&&state.shareTab==='monitor');
   if(!liveView||!state.device)return;
-  syncMuteChip();
+  syncMuteChip();syncSpectrumUi();
   const d=state.device,v=d.vitals||{},link=d.link||{},env=d.env||{},imu=d.imu||{};
   const stale=!streamIsActive();
   const values={hr:val(positive(v.hr)),rr_ms:val(positive(v.rr_ms)),sqi:val(v.sqi),rhythm:v.rhythm_label||'等待设备上报','quality-text':!d.online?'离线待采集':v.sqi==null?'尚无信号':v.sqi>=80?'信号清晰':v.sqi>=50?'信号一般':'请检查电极',link:d.online?`链路延迟 ${val(link.delay_ms)} ms`:'等待设备重新连接',fs:val(d.fs),updated:relative(link.last_frame_ms),posture:imu.posture_label||postureNames[imu.posture]||'未知',tilt:tiltSub(imu),motion:motionLabel(imu),temp:val(env.temp_c,1),'heat-index':heatSub(env),humi:val(env.humi_pct,0),press:val(env.press_hpa,1),'press-trend':pressTrendSub(env),lux:val(env.lux),'light-state':lightStateSub(env),'render-fps':val(state.chart?.getStats().fps)};
@@ -413,7 +508,7 @@ function setDeviceSnapshot(d, {revision}={}) {
   // A delayed REST read must not roll back a newer WebSocket snapshot/boot.
   if(!d||!state.device||d.device_id!==state.device.device_id||(revision!==undefined&&revision!==state.deviceRevision))return false;
   const old=state.device;
-  if(old&&old.device_id===d.device_id&&old.boot_id!=null&&d.boot_id!=null&&old.boot_id!==d.boot_id){state.blocks=[];state.chart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();state.signalAt=0;}
+  if(old&&old.device_id===d.device_id&&old.boot_id!=null&&d.boot_id!=null&&old.boot_id!==d.boot_id){state.blocks=[];state.chart?.reset();state.spectrumChart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();state.signalAt=0;}
   const merged={...old,...d,my_role:d.my_role||old?.my_role};state.device=merged;
   if(!merged.online)state.signalAt=0;
   ++state.deviceRevision;
@@ -430,6 +525,7 @@ function onMessage(message, epoch) {
     state.blocks=[];state.signalAt=0;
     for(const block of message.backlog||[])cacheBlock(block);
     state.chart?.setSnapshot(state.blocks,{streaming:false});
+    state.spectrumChart?.setSnapshot(state.blocks);
     if($('#expanded-canvas'))state.modalChart?.setSnapshot(state.blocks,{streaming:false});
     for(const ev of message.active_events||[])mergeEvent(ev);
     updateLive();
@@ -451,7 +547,7 @@ function cacheBlock(block, {resuming=false}={}) {
   const end=blockEnd(block),last=state.blocks.at(-1);
   if(last&&end<=blockEnd(last)) {
     if(resuming&&end<blockEnd(last)-0.5/rate) {
-      state.blocks=[];state.chart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();
+      state.blocks=[];state.chart?.reset();state.spectrumChart?.reset();if($('#expanded-canvas'))state.modalChart?.reset();
     }else return false;
   }
   state.blocks.push(block);
@@ -465,7 +561,7 @@ function addBlock(block) {
   // wait for the next periodic telemetry to leave an offline UI state.
   state.device={...state.device,online:true,fs:block.fs};
   state.devices=state.devices.map(device=>device.device_id===state.device.device_id?{...device,...state.device}:device);
-  syncChartStreaming();state.chart?.push(block);
+  syncChartStreaming();state.chart?.push(block);state.spectrumChart?.push(block);
   if($('#expanded-canvas'))state.modalChart?.push(block);
   return true;
 }
@@ -508,7 +604,7 @@ function mergeEvent(event) {
   if(state.route==='events'&&state.eventsTab==='records'&&!$('#modal-root').children.length)renderPage();
 }
 async function selectDevice(id, {render=true}={}) {
-  const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.deviceRevision=0;state.chart?.setStreaming(false);state.chart?.reset();
+  const epoch=++state.deviceEpoch;state.unsubscribe?.();state.unsubscribe=null;state.blocks=[];state.signalAt=0;state.paused=false;state.deviceRevision=0;state.chart?.setStreaming(false);state.chart?.reset();state.spectrumChart?.reset();
   state.device=state.devices.find(d=>d.device_id===id)||state.devices[0]||null;state.recent=[];state.events=[];state.history=[];state.historyLoadedRange=null;state.rules=[];state.commands=[];state.error='';state.eventError='';state.historyError='';state.config=null;state.eventPage=1;
   if(!state.device){if(render)renderPage();return;}
   const deviceId=state.device.device_id;storage.write(`xinji.selected.${state.client.mode}`,deviceId);state.connection='connecting';
@@ -580,7 +676,7 @@ async function enterShareMode(token,tab='monitor',{force=false}={}) {
   ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;
   state.unsubscribe?.();state.unsubscribe=null;
   state.client?.close();
-  state.chart?.destroy();state.chart=null;state.modalChart?.destroy();state.modalChart=null;
+  state.chart?.destroy();state.chart=null;state.spectrumChart?.destroy();state.spectrumChart=null;state.modalChart?.destroy();state.modalChart=null;
   state.route='share';state.shareToken=token;state.shareTab=tab;state.shareInfo=null;state.shareError='';state.shareErrorCode=0;state.shareClient=null;
   state.device=null;state.devices=[];state.events=[];state.recent=[];state.history=[];state.historyRange=null;state.historyLoadedRange=null;state.blocks=[];state.signalAt=0;state.paused=false;state.connection='connecting';state.error='';state.eventError='';state.historyError='';state.loading=true;state.pageLoading=false;state.eventPage=1;state.authenticated=true;state.deviceRevision=0;state.eventsRevision=0;
   const client=token.startsWith('shr_demo_')?new DemoClient():new ApiClient();
@@ -643,7 +739,7 @@ async function exitShareMode(route='monitor') {
   state.unsubscribe?.();state.unsubscribe=null;
   state.shareClient?.close();state.shareClient=null;
   state.client?.close();state.client=null;
-  state.chart?.destroy();state.chart=null;state.modalChart?.destroy();state.modalChart=null;
+  state.chart?.destroy();state.chart=null;state.spectrumChart?.destroy();state.spectrumChart=null;state.modalChart?.destroy();state.modalChart=null;
   state.route=route;state.shareToken='';state.shareTab='monitor';state.shareInfo=null;state.shareError='';state.shareErrorCode=0;
   state.device=null;state.devices=[];state.events=[];state.recent=[];state.history=[];state.historyRange=null;state.historyLoadedRange=null;state.blocks=[];state.signalAt=0;state.paused=false;state.loading=true;state.error='';state.eventError='';state.historyError='';state.pageLoading=false;state.eventPage=1;state.deviceRevision=0;state.eventsRevision=0;state.connection='connecting';
   let session=storage.read('xinji.session',true);
@@ -919,7 +1015,7 @@ function openConnect(tab='login',saved=null) {
 }
 async function switchClient(client,user) {
   notifications.reset();
-  ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;state.unsubscribe?.();state.client?.close();state.chart?.destroy();state.chart=null;
+  ++clientGeneration;++state.deviceEpoch;++state.routeEpoch;state.unsubscribe?.();state.client?.close();state.chart?.destroy();state.chart=null;state.spectrumChart?.destroy();state.spectrumChart=null;
   state.client=client;state.user=user||client.user;state.devices=[];state.device=null;state.events=[];state.history=[];state.historyLoadedRange=null;state.recent=[];state.blocks=[];state.loading=true;state.authenticated=true;state.error='';state.eventError='';state.historyError='';state.paused=false;state.signalAt=0;state.deviceRevision=0;state.pageLoading=false;state.authOpening=false;
   state.route='monitor';history.replaceState(null,'','#/monitor');renderShell();renderPage();await loadDevices({keep:false});
 }
@@ -951,7 +1047,10 @@ async function handleAction(event) {
     else if(action==='reload')await loadDevices();
     else if(action==='reload-page')await loadRouteData();
     else if(action==='wave-seconds'){prefs.seconds=Number(target.dataset.value);savePrefs();state.chart?.setSeconds(prefs.seconds);$$('[data-action="wave-seconds"]').forEach(b=>{const active=Number(b.dataset.value)===prefs.seconds;b.classList.toggle('selected',active);b.setAttribute('aria-pressed',String(active));});$('#window-label').textContent=`${prefs.seconds} s`;}
-    else if(action==='pause'){state.paused=!state.paused;state.chart?.setPaused(state.paused);target.innerHTML=`${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}`;updateLive();}
+    else if(action==='spectrum-scale'){prefs.spectrumScale=target.dataset.value==='linear'?'linear':'db';savePrefs();state.spectrumChart?.setScale(prefs.spectrumScale);syncSpectrumUi();}
+    else if(action==='spectrum-size'){prefs.spectrumSize=Number(target.dataset.value)===1024?1024:512;savePrefs();state.spectrumChart?.setFftSize(prefs.spectrumSize);syncSpectrumUi();}
+    else if(action==='toggle-notch')await toggleNotch(target);
+    else if(action==='pause'){state.paused=!state.paused;state.chart?.setPaused(state.paused);state.spectrumChart?.setPaused(state.paused);target.innerHTML=`${icon(state.paused?'play':'pause',14)}${state.paused?'继续':'暂停'}`;updateLive();}
     else if(action==='expand-wave')expandWave();
     else if(action==='page'){state.eventPage=Number(target.dataset.page);renderPage();}
     else if(action==='page-size'){prefs.pageSize=Number(target.value);savePrefs();state.eventPage=1;renderPage();}
@@ -996,7 +1095,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Tab'&&modal){const items=$$('button:not(:disabled),[href],input:not(:disabled):not([type=hidden]),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]',modal).filter(el=>el.getClientRects().length);const first=items[0],last=items[items.length-1];if(!first)return;if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}
 });
 window.addEventListener('hashchange',routeTo);
-window.addEventListener('beforeunload',()=>{notifications.destroy();state.pageCleanup?.();clearTimeout(liveUpdateTimer);state.client?.close();state.chart?.destroy();state.modalChart?.destroy();clearInterval(refreshTimer);});
+window.addEventListener('beforeunload',()=>{notifications.destroy();state.pageCleanup?.();clearTimeout(liveUpdateTimer);state.client?.close();state.chart?.destroy();state.spectrumChart?.destroy();state.modalChart?.destroy();clearInterval(refreshTimer);});
 let refreshCount=0, refreshing=false;
 async function refreshBackground() {
   updateLive();refreshCount++;

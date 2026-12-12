@@ -108,13 +108,28 @@ function monitor(initial = device()) {
       this.snapshots = []; this.streamingChanges = []; this.pushes = []; this.resets = 0;
       this.paused = false; this.destroyed = false; charts.push(this);
     }
-    setSnapshot(blocks, options) { this.snapshots.push({ blocks: [...blocks], ...options }); this.blocks = [...blocks]; this.streaming = options.streaming; }
+    setSnapshot(blocks, options = {}) { this.snapshots.push({ blocks: [...blocks], ...options }); this.blocks = [...blocks]; this.streaming = options.streaming; }
     setStreaming(value) { this.streaming = value; this.streamingChanges.push(value); }
     push(block) { this.pushes.push(block); this.blocks.push(block); return true; }
     reset() { this.resets++; this.blocks = []; }
     setAmplitude() {}
     setPaused(value) { this.paused = value; }
     getStats() { return { fps: this.streaming && !this.paused ? 120 : 0 }; }
+    destroy() { this.destroyed = true; }
+  }
+  class SpectrumChart {
+    constructor(canvas, options = {}) {
+      this.canvas = canvas; this.options = options; this.blocks = [];
+      this.snapshots = []; this.pushes = []; this.resets = 0;
+      this.paused = false; this.destroyed = false; this.scale = options.scale; this.fftSize = options.fftSize;
+    }
+    setSnapshot(blocks) { this.snapshots.push([...blocks]); this.blocks = [...blocks]; }
+    push(block) { this.pushes.push(block); this.blocks.push(block); return true; }
+    reset() { this.resets++; this.blocks = []; }
+    setScale(scale) { this.scale = scale; }
+    setFftSize(size) { this.fftSize = size; }
+    setPaused(value) { this.paused = value; }
+    getMetrics() { return null; }
     destroy() { this.destroyed = true; }
   }
   const storage = { getItem() { return null; }, setItem() {}, removeItem() {} };
@@ -126,7 +141,7 @@ function monitor(initial = device()) {
     clearTimeout: id => timers.delete(id), setInterval() { return 0; }, clearInterval() {},
     requestAnimationFrame() { return 0; }, cancelAnimationFrame() {},
     ResizeObserver: class { observe() {} disconnect() {} },
-    ApiClient: class {}, DemoClient: class {}, ECGChart: Chart,
+    ApiClient: class {}, DemoClient: class {}, ECGChart: Chart, SpectrumChart,
     icon: () => '', sparkline: () => '', trendChart: () => '', accEnvelopeChart: (samples, opts = {}) => `<svg data-acc="${samples.length}" data-fs="${opts.fs || 8}"></svg>`, renderHistory: () => '', mountHistory: () => null,
     renderSharingTab: () => '', mountSharingTab: () => () => {}, shareStatusInfo: () => ({ key: 'active', label: '有效', badgeType: '' }),
     createNotificationUI: () => ({ reset() {}, destroy() {} }),
