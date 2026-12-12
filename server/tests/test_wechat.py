@@ -295,7 +295,26 @@ async def test_bind_status_toggle_transfer_and_unbind(tmp_path):
         assert store.get_wechat_binding_by_user(int(alice["user"]["id"])) is None
         assert store.get_wechat_binding_by_user(int(bob["user"]["id"])) is not None
 
-        # PATCH toggles push; an unbound account gets 404.
+        assert (await client.get("/api/auth/config")).json()["wechat_configured"] is True
+        # Both the mini program PUT and the original PATCH toggle the same binding.
+        mobile = await client.put(
+            "/api/auth/wechat/push",
+            json={"push_enabled": False},
+            headers=bob["headers"],
+        )
+        assert mobile.status_code == 200
+        assert mobile.json()["push_enabled"] is False
+        assert (await client.get(
+            "/api/auth/wechat/status", headers=bob["headers"]
+        )).json()["push_enabled"] is False
+        for code, expected in [(None, 422), ("bob-code", 409), ("alice-code", 200)]:
+            enabled = await client.put(
+                "/api/auth/wechat/push",
+                json={"push_enabled": True, "code": code},
+                headers=bob["headers"],
+            )
+            assert enabled.status_code == expected
+            assert bool(store.get_wechat_binding_by_user(int(bob["user"]["id"]))["push_enabled"]) == (expected == 200)
         toggle = await client.patch(
             "/api/auth/wechat/bind",
             json={"push_enabled": False},

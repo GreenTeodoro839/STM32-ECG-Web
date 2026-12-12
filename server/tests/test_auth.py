@@ -56,7 +56,7 @@ def test_token_default_ttl_is_seven_days():
 async def test_register_login_me_and_change_password(client):
     config = await client.get("/api/auth/config")
     assert config.status_code == 200
-    assert config.json() == {"allow_register": True}
+    assert config.json() == {"allow_register": True, "wechat_configured": False}
 
     alice = await register_user(client, "alice", "secret123", "张女士")
     assert alice["token"]
@@ -135,7 +135,7 @@ async def test_register_can_be_disabled(tmp_path):
             transport=ASGITransport(app=app), base_url="http://test"
         ) as http:
             config = await http.get("/api/auth/config")
-            assert config.json() == {"allow_register": False}
+            assert config.json() == {"allow_register": False, "wechat_configured": False}
             response = await http.post(
                 "/api/auth/register",
                 json={"username": "alice", "password": "secret123"},

@@ -442,6 +442,7 @@ class MockDevice:
             payload,
             seq=seq,
             tick_ms=self.tick_ms(),
+            flags=0,
         )
         await self._send_bytes(frame)
 

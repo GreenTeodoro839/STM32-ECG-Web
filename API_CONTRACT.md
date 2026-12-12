@@ -1,6 +1,6 @@
 # ECG-IoT 前后端接口与系统契约（API_CONTRACT v2）
 
-> 本文档是 **后端（`Web/server`）** 与 **前端（`Web/dashboard`）** 的唯一对齐契约。  
+> 本文档约定后端（`Web/server`）、Web 界面（`Web/dashboard`）和微信小程序（`miniprogram`）使用的接口。
 > L610 4G 接入和设备端二进制协议见 [PROTOCOL.md](./PROTOCOL.md)。
 
 ---
@@ -55,7 +55,7 @@ ECG_WECHAT_APPID=
 ECG_WECHAT_SECRET=
 ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID=
 # 点击订阅消息后跳转的小程序页面，可包含 #DEVICE_ID# 等占位符
-ECG_WECHAT_SUBSCRIBE_PAGE=
+ECG_WECHAT_SUBSCRIBE_PAGE=pages/index/index?device_id=#DEVICE_ID#
 # developer / trial / formal
 ECG_WECHAT_MINIPROGRAM_STATE=formal
 # 可选：模板字段 -> #TAG# 模板字符串的 JSON 映射
@@ -78,7 +78,7 @@ ECG_WECHAT_MINIPROGRAM_STATE=formal
 ### 2.2 账号接口
 | 方法 | 路径 | 鉴权 | 请求 / 响应 |
 |---|---|---|---|
-| `GET` | `/api/auth/config` | 公开 | `{"allow_register": true}` |
+| `GET` | `/api/auth/config` | 公开 | `{"allow_register": true, "wechat_configured": false}`，分别控制注册和微信快捷登录入口 |
 | `POST` | `/api/auth/register` | 公开 | Req: `{"username": "alice", "password": "...", "display_name": "张女士"}` → `200`: `{"token", "user": UserInfo, "expires_at_ms"}`（用户名 3~32 位字母数字下划线，密码 ≥ 6 位；重名返回 `409`） |
 | `POST` | `/api/auth/login` | 公开 | Req: `{"username": "alice", "password": "..."}` → `200`: `{"token", "user": UserInfo, "expires_at_ms"}`（错误返回 `401`） |
 | `GET` | `/api/auth/me` | 需登录 | `{"authenticated": true, "user": UserInfo}` |
@@ -136,6 +136,7 @@ ECG_WECHAT_MINIPROGRAM_STATE=formal
 | `GET` | `/api/auth/wechat/status` | 需登录 | 当前账号的 `WeChatStatus`（未绑定时 `bound=false`） |
 | `POST` | `/api/auth/wechat/bind` | 需登录 | Req: `{"code": "wx.login code", "push_enabled": true, "force": false}` → `200`: `WeChatStatus`。`code` 无效返回 `400`；该 `openid` 已绑定其他账号返回 `409`（`force=true` 时把绑定转移到当前账号）；微信上游失败返回 `502`；服务端未配置返回 `503` |
 | `PATCH` | `/api/auth/wechat/bind` | 需登录 | Req: `{"push_enabled": false}` → `200`: `WeChatStatus`；未绑定返回 `404` |
+| `PUT` | `/api/auth/wechat/push` | 需登录 | 小程序在用户授权后发送 `{"push_enabled": true, "code": "wx.login code"}`，只接受与绑定微信一致的身份（不符返回 `409`）。暂停只需 `{"push_enabled": false}`。返回 `WeChatStatus`，不代表剩余订阅次数。 |
 | `DELETE` | `/api/auth/wechat/bind` | 需登录 | 解绑微信（幂等）→ `{"ok": true, "bound": false}` |
 | `POST` | `/api/auth/wechat/login` | **公开** | Req: `{"code": "wx.login code"}` → `200`: `{"token", "user", "expires_at_ms", "wechat": WeChatStatus}`；`openid` 未绑定账号返回 `404`；`code` 无效返回 `400`；上游失败 `502`；未配置 `503` |
 | `POST` | `/api/auth/wechat/test` | 需登录 | Req: `{"device_id": "ecg-01"}`（可选，省略则用模拟数据）→ `200`: `{"ok", "errcode", "errmsg", "status_code", "latency_ms", "error"}`。要求已启用推送（否则 `503`）、当前账号已绑定（否则 `404`）、对 `device_id` 至少为 `viewer`（否则 `403`） |
@@ -328,6 +329,13 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 - `GET /api/devices/{id}/export.csv`（`viewer+`）
 - `WS /ws/devices/{id}?token=<jwt>`（`viewer+`；消息体延续 `snapshot/ecg/telemetry/event/backfill_progress/cmd_update/config_shadow`）
 - `WS /ws/ward?token=<jwt>`（登录，仅推送当前用户有权限的床位；消息体延续 `ward_snapshot/ward_ecg/ward_telemetry/ward_event`）
+
+### 小程序的设备选择、记录与回放
+
+- `GET /api/devices?compact=true` 仅返回当前用户有权限的设备，格式为 `{"devices":[{"device_id":"ecg-01","bed_name":"客厅监护","online":true,"my_role":"owner"}]}`。省略参数保留完整快照。
+- `GET /api/devices/{id}/history?hours=1` 要求至少有查看权限。以服务端当前时间为终点，支持 1 到 24 整小时。返回 `from_ms`、`to_ms`（两端均含）、`step_ms`、`points`、`mean`、`min`、`max`、`events`、`more_events`。按时间升序分成 120 段，`points` 每段取正心率读数的平均值，缺少读数时为 `null`。整体统计按全部有效读数计算，包含离线补传。无有效读数时三个统计量均为 `null`。事件取与时段相交的最近 50 条。
+- 小程序的心率趋势请求携带 `include_events=false`，服务端跳过事件查询并省略 `events` 和 `more_events`。省略参数时沿用原行为。事件卡片与 Web 一致，独立请求 `GET /api/devices/{id}/events?limit=1000`，使用服务端默认的最近 24 小时时间窗，切换心率时段不重新筛选事件。
+- 登录态 `GET /api/events/{event_id}/replay` 还返回 `event`（最新 EventItem）、`bed_name` 和 `my_role`。公开分享回放保持原格式。确认事件仍由服务端校验管理权限。
 
 ### 6.1 4G 快照与历史时序
 

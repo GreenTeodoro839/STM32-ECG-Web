@@ -207,6 +207,7 @@ class WeChatBindBody(BaseModel):
 
 class WeChatPushToggleBody(BaseModel):
     push_enabled: bool
+    code: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class WeChatLoginBody(BaseModel):
@@ -677,7 +678,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- auth ---------------------------------------------------------- #
     @app.get("/api/auth/config")
     async def auth_config(request: Request) -> dict[str, Any]:
-        return {"allow_register": bool(request.app.state.settings.allow_register)}
+        settings_ = request.app.state.settings
+        return {
+            "allow_register": bool(settings_.allow_register),
+            "wechat_configured": settings_.wechat_bind_configured,
+        }
 
     @app.post("/api/auth/register")
     async def register(body: RegisterBody, request: Request) -> dict[str, Any]:
@@ -762,15 +767,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ) from exc
         return binding_to_status(settings_, row)
 
+    @app.put("/api/auth/wechat/push")
     @app.patch("/api/auth/wechat/bind")
     async def wechat_bind_toggle(
         body: WeChatPushToggleBody,
         request: Request,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        row = _store(request).update_wechat_push_enabled(
-            int(user["id"]), body.push_enabled
-        )
+        store = _store(request)
+        uid = int(user["id"])
+        if body.push_enabled and request.method == "PUT":
+            if not body.code:
+                raise HTTPException(status_code=422, detail="请提供微信登录凭证")
+            try:
+                identity = await request.app.state.wechat.jscode2session(body.code)
+            except WeChatError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+            binding = store.get_wechat_binding_by_user(uid)
+            if not binding:
+                raise HTTPException(status_code=404, detail="尚未绑定微信账号")
+            if binding["openid"] != identity["openid"]:
+                raise HTTPException(status_code=409, detail="当前微信与已绑定的微信不一致")
+        row = store.update_wechat_push_enabled(uid, body.push_enabled)
         if row is None:
             raise HTTPException(status_code=404, detail="尚未绑定微信账号")
         return binding_to_status(request.app.state.settings, row)
@@ -861,9 +879,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/devices")
     async def list_devices(
         request: Request,
+        compact: bool = False,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
-        return {"devices": _manager(request).snapshots(user)}
+        manager = _manager(request)
+        if not compact:
+            return {"devices": manager.snapshots(user)}
+        devices = []
+        for session in manager.sessions.values():
+            role = manager.role_for_session(session, user)
+            if role is not None:
+                devices.append({
+                    "device_id": session.device_id,
+                    "bed_name": session.bed_name,
+                    "my_role": role,
+                    "online": bool(session.online),
+                })
+        return {"devices": devices}
 
     @app.post("/api/devices", status_code=201)
     async def add_device(
@@ -1418,6 +1450,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"logs": [notify_log_to_item(row) for row in rows]}
 
     # -- vitals / events ----------------------------------------------- #
+    @app.get("/api/devices/{device_id}/history")
+    async def get_history(
+        device_id: str,
+        request: Request,
+        hours: int = Query(default=1, ge=1, le=24),
+        include_events: bool = True,
+        ctx: dict[str, Any] = Depends(require_device_role("viewer")),
+    ) -> dict[str, Any]:
+        manager = _manager(request)
+        _session_or_404(manager, device_id)
+        store = _store(request)
+        now = manager.now_ms()
+        step = hours * 30_000
+        start = now + 1 - 120 * step
+        buckets = await asyncio.to_thread(
+            store.heart_rate_buckets, device_id, start, now + 1, step
+        )
+        points: list[float | None] = [None] * 120
+        count = total = 0
+        for row in buckets:
+            n, value = int(row["n"]), int(row["total"])
+            points[int(row["bucket_no"])] = round(value / n, 1)
+            count += n
+            total += value
+        result = {
+            "from_ms": start,
+            "to_ms": now,
+            "step_ms": step,
+            "points": points,
+            "mean": round(total / count, 1) if count else None,
+            "min": min((row["low_hr"] for row in buckets), default=None),
+            "max": max((row["high_hr"] for row in buckets), default=None),
+        }
+        if include_events:
+            events = await asyncio.to_thread(
+                store.list_events, device_id, from_ms=start, to_ms=now, limit=51
+            )
+            result["events"] = [event_to_item(row, now) for row in events[:50]]
+            result["more_events"] = len(events) > 50
+        return result
+
     @app.get("/api/devices/{device_id}/vitals")
     async def get_vitals(
         device_id: str,
@@ -1512,11 +1585,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         row = await asyncio.to_thread(store.get_event, int(event_id))
         if row is None:
             raise HTTPException(status_code=404, detail="事件不存在")
-        ensure_device_role(store, user, str(row.get("device_id")), "viewer")
+        device, role = ensure_device_role(store, user, str(row.get("device_id")), "viewer")
         manager = _manager(request)
         await manager.ensure_event_wave_by_id(str(row["device_id"]), int(event_id))
         refreshed = await asyncio.to_thread(store.get_event, int(event_id))
-        return _replay_payload(store, manager, refreshed or row)
+        item = refreshed or row
+        return {
+            **_replay_payload(store, manager, item),
+            "event": event_to_item(item, manager.now_ms()),
+            "my_role": role,
+            "bed_name": device.get("bed_name"),
+        }
 
     @app.post("/api/events/{event_id}/ack")
     async def ack_event(

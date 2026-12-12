@@ -79,13 +79,28 @@ async def test_role_hierarchy_and_member_management(empty_client, empty_app):
         assert devices[0]["device_id"] == device_id
         assert devices[0]["my_role"] == expected
         assert devices[0]["owner_username"] == "alice"
+        compact = await client.get("/api/devices?compact=true", headers=auth["headers"])
+        assert compact.json()["devices"] == [{
+            "device_id": device_id, "bed_name": "客厅监护",
+            "my_role": expected, "online": False,
+        }]
         detail = await client.get(
             f"/api/devices/{device_id}", headers=auth["headers"]
         )
         assert detail.status_code == 200
         assert detail.json()["my_role"] == expected
+        history = await client.get(
+            f"/api/devices/{device_id}/history", headers=auth["headers"]
+        )
+        assert history.status_code == 200
+        assert history.json()["mean"] is None
 
     # Non-member cannot see the device at all.
+    compact = await client.get("/api/devices?compact=true", headers=dave["headers"])
+    assert compact.json() == {"devices": []}
+    assert (
+        await client.get(f"/api/devices/{device_id}/history", headers=dave["headers"])
+    ).status_code == 403
     assert (
         await client.get(f"/api/devices/{device_id}", headers=dave["headers"])
     ).status_code == 403

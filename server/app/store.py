@@ -842,6 +842,22 @@ class Store:
         self._executemany(sql, values)
         return len(values)
 
+    def heart_rate_buckets(
+        self, device_id: str, start_ms: int, end_ms: int, step_ms: int
+    ) -> list[dict[str, Any]]:
+        """Group positive readings in [start_ms, end_ms) without loading raw rows."""
+        division = "DIV" if self.dialect == "mysql" else "/"
+        return self._query(
+            f"""
+            SELECT (t_ms - ?) {division} ? AS bucket_no, COUNT(*) AS n,
+                   SUM(hr) AS total, MIN(hr) AS low_hr, MAX(hr) AS high_hr
+            FROM vitals_ts
+            WHERE device_id = ? AND t_ms >= ? AND t_ms < ? AND hr > 0
+            GROUP BY bucket_no ORDER BY bucket_no
+            """,
+            (start_ms, step_ms, device_id, start_ms, end_ms),
+        )
+
     def query_vitals(
         self,
         device_id: str,

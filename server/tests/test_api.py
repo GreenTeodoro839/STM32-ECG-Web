@@ -183,6 +183,32 @@ async def test_command_offline_and_audit(client, auth_headers):
         assert key in items[0]
 
 
+async def test_history_aggregates_before_transfer(client, auth_headers, store, manager, monkeypatch):
+    now = 1_800_000_000_000
+    monkeypatch.setattr(manager, "now_ms", lambda: now)
+    start = now + 1 - 3_600_000
+    store.insert_vitals([
+        {"device_id": "ecg-01", "t_ms": t, "hr": hr}
+        for t, hr in [(start - 1, 12), (start, 60), (start + 29_999, 70),
+                      (start + 30_000, 80), (now - 60_000, 0), (now + 1, 200)]
+    ] + [
+        {"device_id": "ecg-01", "t_ms": now, "hr": 94, "source": "backfill"},
+        {"device_id": "ecg-02", "t_ms": now, "hr": 123},
+    ])
+    path = "/api/devices/ecg-01/history"
+    assert (await client.get(path)).status_code == 401
+    assert (await client.get(path + "?hours=25", headers=auth_headers)).status_code == 422
+    result = (await client.get(path, headers=auth_headers)).json()
+    assert result["points"] == [65, 80] + [None] * 117 + [94]
+    assert (result["mean"], result["min"], result["max"]) == (76, 60, 94)
+    assert result["events"] == [] and not result["more_events"]
+    assert result["step_ms"] == 30_000 and result["from_ms"] == start
+    trend = await client.get(path + "?include_events=false", headers=auth_headers)
+    assert trend.json() == {k: v for k, v in result.items() if k not in ("events", "more_events")}
+    day = (await client.get(path + "?hours=24", headers=auth_headers)).json()
+    assert day["points"][0] is None and day["min"] == 12
+
+
 async def test_vitals_events_replay_and_ack(client, auth_headers, store):
     base = 1_700_000_000_000
     rows = [
@@ -277,6 +303,10 @@ async def test_vitals_events_replay_and_ack(client, auth_headers, store):
     assert body["acc_fs"] == 25
     assert body["acc_mag_g"] == [1.0, 3.42, 1.0]
     assert body["label"] == "跌倒告警"
+    assert body["event"]["id"] == event["id"]
+    assert body["my_role"] == "owner"
+    history = await client.get("/api/devices/ecg-01/history", headers=auth_headers)
+    assert history.json()["events"][0]["id"] == event["id"]
     assert body["meta"]["impact_g"] == 3.42
 
     ack = await client.post(

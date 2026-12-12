@@ -6,6 +6,21 @@ from app import protocol
 from tools import mock_device as mock
 
 
+async def test_send_frame_uses_reserved_zero_flags(monkeypatch):
+    device = mock.MockDevice()
+    parser = protocol.FrameParser()
+    frames = []
+
+    async def capture(data):
+        frames.extend(parser.feed(data))
+
+    monkeypatch.setattr(device, "_send_bytes", capture)
+    await device._send_frame(mock.HELLO, b"{}")
+    assert len(frames) == 1
+    assert frames[0].flags == 0
+    assert frames[0].seq == 0
+
+
 def test_synthesizer_normal_blocks_are_valid_ecg():
     synth = mock.EcgSynthesizer(fs=250, n=50, seed=1)
     for _ in range(20):
