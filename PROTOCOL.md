@@ -312,6 +312,8 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
    - `fall_sens`: `"low" | "medium" | "high"`
 2. `sos_ack`：`{"ack_by": "值班护士", "note": "医护已响应"}` → 设备停止 SOS 蜂鸣长鸣，LED 切换安抚态，LCD 显示确认提示。
 3. `beep`：`{"pattern": "page" | "alert" | "short", "duration_ms": 1000, "tts": "请按时服药"}` → 触发板载蜂鸣器（及可选 L610 `AT+GTTS` 语音）。
+   - `duration_ms` 为 20–3000 的整数。传 0 或省略时按类型使用默认时长，短提示（`short`）100 毫秒、提醒（`alert`）300 毫秒、呼叫（`page`）600 毫秒。网页和小程序均预填 1000 毫秒。
+   - `tts` 留空时仅蜂鸣。服务端将中文转成 GBK，最多保留 96 字节。设备应答表示已接收指令，`beep queued, tts skipped` 表示已跳过语音。
 4. `mute`：`{"duration_s": 60}` → 远程静音设备本地报警。
    - `duration_s > 0`：静音指定秒数后由设备自动恢复。
    - `duration_s = 0`：持续静音，直到收到 `unmute` 或用户在设备本地恢复。

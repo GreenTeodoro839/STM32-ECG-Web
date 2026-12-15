@@ -179,6 +179,36 @@ function monitor(initial = device()) {
   };
 }
 
+test('remote beep enforces the device duration range before sending', async () => {
+  const h = monitor();
+  h.client.getCommands = async () => [];
+  await h.run("openDeviceManager('ecg-01', 'commands')");
+  const form = h.id('device-manager-body').innerHTML;
+  assert.match(form, /id="command-beep-duration" min="0" max="3000" step="1" value="1000"/);
+  assert.match(form, /20–3000 毫秒，或填 0 使用默认时长/);
+  // Register the controls from the asynchronously loaded tab in the test DOM.
+  h.id('modal-root').innerHTML = form;
+  const field = h.id('command-beep-duration');
+  const send = value => {
+    field.value = value;
+    return h.run("sendCommand({dataset:{id:'ecg-01',op:'beep'}})");
+  };
+  for (const value of ['-1', '1', '19', '20.5', '3001', '60000']) {
+    await send(value);
+    assert.equal(h.document.activeElement, field);
+    assert.match(h.id('toast-root').appended.at(-1).innerHTML, /20–3000/);
+  }
+  assert.equal(h.client.commands.length, 0);
+  for (const value of ['0', '20', '']) await send(value);
+  h.id('command-beep-pattern').value = 'page';
+  h.id('command-beep-tts').value = '  请按时服药  ';
+  await send('3000');
+  assert.deepEqual(copy(h.client.commands.map(c => c.params)), [
+    { pattern: 'short', duration_ms: 0 }, { pattern: 'short', duration_ms: 20 },
+    { pattern: 'short', duration_ms: 1000 }, { pattern: 'page', duration_ms: 3000, tts: '请按时服药' },
+  ]);
+});
+
 test('online/offline telemetry updates the picker and monitor in place', () => {
   const h = monitor();
   const picker = h.picker, option = picker.options[0], chart = h.state.chart;

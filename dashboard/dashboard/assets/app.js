@@ -842,6 +842,7 @@ function openAddDevice() {
 function configFields(config) {
   return `<div class="form-grid"><div class="field"><label for="thr-low">心率下限 <span class="muted">bpm</span></label><input type="number" name="thr_low" id="thr-low" min="20" max="220" value="${val(config.thr_low)}" required></div><div class="field"><label for="thr-high">心率上限 <span class="muted">bpm</span></label><input type="number" name="thr_high" id="thr-high" min="30" max="250" value="${val(config.thr_high)}" required></div><div class="field"><label for="cfg-fs">采样率 <span class="muted">Hz</span></label><input type="number" name="fs" id="cfg-fs" min="100" max="1000" value="${val(config.fs)}" required></div><div class="field"><label for="fall-sens">跌倒检测灵敏度</label><select name="fall_sens" id="fall-sens">${[['low','低'],['medium','中'],['high','高']].map(([k,v])=>`<option value="${k}" ${k===config.fall_sens?'selected':''}>${v}</option>`).join('')}</select></div></div><label class="switch"><input type="checkbox" name="notch_50hz" ${config.notch_50hz?'checked':''}><span class="switch-track"></span>50 Hz 工频陷波</label><details><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">环境阈值</summary><div class="form-grid mt-20"><div class="field"><label for="temp-low">温度下限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_low" id="temp-low" value="${val(config.temp_low,1)}" required></div><div class="field"><label for="temp-high">温度上限 °C</label><input type="number" step=".1" min="-20" max="60" name="temp_high" id="temp-high" value="${val(config.temp_high,1)}" required></div><div class="field"><label for="humi-high">湿度上限 %</label><input type="number" step=".1" min="0" max="100" name="humi_high" id="humi-high" value="${val(config.humi_high,1)}" required></div></div></details>`;
 }
+const beepDurationHint='请输入 20–3000 毫秒，或填 0 使用默认时长。';
 async function openDeviceManager(id, tab='basic', shareToken='') {
   const device=state.devices.find(d=>d.device_id===id);if(!device)return;state.managedId=id;state.managedTab=tab;
   const editable=manage(device),isOwner=owner(device);
@@ -908,7 +909,32 @@ async function openDeviceManager(id, tab='basic', shareToken='') {
       const commands=await state.client.getCommands(id,{limit:20});if(!target.isConnected)return;state.managedCommands=commands;
       const canSend=editable&&device.online;
       const fieldState=editable?'':'disabled';
-      target.innerHTML=`<p class="modal-description">向设备发送提示、静音或 DAC 控制。静音与取消静音只下发，实际状态以设备上报为准。</p>${!device.online?'<div class="form-info mb-20">设备当前离线。重新连接后才能发送远程指令。</div>':''}<div class="form-section-title">设备当前状态</div><div id="managed-mute-state" class="inline mt-20 mb-20">${muteStateHtml(device)}</div><div class="form-section-title">远程提示音</div><div class="form-grid mt-20"><div class="field"><label for="command-beep-pattern">提示音类型</label><select id="command-beep-pattern" ${fieldState}>${[['short','短提示'],['alert','提醒'],['page','呼叫']].map(([key,label])=>`<option value="${key}">${label}</option>`).join('')}</select></div><div class="field"><label for="command-beep-duration">持续时间 <span class="muted">ms</span></label><input type="number" id="command-beep-duration" min="0" max="60000" step="100" value="1000" ${fieldState}></div><div class="field full"><label for="command-beep-tts">TTS 语音 <span class="muted">（选填）</span></label><input id="command-beep-tts" maxlength="200" placeholder="例如：请按时服药" ${fieldState}><small>设备支持 TTS 时随提示音播报；留空则不播报。</small></div></div><div class="inline mt-20"><button class="btn primary" data-action="send-command" data-op="beep" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}发送提示音</button></div><hr class="divider"><div class="form-section-title">静音控制</div><div class="form-grid mt-20"><div class="field"><label for="command-mute-duration">静音时长 <span class="muted">秒</span></label><input type="number" id="command-mute-duration" min="0" max="86400" step="1" value="60" ${fieldState}><small>0 表示持续静音，直到下发“取消静音”或设备本地恢复。</small></div></div><div class="inline mt-20"><button class="btn" data-action="send-command" data-op="mute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('bell',16)}下发静音</button><button class="btn" data-action="send-command" data-op="unmute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}取消静音</button>${device.sos_active?`<button class="btn" data-action="send-command" data-op="sos_ack" data-id="${esc(id)}" ${canSend?'':'disabled'}>响应 SOS</button>`:''}</div><details class="mt-20"><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">DAC 输出</summary><div class="inline mt-20"><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="true" data-id="${esc(id)}" ${canSend?'':'disabled'}>开启输出</button><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="false" data-id="${esc(id)}" ${canSend?'':'disabled'}>关闭输出</button></div></details><hr class="divider"><div class="inline mb-20"><h3 style="font-size:.9375rem;font-weight:550">最近指令</h3><span class="spacer"></span><button class="text-btn" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="commands">刷新</button></div><div id="commands-list">${commandsHtml(commands)}</div>`;
+      target.innerHTML=`<p class="modal-description">向设备发送提示、静音或 DAC 控制。静音与取消静音只下发，实际状态以设备上报为准。</p>${!device.online?'<div class="form-info mb-20">设备当前离线。重新连接后才能发送远程指令。</div>':''}<div class="form-section-title">设备当前状态</div><div id="managed-mute-state" class="inline mt-20 mb-20">${muteStateHtml(device)}</div>
+        <div class="form-section-title">远程提示音</div>
+        <div class="form-grid mt-20" style="align-items:start">
+          <div class="field">
+            <label for="command-beep-pattern">提示音类型</label>
+            <select id="command-beep-pattern" ${fieldState}>
+              <option value="short">短提示</option>
+              <option value="alert">提醒</option>
+              <option value="page">呼叫</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="command-beep-duration">持续时间 <span class="muted">毫秒</span></label>
+            <input type="number" id="command-beep-duration" min="0" max="3000" step="1" value="1000" placeholder="1000" ${fieldState}>
+            <small>${beepDurationHint}</small>
+          </div>
+          <div class="field full">
+            <label for="command-beep-tts">语音播报 <span class="muted">（选填）</span></label>
+            <input id="command-beep-tts" maxlength="200" placeholder="例如：请按时服药" ${fieldState}>
+            <small>留空只响提示音。建议不超过 48 个汉字。</small>
+          </div>
+        </div>
+        <div class="inline mt-20">
+          <button class="btn primary" data-action="send-command" data-op="beep" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}发送提示音</button>
+        </div>
+        <hr class="divider"><div class="form-section-title">静音控制</div><div class="form-grid mt-20"><div class="field"><label for="command-mute-duration">静音时长 <span class="muted">秒</span></label><input type="number" id="command-mute-duration" min="0" max="86400" step="1" value="60" ${fieldState}><small>0 表示持续静音，直到下发“取消静音”或设备本地恢复。</small></div></div><div class="inline mt-20"><button class="btn" data-action="send-command" data-op="mute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('bell',16)}下发静音</button><button class="btn" data-action="send-command" data-op="unmute" data-id="${esc(id)}" ${canSend?'':'disabled'}>${icon('volume',16)}取消静音</button>${device.sos_active?`<button class="btn" data-action="send-command" data-op="sos_ack" data-id="${esc(id)}" ${canSend?'':'disabled'}>响应 SOS</button>`:''}</div><details class="mt-20"><summary style="cursor:pointer;font-size:.875rem;color:var(--body)">DAC 输出</summary><div class="inline mt-20"><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="true" data-id="${esc(id)}" ${canSend?'':'disabled'}>开启输出</button><button class="btn small" data-action="send-command" data-op="set_dac" data-enabled="false" data-id="${esc(id)}" ${canSend?'':'disabled'}>关闭输出</button></div></details><hr class="divider"><div class="inline mb-20"><h3 style="font-size:.9375rem;font-weight:550">最近指令</h3><span class="spacer"></span><button class="text-btn" data-action="device-manager-tab" data-id="${esc(id)}" data-tab="commands">刷新</button></div><div id="commands-list">${commandsHtml(commands)}</div>`;
     }
   }catch(e){if(target.isConnected)target.innerHTML=empty('读取失败',errorText(e),'','alert',true);}
 }
@@ -926,11 +952,16 @@ async function sendCommand(button) {
   let params={};
   if(op==='beep'){
     const pattern=$('#command-beep-pattern')?.value||'short';
-    const duration=Number($('#command-beep-duration')?.value||1000);
+    const field=$('#command-beep-duration');
+    const duration=Number(field.value||1000);
     const tts=($('#command-beep-tts')?.value||'').trim();
-    if(!Number.isFinite(duration)||duration<0||duration>60000){toast('提示音持续时间需为 0–60000 毫秒。',true);return;}
-    if(tts.length>200){toast('TTS 语音最多 200 个字符。',true);return;}
-    params={pattern,duration_ms:Math.round(duration)};
+    if(field.validity?.badInput||!Number.isInteger(duration)||(duration!==0&&duration<20)||duration>3000){
+      toast(beepDurationHint,true);
+      field.focus();
+      return;
+    }
+    if(tts.length>200){toast('语音播报最多 200 个字符。',true);return;}
+    params={pattern,duration_ms:duration};
     if(tts)params.tts=tts;
   }else if(op==='mute'){
     const raw=$('#command-mute-duration')?.value;
