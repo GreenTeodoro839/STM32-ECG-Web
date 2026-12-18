@@ -32,7 +32,7 @@ test('the event catalog matches API_CONTRACT 4.1 exactly, grouped for the two ca
   assert.deepEqual(NOTIFY_EVENT_KINDS.filter(item => item.group === 'daily').map(item => item.key), ['lead_off', 'offline', 'symptom', 'env_temp', 'env_humi', 'env_pressure']);
   const labels = Object.fromEntries(NOTIFY_EVENT_KINDS.map(item => [item.key, item.label]));
   assert.deepEqual(labels, {
-    sos: 'SOS 紧急呼叫', fall: '跌倒告警', tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐',
+    sos: 'SOS 紧急呼叫', fall: '跌倒告警', tachy: '心动过速', brady: '心动过缓', arrhythmia: '心律不齐 / 室早',
     lead_off: '导联脱落', offline: '设备离线', symptom: '患者症状打标', env_temp: '环境温度异常',
     env_humi: '环境湿度异常', env_pressure: '气压骤变预警',
   });

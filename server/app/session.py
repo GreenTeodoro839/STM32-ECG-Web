@@ -33,9 +33,9 @@ from .models import (
     cmd_to_item,
     default_config,
     default_severity,
+    event_label,
     event_to_item,
     highest_severity,
-    kind_label,
     normalize_config,
     posture_label,
     rhythm_label,
@@ -2394,7 +2394,7 @@ class SessionManager:
         acc_mag = meta.pop("acc_mag_g", None)
         acc_fs = meta.pop("acc_fs", None)
         severity = str(payload.get("severity") or default_severity(kind))[:16]
-        title = str(payload.get("title") or kind_label(kind))[:255]
+        title = str(payload.get("title") or event_label(kind, meta))[:255]
         try:
             hr_trigger = int(payload.get("hr")) if payload.get("hr") is not None else None
         except (TypeError, ValueError):

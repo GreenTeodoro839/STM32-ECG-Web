@@ -14,7 +14,7 @@ export const NOTIFY_EVENT_KINDS = [
   { key: 'fall', label: '跌倒告警', description: '端侧检测到疑似跌倒', group: 'urgent', noCooldown: true },
   { key: 'tachy', label: '心动过速', description: '心率超过设备设定上限', group: 'urgent' },
   { key: 'brady', label: '心动过缓', description: '心率低于设备设定下限', group: 'urgent' },
-  { key: 'arrhythmia', label: '心律不齐', description: '疑似早搏或节律异常', group: 'urgent' },
+  { key: 'arrhythmia', label: '心律不齐 / 室早', description: 'R-R 初筛心律不齐或端侧 AI 检出室性早搏', group: 'urgent' },
   { key: 'lead_off', label: '导联脱落', description: '电极脱落或心电信号中断', group: 'daily' },
   { key: 'offline', label: '设备离线', description: '设备断连超过 60 秒', group: 'daily', offline: true },
   { key: 'symptom', label: '患者症状打标', description: '患者短按按键记录不适', group: 'daily' },
@@ -568,7 +568,7 @@ export function createNotificationUI({
       <div class="field"><label for="notify-channel-name">名称</label><input id="notify-channel-name" name="name" maxlength="128" autocomplete="off" value="${esc(channel.name)}" placeholder="例如：家人企业微信"></div>
       <div class="field"><label for="notify-channel-target" data-notify-credential-label>凭据</label><input id="notify-channel-target" name="target" maxlength="1024" autocomplete="off" spellcheck="false" value="${esc(channel.target)}" placeholder=""><small data-notify-credential-help></small></div>
       <div class="field" data-notify-secret-row hidden><label for="notify-channel-secret" data-notify-secret-label>加签密钥（选填）</label><input id="notify-channel-secret" name="secret" type="password" maxlength="255" autocomplete="off" value="${esc(channel.secret || '')}" placeholder=""><small data-notify-secret-help></small></div>
-      <div class="field"><label for="notify-channel-scope">接收级别</label><select id="notify-channel-scope" name="scope"><option value="all"${selected('all', channel.scope)}>全部已开提醒</option><option value="urgent"${selected('urgent', channel.scope)}>仅紧急告警</option></select><small>「仅紧急」只接收 SOS、跌倒、心动过速、心动过缓与心律不齐。</small></div>
+      <div class="field"><label for="notify-channel-scope">接收级别</label><select id="notify-channel-scope" name="scope"><option value="all"${selected('all', channel.scope)}>全部已开提醒</option><option value="urgent"${selected('urgent', channel.scope)}>仅紧急告警</option></select><small>「仅紧急」只接收 SOS、跌倒、心动过速、心动过缓与心律不齐 / 室早。</small></div>
       <label class="switch"><input type="checkbox" name="enabled"${checked(channel.enabled !== false)}><span class="switch-track"></span>启用这个推送方式</label>
       <div class="form-error" data-notify-error role="alert"></div>
       <div class="form-actions"><button type="button" class="btn" data-action="close-modal">取消</button><button type="submit" class="btn primary">保存推送方式</button></div>

@@ -522,6 +522,60 @@ test('a stale events reply cannot roll a WebSocket off event back to on', async 
   assert.equal(h.state.events[0].t_end_ms, 139000);
 });
 
+test('AI-detected PVC episodes are shown apart from R-R arrhythmia', async () => {
+  const aiMeta = {
+    source: 'ai', ai_model: 'ecg_beat_1dcnn_int8', ai_class: 'V', confidence: 0.87,
+    infer_ms: 12.3, rr_prev_ms: 520, rr_next_ms: 980, ectopic_beats: 3, window_beats: 30,
+  };
+  const initial = device({
+    vitals: { hr: 88, sqi: 95, rhythm_code: 4, rhythm_label: '心律不齐 / 疑似早搏' },
+  });
+  const h = monitor(initial);
+  h.client.getReplay = async () => ({ samples: [], fs: 250, meta: aiMeta });
+  const aiEvent = liveEvent({
+    id: 51, kind: 'arrhythmia', severity: 'warn', label: '室性早搏（AI）',
+    title: '端侧 AI：频发室性早搏（PVC）', hr_trigger: 88, source: 'edge', meta: aiMeta,
+  });
+
+  h.message({ type: 'event', action: 'on', event: aiEvent });
+  h.advance();
+  assert.equal(h.metric('rhythm').textContent, '频发室性早搏（AI）');
+
+  await h.openEvent(51);
+  const html = h.id('modal-root').innerHTML;
+  assert.match(html, /端侧 AI：频发室性早搏（PVC）/);
+  assert.match(html, /端侧 AI 判定/);
+  assert.match(html, /端侧 AI 单拍分类/);
+  assert.match(html, /室性早搏（V）/);
+  assert.match(html, /87 %/);
+  assert.match(html, /3 \/ 30 拍/);
+  assert.match(html, /12\.3 ms/);
+  assert.match(html, /ecg_beat_1dcnn_int8/);
+
+  h.run("state.route='events'; state.eventsTab='records'");
+  h.renderPage();
+  assert.match(h.id('page-content').innerHTML, /端侧 AI：频发室性早搏（PVC）/);
+  assert.match(h.id('page-content').innerHTML, /端侧 AI 判定/);
+
+  h.message({ type: 'event', action: 'off', event: { ...aiEvent, state: 'off', t_end_ms: 150000 } });
+  h.run("state.route='monitor'");
+  h.renderPage();
+  assert.equal(h.metric('rhythm').textContent, '心律不齐 / 疑似早搏');
+
+  // R-R screening events keep the generic 心律不齐 label and show their own meta.
+  const rrEvent = liveEvent({
+    id: 52, kind: 'arrhythmia', severity: 'warn', label: '心律不齐',
+    title: '端侧初筛心律不齐', meta: { rr_prev_ms: 800, rr_curr_ms: 560, delta_pct: 30.0 },
+  });
+  h.state.events = [rrEvent];
+  await h.openEvent(52);
+  const rrHtml = h.id('modal-root').innerHTML;
+  assert.match(rrHtml, /端侧初筛心律不齐/);
+  assert.match(rrHtml, /R-R 间期突变/);
+  assert.match(rrHtml, /800 → 560 ms/);
+  assert.match(rrHtml, /30\.0 %/);
+});
+
 test('the recent-events queries leave the time window to the server clock', async () => {
   const h = monitor();
   const calls = [];

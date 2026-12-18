@@ -56,8 +56,8 @@ from .models import (
     NOTIFY_EVENT_KINDS,
     cmd_to_item,
     default_config,
+    event_label,
     event_to_item,
-    kind_label,
     link_to_item,
     member_to_item,
     notify_channel_to_item,
@@ -483,6 +483,8 @@ def _replay_payload(
     meta = _json_loads(row.get("meta_json"), {})
     if not isinstance(meta, dict):
         meta = {}
+    kind = row.get("kind")
+    label = event_label(kind, meta)
     session = manager.get(str(row.get("device_id")))
     fs = row.get("fs") or (session.fs if session is not None else 250)
     acc_fs = row.get("acc_fs")
@@ -491,8 +493,9 @@ def _replay_payload(
     return {
         "id": event_id,
         "device_id": row.get("device_id"),
-        "kind": row.get("kind"),
-        "label": kind_label(row.get("kind")),
+        "kind": kind,
+        "label": label,
+        "title": row.get("title") or label,
         "t_start_ms": row.get("t_start_ms"),
         "fs": int(fs or 250),
         "samples": samples,

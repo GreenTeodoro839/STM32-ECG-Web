@@ -241,6 +241,8 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 
 `URGENT_EVENT_KINDS = ("sos","fall","tachy","brady","arrhythmia")`；`NO_COOLDOWN_KINDS = {"sos","fall"}`。
 
+> **端侧 AI 室性早搏（PVC）**：设备端 AI 单拍分类检出频发室性早搏时仍上报 `kind="arrhythmia"`，`title="端侧 AI：频发室性早搏（PVC）"`，`meta.source="ai"`，并带 `ai_model` / `ai_class` / `confidence` / `infer_ms` / `rr_prev_ms` / `rr_next_ms` / `ectopic_beats` / `window_beats`（R-R 初筛事件 `title="端侧初筛心律不齐"`、`meta` 无 `source`）。服务端据此把该事件的 `EventItem.label` 派生为 `室性早搏（AI）`，微信 `phrase` 派生为 `室性早搏`，推送标题/正文也按室性早搏描述；订阅分类与 `kind` 仍为 `arrhythmia`（Web 通知设置显示为「心律不齐 / 室早」）。`GET /api/events/{id}/replay` 的 `label` 按同样规则派生，并附带 `title`。
+
 ### 4.2 订阅数据结构（`NotifySubscription`）
 ```json
 {

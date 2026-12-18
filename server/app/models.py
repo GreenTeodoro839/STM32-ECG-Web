@@ -77,6 +77,34 @@ def light_label(value: Any) -> str:
 def kind_phrase_label(kind: Any) -> str:
     return KIND_PHRASE_LABELS.get(str(kind or ""), "异常提醒")
 
+
+#: On-device AI screens every beat and reports frequent PVC episodes as
+#: ``kind="arrhythmia"`` with ``meta.source="ai"``.  The generic kind label
+#: ("心律不齐") would hide that distinction, so clients get a dedicated label.
+AI_PVC_LABEL = "室性早搏（AI）"
+AI_PVC_PHRASE = "室性早搏"
+
+
+def is_ai_pvc(kind: Any, meta: Any = None) -> bool:
+    """True when the event is an on-device AI PVC episode."""
+    return (
+        str(kind or "") == "arrhythmia"
+        and isinstance(meta, dict)
+        and str(meta.get("source") or "") == "ai"
+    )
+
+
+def event_label(kind: str | None, meta: Any = None) -> str:
+    if is_ai_pvc(kind, meta):
+        return AI_PVC_LABEL
+    return kind_label(kind)
+
+
+def event_phrase_label(kind: Any, meta: Any = None) -> str:
+    if is_ai_pvc(kind, meta):
+        return AI_PVC_PHRASE
+    return kind_phrase_label(kind)
+
 RHYTHM_LABELS: dict[int, str] = {
     0: "未知",
     1: "窦性心律正常",
@@ -258,6 +286,9 @@ def event_to_item(row: dict[str, Any], now_ms: int) -> dict[str, Any]:
     )
     kind = row.get("kind") or "unknown"
     meta = _json_loads(row.get("meta_json"), {})
+    if not isinstance(meta, dict):
+        meta = {}
+    label = event_label(kind, meta)
     has_wave = bool(row.get("has_wave"))
     if not has_wave and isinstance(row.get("wave"), (bytes, bytearray, memoryview)):
         has_wave = len(row["wave"]) > 0
@@ -267,8 +298,8 @@ def event_to_item(row: dict[str, Any], now_ms: int) -> dict[str, Any]:
         "device_id": row.get("device_id"),
         "kind": kind,
         "severity": row.get("severity") or default_severity(kind),
-        "label": kind_label(kind),
-        "title": row.get("title") or kind_label(kind),
+        "label": label,
+        "title": row.get("title") or label,
         "state": row.get("state") or "on",
         "source": row.get("source") or "edge",
         "t_start_ms": t_start,

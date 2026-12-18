@@ -39,10 +39,11 @@ import httpx
 
 from .config import Settings
 from .models import (
+    AI_PVC_LABEL,
     URGENT_EVENT_KINDS,
     env_label,
+    event_phrase_label,
     kind_label,
-    kind_phrase_label,
     light_label,
     posture_label,
     severity_label,
@@ -183,11 +184,14 @@ def _snapshot_fields(
     env: dict[str, Any] | None,
     meta: dict[str, Any] | None,
     hr_trigger: Any,
+    *,
+    kind: str = "",
 ) -> dict[str, Any]:
     vitals = vitals or {}
     imu = imu or {}
     env = env or {}
     meta = meta or {}
+    ai_pvc = kind == "arrhythmia" and str(meta.get("source") or "") == "ai"
     hr = _number(hr_trigger, positive=True)
     if hr is None:
         hr = _number(vitals.get("hr"), positive=True)
@@ -213,8 +217,39 @@ def _snapshot_fields(
         "thr_high": _number(meta.get("thr_high")),
         "thr_low": _number(meta.get("thr_low")),
         "delta_1h_hpa": _number(meta.get("delta_1h_hpa")),
+        "ai_pvc": ai_pvc,
+        "ai_class": str(meta.get("ai_class") or "").strip(),
+        "ai_confidence": _number(meta.get("confidence")),
+        "ai_ectopic": _number(meta.get("ectopic_beats")),
+        "ai_window": _number(meta.get("window_beats")),
+        "ai_infer_ms": _number(meta.get("infer_ms")),
+        "ai_model": str(meta.get("ai_model") or "").strip(),
+        "rr_prev_ms": _number(meta.get("rr_prev_ms")),
+        "rr_curr_ms": _number(meta.get("rr_curr_ms")),
+        "rr_next_ms": _number(meta.get("rr_next_ms")),
+        "rr_delta_pct": _number(meta.get("delta_pct")),
         "note": str(meta.get("note") or "").strip(),
     }
+
+
+def _ai_pvc_detail(fields: dict[str, Any]) -> str:
+    text = "端侧 AI 判定频发室性早搏"
+    extras: list[str] = []
+    ectopic, window = fields.get("ai_ectopic"), fields.get("ai_window")
+    if ectopic is not None and window is not None:
+        extras.append(f"近 {window:g} 拍中 {ectopic:g} 拍")
+    confidence = fields.get("ai_confidence")
+    if confidence is not None:
+        extras.append(f"置信度 {round(float(confidence) * 100)}%")
+    if extras:
+        text += "（" + "，".join(extras) + "）"
+    return text
+
+
+def _event_kind_label(kind: str, fields: dict[str, Any]) -> str:
+    if kind == "arrhythmia" and fields.get("ai_pvc"):
+        return AI_PVC_LABEL
+    return kind_label(kind)
 
 
 def _trigger_title(bed: str, kind: str, fields: dict[str, Any]) -> str:
@@ -223,6 +258,9 @@ def _trigger_title(bed: str, kind: str, fields: dict[str, Any]) -> str:
     if kind == "fall":
         return f"【{bed}】跌倒告警"
     if kind in ("tachy", "brady", "arrhythmia"):
+        if kind == "arrhythmia" and fields.get("ai_pvc"):
+            detail = f"AI 判定，{fields['hr_text']} bpm" if fields["hr_text"] else "AI 判定"
+            return f"【{bed}】频发室性早搏（{detail}）"
         suffix = f"（{fields['hr_text']} bpm）" if fields["hr_text"] else ""
         return f"【{bed}】{kind_label(kind)}{suffix}"
     if kind == "lead_off":
@@ -276,6 +314,15 @@ def _trigger_message(
         sep = " · " if len(parts) == 1 else "。"
         return " · ".join(parts) + f"{sep}请立即确认患者安全"
     if kind in ("tachy", "brady", "arrhythmia"):
+        if kind == "arrhythmia" and fields.get("ai_pvc"):
+            if fields["hr_text"]:
+                parts.append(f"触发心率 {fields['hr_text']} bpm")
+            parts.append(_ai_pvc_detail(fields))
+            if fields["posture"]:
+                parts.append(f"姿态：{fields['posture']}")
+            if fields["sqi"] is not None:
+                parts.append(f"信号质量 {fields['sqi']}%")
+            return " · ".join(parts)
         if fields["hr_text"]:
             segment = f"触发心率 {fields['hr_text']} bpm"
             if kind == "tachy" and fields["thr_high"] is not None:
@@ -332,6 +379,10 @@ def _recover_message(
     if kind == "lead_off":
         return f"{hms} · 电极信号已恢复"
     if kind in ("tachy", "brady", "arrhythmia"):
+        if kind == "arrhythmia" and fields.get("ai_pvc"):
+            if fields["hr_text"]:
+                return f"{hms} · 室性早搏报警已解除，当前心率 {fields['hr_text']} bpm"
+            return f"{hms} · 室性早搏报警已解除"
         if fields["hr_text"]:
             return f"{hms} · 心率已回落至 {fields['hr_text']} bpm"
         return f"{hms} · 心率已恢复至正常范围"
@@ -367,7 +418,7 @@ def _summary(
     if state == "recover":
         if kind == "offline":
             return "设备已恢复在线"
-        return f"{kind_label(kind)}已恢复"
+        return f"{_event_kind_label(kind, fields)}已恢复"
     if kind == "sos":
         parts = []
         if patient_note:
@@ -390,11 +441,18 @@ def _summary(
         parts.append("立即查看")
         return _clip_summary(parts, required_tail=1)
     if kind in ("tachy", "brady", "arrhythmia"):
+        if kind == "arrhythmia" and fields.get("ai_pvc"):
+            parts = [AI_PVC_LABEL]
+            if fields["hr_text"]:
+                parts.append(f"心率{fields['hr_text']}bpm")
+            if fields["posture"]:
+                parts.append(fields["posture"])
+            return _clip_summary(parts)
         parts = []
         if fields["hr_text"]:
             parts.append(f"心率{fields['hr_text']}bpm")
         else:
-            parts.append(f"{kind_phrase_label(kind)}")
+            parts.append(f"{event_phrase_label(kind)}")
         if fields["posture"]:
             parts.append(fields["posture"])
         if fields["sqi"] is not None:
@@ -478,7 +536,7 @@ def compose_notification(
     time_str = _fmt_time(reference_ms)
     hms = _fmt_hms(reference_ms)
 
-    fields = _snapshot_fields(vitals, imu, env, meta, hr_trigger)
+    fields = _snapshot_fields(vitals, imu, env, meta, hr_trigger, kind=kind)
 
     if kind == "offline" and offline_s is None:
         if state == "recover":
@@ -497,7 +555,7 @@ def compose_notification(
         if kind == "offline":
             title = f"【{bed}】设备已恢复在线"
         else:
-            title = f"【{bed}】{kind_label(kind)}已恢复"
+            title = f"【{bed}】{_event_kind_label(kind, fields)}已恢复"
         message = _recover_message(kind, fields, hms=hms, offline_s=offline_s)
         summary = _summary(
             kind, state, fields, patient_note=patient_note, offline_s=offline_s
@@ -558,13 +616,16 @@ def compose_notification(
         ],
     }
 
-    phrase = kind_phrase_label(kind if state != "test" else "test")
+    kind_display = _event_kind_label(kind, fields)
+    phrase = event_phrase_label(kind if state != "test" else "test", meta)
     if state == "test":
         event_title = "通知测试"
     elif state == "recover":
-        event_title = "设备已恢复在线" if kind == "offline" else f"{kind_label(kind)}已恢复"
+        event_title = "设备已恢复在线" if kind == "offline" else f"{kind_display}已恢复"
+    elif fields.get("ai_pvc"):
+        event_title = "频发室性早搏（AI）"
     else:
-        event_title = kind_label(kind)
+        event_title = kind_display
     context: dict[str, Any] = {
         "device_id": str(device_id or ""),
         "bed_name": bed,
@@ -573,7 +634,7 @@ def compose_notification(
         "event_id": event_id,
         "event_title": event_title,
         "event_phrase": phrase,
-        "kind_label": kind_label(kind),
+        "kind_label": kind_display,
         "summary": summary,
         "time": time_str,
         "time_short": hms,
@@ -596,7 +657,7 @@ def compose_notification(
         "#BED_NAME#": bed,
         "#DEVICE_ID#": str(device_id or ""),
         "#PATIENT_NOTE#": patient_note,
-        "#KIND#": kind_label(kind),
+        "#KIND#": kind_display,
         "#STATE#": state_label,
         "#TIME#": time_str,
         "#TIMESTAMP#": str(reference_ms),

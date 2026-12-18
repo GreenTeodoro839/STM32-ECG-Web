@@ -264,6 +264,7 @@ orig_wall_ms = orig_tick_ms + wall_offset_ms
 | `env_humi` | `warn` | 湿度超限 | `{"humi_pct": 86.0}` |
 | `env_pressure` | `info` / `warn` | 气压骤变预警 | `{"press_hpa": 996.5, "delta_1h_hpa": -4.2}` |
 
+- **端侧 AI 室性早搏**（`tools/ai` 端侧 INT8 1D-CNN，见 step-07）：复用 `kind="arrhythmia"`，`state="on"` 时 `title="端侧 AI：频发室性早搏（PVC）"`，`event_uid` 形如 `<boot_id>-aiarr-0001`，`meta` 带 `{"source":"ai","ai_model":"ecg_beat_1dcnn_int8","ai_class":"V","confidence":0.87,"infer_ms":12.4,"rr_prev_ms":520,"rr_next_ms":980,"ectopic_beats":3,"window_beats":30}`；云端按 `meta.source="ai"` 与 R-R 初筛（`title="端侧初筛心律不齐"`，`<boot_id>-arrhythmia-XXXX`）区分展示、推送与回放标签。
 - `state`: `"on"`（事件开始 / 瞬时事件）、`"off"`（持续性事件解除）。
 - **临床与环境告警以设备本地判定为准**：云端不复核 `ECG_LIVE` 中的心率 / 心律 / 信号质量，也不会凭空生成 `tachy` / `brady` / `lead_off`；只有本表 `EVENT` 帧才会进入事件历史。唯一的云端生成事件是设备离线守卫（`kind="offline"`, `source="offline"`，见 API_CONTRACT §4）。
 - 云端对瞬时事件（如 `symptom`）直接存为已完结事件；对 `sos`/`fall`/`tachy`/`brady`/`arrhythmia`/`lead_off`/`symptom` 自动截取前后各 5 s（共 10 s）心电波形入库供回放。

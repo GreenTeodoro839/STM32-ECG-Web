@@ -128,6 +128,53 @@ def test_heart_rhythm_messages_use_event_trigger_time_and_thresholds():
     _assert_clean(brady["message"])
 
 
+def test_ai_pvc_notification_is_distinct_from_rr_screening():
+    ai_meta = {
+        "source": "ai",
+        "ai_model": "ecg_beat_1dcnn_int8",
+        "ai_class": "V",
+        "confidence": 0.87,
+        "infer_ms": 12.4,
+        "rr_prev_ms": 520,
+        "rr_next_ms": 980,
+        "ectopic_beats": 3,
+        "window_beats": 30,
+    }
+    message = _compose(kind="arrhythmia", severity="warn", meta=ai_meta, hr_trigger=88)
+    assert message["title"] == "【01床】频发室性早搏（AI 判定，88 bpm）"
+    assert "端侧 AI 判定频发室性早搏（近 30 拍中 3 拍，置信度 87%）" in message["message"]
+    assert message["summary"].startswith("室性早搏（AI）")
+    assert len(message["summary"]) <= 20
+    assert message["context"]["event_title"] == "频发室性早搏（AI）"
+    assert message["context"]["event_phrase"] == "室性早搏"
+    assert message["context"]["kind_label"] == "室性早搏（AI）"
+    assert message["context"]["#KIND#"] == "室性早搏（AI）"
+    _assert_clean(message["message"])
+    _assert_clean(message["summary"])
+
+    recover = _compose(
+        kind="arrhythmia",
+        state="recover",
+        meta=ai_meta,
+        hr_trigger=88,
+        vitals={"hr": 88},
+        t_end_ms=EVENT_MS + 60_000,
+    )
+    assert recover["title"] == "【01床】室性早搏（AI）已恢复"
+    assert "室性早搏报警已解除" in recover["message"]
+    assert recover["summary"] == "室性早搏（AI）已恢复"
+
+    generic = _compose(
+        kind="arrhythmia",
+        meta={"rr_prev_ms": 800, "rr_curr_ms": 560, "delta_pct": 30.0},
+        hr_trigger=88,
+    )
+    assert generic["title"] == "【01床】心律不齐（88 bpm）"
+    assert generic["context"]["event_title"] == "心律不齐"
+    assert generic["context"]["event_phrase"] == "心律不齐"
+    _assert_clean(generic["message"])
+
+
 def test_lead_off_message_stays_focused_on_electrodes():
     message = _compose(kind="lead_off", severity="warn", hr_trigger=None, vitals={})
     assert message["title"] == "【01床】导联脱落"

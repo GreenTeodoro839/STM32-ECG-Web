@@ -197,15 +197,19 @@ function seedData() {
     const tStart = timestamp - (7 + index * 22) * 60000;
     const ongoing = index === 18;
     const acknowledged = index > 2 && index !== 18;
+    const aiPvc = kind === 'arrhythmia' && index === 11;
     return {
       id: index + 1, event_uid: `demo-event-${index + 1}`, device_id: index === 18 ? 'ecg-03' : index > 16 ? 'ecg-02' : 'ecg-01',
       kind, severity: ['tachy', 'brady'].includes(kind) ? 'high' : kind === 'symptom' ? 'info' : 'warn',
-      label: LABELS[kind], title: LABELS[kind], state: ongoing ? 'on' : 'off', source: kind === 'offline' ? 'offline' : 'edge',
+      label: aiPvc ? '室性早搏（AI）' : LABELS[kind],
+      title: aiPvc ? '端侧 AI：频发室性早搏（PVC）' : LABELS[kind],
+      state: ongoing ? 'on' : 'off', source: kind === 'offline' ? 'offline' : 'edge',
       t_start_ms: tStart, t_end_ms: ongoing ? null : tStart + (kind === 'symptom' ? 0 : 18000 + (index % 5) * 7000),
       duration_s: ongoing ? (timestamp - tStart) / 1000 : kind === 'symptom' ? 0 : 18 + (index % 5) * 7,
       hr_trigger: kind === 'tachy' ? 126 : kind === 'brady' ? 48 : 74,
       hr_min: kind === 'brady' ? 46 : 68, hr_max: kind === 'tachy' ? 129 : 82,
-      meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : kind === 'offline' ? { offline_s: 88 } : {},
+      meta: kind === 'symptom' ? { note: '演示：设备端按键标记' } : kind === 'offline' ? { offline_s: 88 }
+        : aiPvc ? { source: 'ai', ai_model: 'ecg_beat_1dcnn_int8', ai_class: 'V', confidence: 0.96, infer_ms: 12.3, rr_prev_ms: 520, rr_next_ms: 980, ectopic_beats: 3, window_beats: 30 } : {},
       has_wave: !['env_temp', 'offline'].includes(kind), has_acc: false,
       ack_by: acknowledged ? '演示访客' : null, ack_at_ms: acknowledged ? tStart + 65000 : null,
       ack_note: acknowledged ? '已查看本次记录。' : null, ack_latency_s: acknowledged ? 65 : null,
