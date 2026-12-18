@@ -349,6 +349,9 @@ class NotificationDispatcher:
         message = self._compose(event_row, "trigger", now_ms, offline_s=offline_s)
         notifier = getattr(session.manager, "notifier", None)
         wechat = getattr(session.manager, "wechat", None)
+        bypass_cooldown = bool(
+            getattr(self._settings, "notify_bypass_cooldown", False)
+        )
         event_id = int(event_row.get("id") or 0) or None
         for user_id, sub in subscriptions.items():
             if not sub.get("enabled"):
@@ -356,7 +359,7 @@ class NotificationDispatcher:
             if kind not in (sub.get("event_kinds") or []):
                 continue
             cooldown_ms = max(0, int(sub.get("cooldown_s") or 0)) * 1000
-            if kind not in NO_COOLDOWN_KINDS:
+            if kind not in NO_COOLDOWN_KINDS and not bypass_cooldown:
                 last = self.last_notified.get((user_id, kind))
                 if last is not None and int(now_ms) - int(last) < cooldown_ms:
                     continue

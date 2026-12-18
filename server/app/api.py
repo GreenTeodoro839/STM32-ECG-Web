@@ -657,6 +657,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         heartbeat: asyncio.Task | None = None
         try:
             store.init_schema()
+            if settings.notify_bypass_cooldown:
+                logger.warning(
+                    "ECG_NOTIFY_BYPASS_COOLDOWN is enabled: notification "
+                    "cooldowns are bypassed (test/demo only)"
+                )
             if (
                 settings.admin_user
                 and settings.admin_pass

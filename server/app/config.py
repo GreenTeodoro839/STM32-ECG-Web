@@ -7,7 +7,7 @@ ones documented in ``API_CONTRACT.md``:
     ECG_TCP_HOST, ECG_TCP_PORT, ECG_HTTP_HOST, ECG_HTTP_PORT, ECG_DB_URL,
     ECG_JWT_SECRET, ECG_ALLOW_REGISTER, ECG_ADMIN_USER, ECG_ADMIN_PASS,
     ECG_DEVICES, ECG_WEBHOOK_ALLOW_PRIVATE, ECG_WEBHOOK_TIMEOUT,
-    ECG_OFFLINE_GUARD_S,
+    ECG_OFFLINE_GUARD_S, ECG_NOTIFY_BYPASS_COOLDOWN,
     ECG_WECHAT_APPID, ECG_WECHAT_SECRET, ECG_WECHAT_SUBSCRIBE_TEMPLATE_ID,
     ECG_WECHAT_SUBSCRIBE_PAGE, ECG_WECHAT_MINIPROGRAM_STATE,
     ECG_WECHAT_SUBSCRIBE_DATA_JSON, ECG_WECHAT_API_BASE, ECG_WECHAT_TIMEOUT
@@ -129,6 +129,8 @@ class Settings:
     webhook_timeout_s: float = 8.0
     #: Built-in device-offline guard threshold (seconds since last frame).
     offline_guard_s: float = 60.0
+    #: Demo/test switch: bypass per-user notification cooldowns entirely.
+    notify_bypass_cooldown: bool = False
 
     # WeChat Mini Program (all optional; blank disables binding / push)
     wechat_appid: str = ""
@@ -241,6 +243,9 @@ class Settings:
             ),
             webhook_timeout_s=get_float("ECG_WEBHOOK_TIMEOUT", 8.0),
             offline_guard_s=get_float("ECG_OFFLINE_GUARD_S", 60.0),
+            notify_bypass_cooldown=_parse_bool(
+                get("ECG_NOTIFY_BYPASS_COOLDOWN", "false"), False
+            ),
             wechat_appid=get("ECG_WECHAT_APPID", "").strip(),
             wechat_secret=get("ECG_WECHAT_SECRET", "").strip(),
             wechat_subscribe_template_id=get(

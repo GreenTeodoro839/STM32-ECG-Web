@@ -259,6 +259,7 @@ TCP `:9000` 收到 `HELLO(id, token)` 时实时校验数据库 `devices` 表（�
 - 默认值：11 类全部开启、`enabled=true`、`cooldown_s=300`、`notify_on_recover=false`、`offline_threshold_s=60`（来自 `ECG_OFFLINE_GUARD_S`，只读展示）。
 - `event_kinds` 只能包含上表 11 项；`cooldown_s` 只能是 `60` / `300` / `900`（否则 `422`）。允许空数组（配合 `enabled=false` 表示整体暂停）。
 - 冷却按 `(user, kind)` 独立计时；`sos` / `fall` **永不冷却**。
+- **测试/演示旁路**：服务端 `.env` 设置 `ECG_NOTIFY_BYPASS_COOLDOWN=true`（默认 `false`）后，后端分发时跳过所有订阅的冷却检查，重复上报同类事件会立即再次推送，无需改动前端；该开关只绕过服务端 `cooldown_s`，不绕过微信一次性订阅配额（微信仍可能返回 `43101`）。生产环境请保持 `false`。
 - 成员被移除或设备被删除时，对应的订阅记录同步清理。
 
 ### 4.3 订阅接口

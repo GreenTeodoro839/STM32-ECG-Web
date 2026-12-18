@@ -348,6 +348,73 @@ async def test_event_dispatch_cooldown_scope_and_recovery(empty_client, empty_ap
         await server.stop()
 
 
+async def test_notify_bypass_cooldown_setting_skips_only_server_cooldown(
+    tmp_path, monkeypatch
+):
+    from app.config import Settings
+
+    monkeypatch.delenv("ECG_NOTIFY_BYPASS_COOLDOWN", raising=False)
+    assert Settings.load(tmp_path / "missing.env").notify_bypass_cooldown is False
+    monkeypatch.setenv("ECG_NOTIFY_BYPASS_COOLDOWN", "true")
+    assert Settings.load(tmp_path / "missing.env").notify_bypass_cooldown is True
+
+    settings = build_settings(
+        tmp_path, devices={}, notify_bypass_cooldown=True
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as http:
+            alice = await register_user(http, "alice", "secret123", "爱丽丝")
+            created = await create_device(
+                http, alice["headers"], device_id="ecg-bypass"
+            )
+            device_id = created["device"]["device_id"]
+            token = created["device_token"]
+            clock = FakeClock()
+            app.state.manager.set_clock(clock)
+            server = await AsyncHttpServer().start()
+            try:
+                await _channel(
+                    http, alice["headers"], server, name="demo", path="/demo"
+                )
+                assert (await _put_settings(
+                    http, alice["headers"], device_id,
+                    cooldown_s=900, notify_on_recover=True,
+                )).status_code == 200
+                dev = await _connect(app, device_id, token, boot="boot-bypass")
+                try:
+                    await _send_event(dev, "tachy", uid="bypass-1", tick=2100, hr=150)
+                    await wait_until(
+                        lambda: len(_requests(server, "/demo")) == 1,
+                        message="first trigger was not pushed",
+                    )
+                    # Same kind immediately again: bypass ignores the 900 s cooldown.
+                    await _send_event(dev, "tachy", uid="bypass-2", tick=2200, hr=151)
+                    await wait_until(
+                        lambda: len(_requests(server, "/demo")) == 2,
+                        message="cooldown was not bypassed",
+                    )
+                    # Recovery bookkeeping still works while bypass is active.
+                    await _send_event(
+                        dev, "tachy", state="off", uid="bypass-1", tick=2300
+                    )
+                    await wait_until(
+                        lambda: len(_requests(server, "/demo")) == 3,
+                        message="recovery push missing after bypassed triggers",
+                    )
+                    # Disabling the test switch restores the normal 900 s cooldown.
+                    settings.notify_bypass_cooldown = False
+                    await _send_event(dev, "tachy", uid="bypass-3", tick=2400, hr=152)
+                    await asyncio.sleep(0.2)
+                    assert len(_requests(server, "/demo")) == 3
+                finally:
+                    await dev.close()
+            finally:
+                await server.stop()
+
+
 async def test_offline_guard_never_fires_for_never_connected_device(
     empty_client, empty_app
 ):
